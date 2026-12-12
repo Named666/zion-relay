@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NG_DEFAULT_ACQUIRE_FILTER "{\"kinds\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,40,41,42,43,44,45,10000,10001,10002,10003,10004,10005,10006,10007,10020,10030,21600,30000,30001,30002,30003,30004,30005,30006,30007,30008,30009,30023,30024,30078,30600,31922,31923,31924,31925,31989,31990,34550,38383]}"
+/* No kind 4: an upstream that gates DMs (most do) CLOSEs the whole REQ "auth-required:" for an
+ * unauthenticated acquirer, so a 4 here stopped every acquisition stream (57652c4). */
+#define NG_DEFAULT_ACQUIRE_FILTER "{\"kinds\":[0,1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,40,41,42,43,44,45,10000,10001,10002,10003,10004,10005,10006,10007,10020,10030,21600,30000,30001,30002,30003,30004,30005,30006,30007,30008,30009,30023,30024,30078,30600,31922,31923,31924,31925,31989,31990,34550,38383]}"
 
 static void limits_defaults(ng_limits_t *l) {
     l->max_message_length = (size_t) 5 << 20;
