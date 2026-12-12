@@ -74,7 +74,7 @@ total = len(truth)
 for i, u in enumerate(ups):
     check(f"upstream {i} seeded", count(u) == sum(1 for w in truth.values() if i in w))
 
-conf = ("acquire = 1\nacquire_fetch_misses = 0\nacquire_relays = " + ",".join(u.url for u in ups) +
+conf = ("acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_relays = " + ",".join(u.url for u in ups) +
         "\nacquire_backfill_limit = 100\nacquire_queue_max = 16\nacquire_reconnect_min_ms = 100"
         "\nacquire_reconnect_max_ms = 1000\nacquire_cursor_overlap_secs = 30\n")
 cat = Relay(conf)
@@ -139,7 +139,7 @@ check("acquire off by default: no upstream connection", "acquire:" not in plain.
 # wss:// is direct TLS now (tests/test_acquire_tls.py); an IP literal cannot
 # be verified, so it is refused at startup unless acquire_tls_insecure = 1
 try:
-    w = Relay("acquire = 1\nacquire_relays = wss://127.0.0.1:1\n"); w.stop(); wmsg = "started"
+    w = Relay("acquire = 1\nacquire_firehose = 1\nacquire_relays = wss://127.0.0.1:1\n"); w.stop(); wmsg = "started"
 except RuntimeError as e:
     wmsg = str(e)
 check("wss:// IP literal refused (cannot verify the name)", "cannot be verified" in wmsg, wmsg[-300:])

@@ -52,7 +52,7 @@ def converge(relay, want, secs=30):
         time.sleep(0.3)
     return n
 
-base = "acquire = 1\nacquire_fetch_misses = 0\nacquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 500\nmax_message_length = 256K\n"
+base = "acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 500\nmax_message_length = 256K\n"
 ca = os.path.join(D, "ca.pem"); rogue = os.path.join(D, "rogue.pem")
 
 r = Relay(base + f"acquire_relays = {up.url}\nacquire_tls_ca_file = {ca}\n")

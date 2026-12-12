@@ -150,7 +150,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.interest_refresh_secs = 60;
     cfg->acquire.authors_per_req = 200;
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
-    cfg->acquire.firehose = 1;
+    cfg->acquire.firehose = 0;                 /* XΞS t92u: by author (trust first), no broad stream unless asked */
     cfg->acquire.fetch_misses = 1;
     snprintf(cfg->acquire.relays, sizeof cfg->acquire.relays, "%s", NG_DEFAULT_ACQUIRE_RELAYS);
     cfg->acquire.repair_secs = 0;

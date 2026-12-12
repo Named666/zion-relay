@@ -236,6 +236,17 @@ typedef bool (*nip_fetch_authors_fn)(const char (*authors)[65], int n);
 void nip_plugin_set_fetch_authors(nip_fetch_authors_fn fn);
 nip_fetch_authors_fn nip_plugin_fetch_authors(void);
 
+/* Authors of interest for acquisition by author (trust-first fetch, XΞS
+ * t92u), a service a plugin provides (the web of trust): a malloc'd
+ * comma-separated run of quoted 64-hex pubkeys, nearest first, at most max
+ * (NULL: none); *count their number. Any thread. interest_gen changes when
+ * the set may have changed (the acquirer recomputes its lists soon). */
+typedef char *(*nip_interest_authors_fn)(int max, int *count);
+void nip_plugin_set_interest_authors(nip_interest_authors_fn fn);
+nip_interest_authors_fn nip_plugin_interest_authors(void);
+void nip_plugin_interest_bump(void);
+unsigned long nip_plugin_interest_gen(void);
+
 /* Convenience senders plugins may use instead of hand-rolling JSON. */
 void nip_plugin_send_json(relay_conn_t *connection, const char *json);
 void nip_plugin_send_status(relay_conn_t *connection, const char *type,

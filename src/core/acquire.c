@@ -32,6 +32,7 @@
 #include "hex.h"
 #include "pushq.h"
 #include "event_tags.h"
+#include "nips/nip_plugin.h"
 
 #define TICK_MS        100
 #define PERSIST_MS     1000
@@ -135,6 +136,8 @@ static pthread_mutex_t session_mu = PTHREAD_MUTEX_INITIALIZER; /* prepare/stop v
 static bool int_pending, int_closed;
 static unsigned long acq_epoch;                  /* guarded by int_mu */
 static long long next_interest_ms;
+static unsigned long interest_gen_seen;         /* nip_plugin_interest_gen when the lists were last asked for */
+static bool wot_targeted;                        /* the authors of interest are the web of trust (wot = on, no acquire_interest) */
 #define N_SESS (NG_ACQ_MAX_RELAYS + NG_MIRROR_MAX)
 static sess_t sess[N_SESS];
 static int n_sess;                               /* slots in use (written under int_mu) */
@@ -631,15 +634,28 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
         if (i < n_static) n_all = n; else dyn_live++;
     }
     pthread_mutex_unlock(&int_mu);
+    /* the roots: acquire_interest and whom they follow, or (wot = on) exactly
+     * the web of trust's accepted keys, nearest ring first (trust-first fetch) */
+    const char *roots = targeted_on ? A.interest : "";
+    bool expand = true;
+    char *wroots = NULL;
+    if (wot_targeted) {
+        nip_interest_authors_fn wf = nip_plugin_interest_authors();
+        int wn = 0;
+        wroots = wf ? wf(A.interest_max, &wn) : NULL;
+        roots = wroots ? wroots : "";
+        expand = false;
+    }
     int n_acq = n_static - n_mirror_sess;
     int slots = A.hinted_relays - dyn_live;
+    if (wot_targeted && !roots[0]) slots = 0;             /* no one trusted yet: no hinted relay (not "all discovered") */
     if (slots > A.max_connections - n_acq - dyn_live) slots = A.max_connections - n_acq - dyn_live;
     int nc = 0;
     char (*curls)[256] = NULL;
     int cauth[NG_ACQ_MAX_RELAYS];
     if (slots > 0 && st->hinted && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
         int64_t cids[NG_ACQ_MAX_RELAYS];
-        int got = st->hinted(targeted_on ? A.interest : "", A.interest_max,
+        int got = st->hinted(roots, expand, A.interest_max,
                              (int64_t) wall_s(), ids, n, slots, cids, curls, cauth);
         for (int k = 0; k < got; k++) {
             if (!hint_url_ok(curls[k])) continue;
@@ -647,7 +663,8 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
             ids[n + nc++] = cids[k];
         }
     }
-    bool ok = !targeted_on || (st->interest && st->interest(A.interest, A.interest_max, ids, n + nc, n_all, lists, counts) == NG_OK);
+    bool ok = !targeted_on || (st->interest && st->interest(roots, expand, A.interest_max, ids, n + nc, n_all, lists, counts) == NG_OK);
+    free(wroots);
     storage_cursor_t tc[NG_ACQ_MAX_RELAYS];
     storage_cursor_t live[NG_ACQ_MAX_RELAYS], bf[NG_ACQ_MAX_RELAYS];
     bool have_t[NG_ACQ_MAX_RELAYS], have_live[NG_ACQ_MAX_RELAYS];
@@ -1707,7 +1724,12 @@ static void on_tick(struct us_timer_t *t) {
         return;
     }
     long long now = mono_ms();
+    if (wot_targeted && nip_plugin_interest_gen() != interest_gen_seen) {   /* the graph changed: recompute soon */
+        long long soon = now + 2000;
+        if (next_interest_ms > soon) next_interest_ms = soon;
+    }
     if ((targeted_on || A.hinted_relays > 0) && now >= next_interest_ms) {
+        interest_gen_seen = nip_plugin_interest_gen();
         next_interest_ms = now + (long long) A.interest_refresh_secs * 1000;
         pthread_mutex_lock(&int_mu);
         bool post = !int_pending;
@@ -1785,6 +1807,55 @@ static bool parse_url(sess_t *s) {
     return true;
 }
 
+/* DMs are never acquired (XΞS t92u): a DM is admitted only from a NIP-42
+ * authenticated sender whom the recipients follow, and an imported event has
+ * no authenticated sender, so kinds 4 / 1059 / 21059 would only be refused
+ * here - and asking for them gets the whole REQ CLOSED "auth-required:" by
+ * upstreams that gate DMs (strfry restrictedReadKinds, the default 4,1059),
+ * which stopped every stream (96f6b4f). Drop them from the filter text (an
+ * object body without braces); a filter of DM kinds only is refused. */
+static bool dm_kind(long k) { return k == 4 || k == 1059 || k == 21059; }
+static bool strip_dm_kinds(char **bodyp, const char *what) {
+    const char *body = *bodyp;
+    size_t bl = strlen(body);
+    char *obj = (char *) malloc(bl + 3), *out = (char *) malloc(bl + 1);
+    if (!obj || !out) { free(obj); free(out); return false; }
+    obj[0] = '{'; memcpy(obj + 1, body, bl); obj[bl + 1] = '}'; obj[bl + 2] = '\0';
+    size_t n = 0;
+    int dropped = 0, kept = 0;
+    bool had_kinds = false;
+    jstr_t o = jl_str_n(obj, bl + 2), k, v;
+    for (size_t off = 0; (off = jl_next(o, off, &k, &v)) != 0; ) {
+        if (n) out[n++] = ',';
+        memcpy(out + n, k.buf, k.len); n += k.len; out[n++] = ':';
+        if (!jl_tok_eq(k, "kinds") || v.len < 2 || v.buf[0] != '[') { memcpy(out + n, v.buf, v.len); n += v.len; continue; }
+        had_kinds = true;
+        out[n++] = '[';
+        jstr_t el;
+        for (size_t eo = 0; (eo = jl_next(v, eo, NULL, &el)) != 0; ) {
+            char num[24];
+            size_t l = el.len < sizeof num - 1 ? el.len : sizeof num - 1;
+            memcpy(num, el.buf, l); num[l] = '\0';
+            if (dm_kind(strtol(num, NULL, 10))) { dropped++; continue; }
+            if (kept++) out[n++] = ',';
+            memcpy(out + n, el.buf, el.len); n += el.len;
+        }
+        out[n++] = ']';
+    }
+    out[n] = '\0';
+    free(obj);
+    if (!dropped) { free(out); return true; }
+    if (had_kinds && !kept) {
+        fprintf(stderr, "%s: names only DM kinds (4, 1059, 21059), which are never imported: DMs are accepted only from an "
+                        "authenticated sender the recipient follows\n", what);
+        free(out); return false;
+    }
+    fprintf(stderr, "%s: %d DM kind(s) (4, 1059, 21059) left out: DMs are accepted only from an authenticated sender "
+                    "the recipient follows, never imported\n", what, dropped);
+    free(*bodyp); *bodyp = out;
+    return true;
+}
+
 static bool acq_prepare(void) {
     storage_context_t *st = relay_core_storage();
     if (!st || !st->relay_source_ensure || !st->begin_batch) return false;
@@ -1813,6 +1884,7 @@ static bool acq_prepare(void) {
         filter_body = (char *) calloc(1, 1);
         if (!filter_body) return false;
     }
+    if (!strip_dm_kinds(&filter_body, "acquire_filter")) return false;
     sha256((const uint8_t *) filter_body, strlen(filter_body), filter_fp);
     int n = 0;
     (void) ng_acquire_check(&A, &n);
@@ -1859,10 +1931,12 @@ static bool acq_prepare(void) {
     /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
     if (!A.firehose) A.backfill_jobs = 0;
     t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
-    targeted_on = A.interest[0] != '\0';
+    wot_targeted = !A.interest[0] && ng_cfg()->wot.enabled && nip_plugin_interest_authors();
+    targeted_on = A.interest[0] != '\0' || wot_targeted;
     if (targeted_on && strstr(filter_body, "\"authors\"")) {
+        wot_targeted = false;
         fprintf(stderr, "acquire: acquire_filter names authors: targeted subscriptions off\n");
-        targeted_on = false;
+        targeted_on = false; wot_targeted = false; interest_gen_seen = 0;
     }
     /* the on-demand fetch REQ takes one, leaving targeted at least one */
     ng_atomic_store(&fetch_on, A.fetch_misses && t_max_subs >= (targeted_on ? 2 : 1));
@@ -1872,8 +1946,9 @@ static bool acq_prepare(void) {
     if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
     if (targeted_on && t_max_subs <= 0)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
-    fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s\n", n_sess, filter_body,
-            targeted_on ? ", targeted by author interest" : "");
+    fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s%s\n", n_sess, filter_body,
+            wot_targeted ? ", by author for the web of trust (trust first)" : targeted_on ? ", targeted by author interest" : "",
+            A.firehose ? ", firehose" : "");
     return true;
 }
 
@@ -1936,6 +2011,7 @@ static bool mirrors_prepare(const char *list) {
             char *copy = (char *) malloc(bl + 1);
             if (!copy) { ok = false; break; }
             memcpy(copy, b, bl); copy[bl] = '\0';
+            if (mc.pull && !strip_dm_kinds(&copy, s->url)) { free(copy); ok = false; break; }
             s->fbody = copy; s->fbody_owned = true;
         } else {
             s->fbody = "";

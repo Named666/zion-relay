@@ -164,6 +164,19 @@ class WS:
         except OSError: pass
 
 
+def dm_sender(port, sender, *recipients):
+    """A connection authenticated as sender that may DM the recipients (Keys):
+    each recipient publishes a kind 3 that follows sender (XΞS t92u: a DM is
+    accepted only from an authenticated sender every recipient follows)."""
+    w = WS(port)
+    for k in recipients:
+        m = w.publish(k.ev("", 3, [["p", sender.pk]]))
+        assert m and m[0] == "OK" and m[2], m
+    m = w.auth(sender, "ws://127.0.0.1:%d" % port)
+    assert m and m[0] == "OK" and m[2], m
+    return w
+
+
 def free_port():
     """A port free right now (for servers that cannot bind port 0 themselves,
     e.g. strfry). Racy: another process may take it before it is bound."""

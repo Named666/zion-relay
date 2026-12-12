@@ -2,6 +2,9 @@
 #include "event_tags.h"
 #include "nip_plugin.h"
 #include "nip42.h"
+#include "json_lite.h"
+#include "ratelimit.h"
+#include "storage.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -110,18 +113,130 @@ static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
     return false;
 }
 
-/* NIP-42 off (nip42 = 0): nobody can authenticate, so no gift wrap could
- * ever be served (NIP-17/59: only to the authenticated "p" recipient).
- * Refuse to store them (NIP-59: relays may choose not to store gift wraps)
- * instead of keeping unreadable, unattributable bytes: the sender's client
- * sees OK false and uses the recipient's other kind-10050 relays. The same
- * policy applies to events the acquirer imports. */
+/* ---- who may send a DM (XΞS t92u) ------------------------------------------
+ * "Users should ONLY receive DMs from people they follow AFTER they have
+ * authenticated the connection." A DM - kind 4 (NIP-04), kind 1059 or
+ * 21059 (NIP-59 gift wrap, the NIP-17 transport) - is accepted only when:
+ *   1. the publishing connection is NIP-42 authenticated as A (else
+ *      "auth-required:" with a challenge: the client AUTHs and retries);
+ *   2. kind 4: the event's author is A (a gift wrap's author is a throwaway
+ *      key, so the authenticated connection is the only sender identity);
+ *   3. every "p" recipient X is A, or X's stored kind 3 lists A (else
+ *      "restricted:"). One recipient who does not follow A is enough to
+ *      refuse: storing it would deliver it to that recipient.
+ * The same rule with wot = on or off, for every recipient (not only the
+ * owner): it is the recipient's own choice, the follow list, that decides.
+ * The ban list applies to A as to any author. Imported events (acquire,
+ * mirror) have no authenticated sender, so DMs are never imported. Kind 13
+ * (seal) and 14 (chat message) only travel inside a gift wrap: refused.
+ * docs/WOT.md "Direct messages" has the reasoning and the edge cases. */
+#define DM_MAX_RECIPIENTS 16
+
+static storage_context_t *store;
+
+static void nip17_plugin_init(storage_context_t *storage, void *ctx) { (void) ctx; store = storage; }
+
+/* scan_records' callback takes no argument: the question lives per thread
+ * (accept_publish runs on the connection's worker). */
+typedef struct { const char *who; bool listed, has_list; } follow_q_t;
+static __thread follow_q_t *fq;
+
+static void on_follow_list(const char *json, const event_t *ev) {
+    (void) json;
+    if (!fq || !ev || ev->kind != 3) return;
+    fq->has_list = true;
+    if (event_has_tag(ev, "p", fq->who)) fq->listed = true;
+}
+
+/* 1 X's newest stored kind 3 lists A, 0 it does not, -1 X has no stored kind 3, -2 database error. */
+static int follows(const char *x, const char *a) {
+    if (!store || !store->scan_records) return -2;
+    char *authors[1] = { (char *) x };
+    int kind = 3;
+    filter_t f;
+    memset(&f, 0, sizeof f);
+    f.kinds = &kind; f.kinds_count = 1;
+    f.authors = authors; f.authors_count = 1;
+    follow_q_t q = { a, false, false };
+    bool over = false;
+    fq = &q;
+    ng_status_t rc = store->scan_records(&f, 1, on_follow_list, &over);
+    fq = NULL;
+    if (rc != NG_OK) return -2;
+    return q.listed ? 1 : q.has_list ? 0 : -1;
+}
+
+typedef struct { char p[DM_MAX_RECIPIENTS][65]; int n; bool too_many, bad; } rcpt_t;
+
+static void collect_p(const event_t *ev, rcpt_t *r) {
+    jstr_t key, tag, tags = jl_str(ev->tags_json);
+    size_t offset = 0;
+    while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
+        jstr_t el;
+        size_t o = jl_next(tag, 0, NULL, &el);
+        if (!o || !jl_tok_eq(el, "p")) continue;
+        if (!jl_next(tag, o, NULL, &el) || el.len != 66 || el.buf[0] != '"') { r->bad = true; continue; }
+        bool dup = false;
+        for (int i = 0; i < r->n && !dup; i++) dup = !memcmp(r->p[i], el.buf + 1, 64);
+        if (dup) continue;
+        if (r->n == DM_MAX_RECIPIENTS) { r->too_many = true; return; }
+        memcpy(r->p[r->n], el.buf + 1, 64); r->p[r->n][64] = '\0';
+        r->n++;
+    }
+}
+
+bool nip17_dm_admit(relay_conn_t *connection, const event_t *event, char *reason, size_t reason_size) {
+    if (event->kind == 13 || event->kind == 14) {
+        snprintf(reason, reason_size, "invalid: kind %d travels only inside a gift wrap (NIP-17, NIP-59); publish the kind 1059 wrap",
+                 event->kind);
+        return false;
+    }
+    if (!nip17_restricted_kind(event->kind)) return true;
+    if (!nip42_enabled()) {
+        snprintf(reason, reason_size, "restricted: this relay accepts DMs only from authenticated senders, and AUTH is off here");
+        return false;
+    }
+    const char *me = nip42_authenticated_pubkey(connection);
+    if (!me) {
+        nip42_send_challenge(connection);
+        snprintf(reason, reason_size, "auth-required: DMs are accepted only from an authenticated sender; AUTH and send again");
+        return false;
+    }
+    if (event->kind == 4 && strcmp(event->pubkey, me) != 0) {
+        snprintf(reason, reason_size, "restricted: a kind 4 DM must be signed by the authenticated sender");
+        return false;
+    }
+    if (rl_pubkey_banned(me)) {
+        snprintf(reason, reason_size, "blocked: this pubkey is banned from this relay");
+        return false;
+    }
+    rcpt_t r;
+    memset(&r, 0, sizeof r);
+    collect_p(event, &r);
+    if (r.bad || r.n == 0) {
+        snprintf(reason, reason_size, "invalid: a DM names its recipients in \"p\" tags (64-char hex)");
+        return false;
+    }
+    if (r.too_many) {
+        snprintf(reason, reason_size, "restricted: at most %d recipients per DM here", DM_MAX_RECIPIENTS);
+        return false;
+    }
+    for (int i = 0; i < r.n; i++) {
+        if (!strcmp(r.p[i], me)) continue;                 /* your own copy (NIP-17 sends one to yourself) */
+        int f = follows(r.p[i], me);
+        if (f == 1) continue;
+        if (f == -2) snprintf(reason, reason_size, "error: could not read the recipient's follow list; try again");
+        else if (f == -1) snprintf(reason, reason_size, "restricted: recipient %.16s... has no follow list here; they receive DMs only from people they follow", r.p[i]);
+        else snprintf(reason, reason_size, "restricted: recipient %.16s... does not follow you; they receive DMs only from people they follow", r.p[i]);
+        return false;
+    }
+    return true;
+}
+
 static bool nip17_plugin_accept_publish(relay_conn_t *connection, const event_t *event,
                                         char *reason, size_t reason_size, void *ctx) {
-    (void) connection; (void) ctx;
-    if (nip42_enabled() || (event->kind != 1059 && event->kind != 21059)) return true;
-    snprintf(reason, reason_size, "restricted: this relay does not accept gift wraps (no NIP-42 AUTH to protect them)");
-    return false;
+    (void) ctx;
+    return nip17_dm_admit(connection, event, reason, reason_size);
 }
 
 static bool nip17_plugin_cache_unsafe(const event_t *event, void *ctx) {
@@ -131,6 +246,7 @@ static bool nip17_plugin_cache_unsafe(const event_t *event, void *ctx) {
 
 static nip_plugin_t nip17_plugin = {
     .name = "nip17",
+    .init = nip17_plugin_init,
     .cache_unsafe = nip17_plugin_cache_unsafe,
     .accept_publish = nip17_plugin_accept_publish,
     .can_deliver = nip17_plugin_can_deliver,

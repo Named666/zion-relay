@@ -51,6 +51,12 @@ const nip_https_service_t *nip_plugin_https(void) { return https_service; }
 static nip_fetch_authors_fn fetch_authors;
 void nip_plugin_set_fetch_authors(nip_fetch_authors_fn fn) { fetch_authors = fn; }
 nip_fetch_authors_fn nip_plugin_fetch_authors(void) { return fetch_authors; }
+static nip_interest_authors_fn interest_authors;
+static unsigned long interest_gen;
+void nip_plugin_set_interest_authors(nip_interest_authors_fn fn) { interest_authors = fn; }
+nip_interest_authors_fn nip_plugin_interest_authors(void) { return interest_authors; }
+void nip_plugin_interest_bump(void) { __atomic_add_fetch(&interest_gen, 1, __ATOMIC_RELAXED); }
+unsigned long nip_plugin_interest_gen(void) { return __atomic_load_n(&interest_gen, __ATOMIC_RELAXED); }
 
 void nip_plugin_send_json(relay_conn_t *connection, const char *json) {
     if (connection && json) relay_conn_send(connection, json, strlen(json));

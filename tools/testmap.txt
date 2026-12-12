@@ -22,7 +22,7 @@ src/*/storage_query.*     ctest:test_storage_query ctest:test_storage_tags nips_
 src/*/storage_read.c      ctest:test_storage ctest:test_storage_topk followers_count nips query_merge mirror
 src/*/storage_write.c     ctest:test_storage ctest:test_storage_tags durability nips replaceable_compat ctest:test_nip40 nip86 mirror
 src/*/storage_sqlite.c    ctest:test_storage durability wal_truncate migration backup zdr
-src/*/storage_project.c   projections follow_list followers_count interest_share
+src/*/storage_project.c   projections follow_list followers_count interest_share acquire_targeted wot_fetch
 src/*/storage_rank.c      ctest:test_storage_topk rank
 src/*/storage_acquire.c   ctest:test_storage_acquire acquire provenance
 src/*/storage_vfs.*       durability wal_truncate
@@ -34,7 +34,7 @@ src/*/relay_body.*        nips qcache sub_release overload
 src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86 mirror zdr_live
 src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services plain_policy zdr_quiet
 src/*/projector.*         projections follow_list interest_share
-src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services
+src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
 src/*/pushq.*             ctest:test_pushq mirror
 tests/fakeup.py           acquire_targeted acquire_hinted acquire_tls fetch interest_share rebind sub_release mirror
 src/*/main.c              config reload backup export rebind nip_registry zdr zdr_live zdr_quiet nob_upgrade
@@ -45,7 +45,8 @@ src/nips/nip86.*          nip86 nips nip05 wot
 src/nips/nip43.*          nip86 nips
 src/nips/nip11.*          nip86 nips nip_registry nip05 wot
 src/nips/nip05.*          ctest:test_nip05 nip05 nip_registry nip86
-src/nips/wot.*            wot nip86 nips
+src/nips/wot.*            wot nip86 nips dm wot_fetch
+src/nips/nip17.*          dm nips qcache nip77 wot consistency
 src/*/https_*             nip05 acquire_tls
 src/*/acquire_tls.*       acquire_tls nip05
 src/nips/nip_registry.*   nip_registry nips

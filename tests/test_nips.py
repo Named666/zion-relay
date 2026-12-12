@@ -3,7 +3,7 @@
 Usage: tests/test_nips.py [section ...]   (default: all sections)"""
 import json, sys, time
 sys.path.insert(0, __import__("os").path.dirname(__file__))
-from ngtest import Key, WS, check, summary
+from ngtest import Key, WS, check, dm_sender, summary
 from ngtest import Relay as _Relay
 
 # NIP-42 is on by default with a lazy challenge (nip42 = 1); most sections
@@ -285,12 +285,13 @@ def nip45():
     check("non-hex tag value -> hll from sha256 offset", end and len(end[2].get("hll", "")) == 512 and end[2]["count"] == 0, end)
     _, end = w.req("two", {"kinds": [3], "#p": [target.pk]}, {"kinds": [7]}, verb="COUNT")
     check("two filters -> plain count, no hll", end and end[2].get("count") == 40 and "hll" not in end[2], end)
+    s = dm_sender(r.port, Key(), me, other)       # me and other follow the authenticated sender
     for rcpt in (me, me, other):
-        w.publish(Key().ev("wrapped", 1059, [["p", rcpt.pk]]))
+        m = s.publish(Key().ev("wrapped", 1059, [["p", rcpt.pk]])); assert m and m[2], m
     _, end = w.req("dm", {"kinds": [1059], "#p": [me.pk]}, verb="COUNT")
     check("COUNT kind 1059 unauthenticated -> CLOSED auth-required:", end and end[0] == "CLOSED" and end[2].startswith("auth-required:"), end)
     _, end = w.req("all", {}, verb="COUNT")
-    check("COUNT without kinds does not count gift wraps", end and end[0] == "COUNT" and end[2]["count"] == 40, end)
+    check("COUNT without kinds does not count gift wraps (40 + 2 follow lists)", end and end[0] == "COUNT" and end[2]["count"] == 42, end)
     m = w.auth(me, "ws://127.0.0.1")
     check("AUTH ok", m and m[2] is True, m)
     _, end = w.req("dm2", {"kinds": [1059], "#p": [me.pk]}, verb="COUNT")
@@ -305,7 +306,8 @@ def nip45():
 @section
 def nip17():
     """NIP-17/59 gift wraps: auth-required CLOSED, recipient deletion (step 5)."""
-    r = Relay(); w = WS(r.port); pub = WS(r.port); me = Key(); other = Key()
+    r = Relay(); w = WS(r.port); me = Key(); other = Key()
+    pub = dm_sender(r.port, Key(), me, other)     # XΞS t92u: authenticated sender both recipients follow
     wrapper = Key()
     mine = [Key().ev("wrap", 1059, [["p", me.pk]]) for _ in range(2)] + [wrapper.ev("wrap3", 1059, [["p", me.pk]])]
     theirs = Key().ev("wrap", 1059, [["p", other.pk]])
@@ -346,7 +348,8 @@ def nip62():
     r = Relay(); w = WS(r.port); k = Key(); other = Key(); now = int(time.time())
     old = k.ev("old", 1, [], ca=now - 100)
     wrap = Key().ev("wrap", 1059, [["p", k.pk]])
-    for e in (old, wrap): w.publish(e)
+    m = w.publish(old); assert m and m[2], m
+    m = dm_sender(r.port, Key(), k).publish(wrap); assert m and m[2], m
     m = w.publish(k.ev("bye", 62, [["relay", "ALL_RELAYS"]], ca=now - 50))
     check("vanish request accepted", m and m[2] is True, m)
     evs, _ = w.req("a", {"ids": [old["id"], wrap["id"]]})
@@ -378,7 +381,8 @@ def nip50():
     other = k.ev("bitcoin only", 1, [], ca=now - 5)
     art = k.ev("Long form about Nostr APPS", 30023, [["d", "x"]], ca=now - 20)
     dm = k.ev("nostr apps", 4, [["p", k.pk]], ca=now - 1)
-    for e in (best, ok1, other, art, dm): w.publish(e)
+    m = w.auth(k, "ws://127.0.0.1"); assert m and m[2], m   # a note to self: only AUTH is needed
+    for e in (best, ok1, other, art, dm): m = w.publish(e); assert m and m[2], m
     evs, end = w.req("s1", {"search": "nostr apps"})
     ids = [e["id"] for e in evs]
     check("search returns only matching, non-encrypted events", set(ids) == {best["id"], ok1["id"], art["id"]}, ids)
@@ -819,7 +823,7 @@ def nip67():
     check("limit:0 (live only) -> neither hint", end[2] == [], end)
     got, end = w.req("gw", {"limit": 1, "kinds": [1]})
     check("no AUTH-gated data -> no \"auth\"", "auth" not in end[2], end)
-    w.publish(Key().ev("wrap", 1059, [["p", a.pk]]))
+    m = dm_sender(r.port, Key(), a).publish(Key().ev("wrap", 1059, [["p", a.pk]])); assert m and m[2], m
     got, end = w.req("kl", {"limit": 10})
     check("kind-less REQ before AUTH (gift wraps withheld) -> \"auth\", challenge sent earlier",
           "auth" in end[2] and w.challenge is not None, (end, w.challenge))
@@ -887,10 +891,15 @@ def auth_lazy():
     check("no AUTH challenge on connect", m is None, m)
     wrap = Key().ev("wrap", 1059, [["p", me.pk]])
     m = pub.publish(wrap)
-    check("gift wrap stored (anyone may publish one)", m and m[2] is True, m)
+    check("gift wrap before AUTH -> OK false auth-required: (XΞS t92u)", m and m[2] is False and m[3].startswith("auth-required:"), m)
+    third = Key()
+    so = dm_sender(r.port, other, me, third)      # me and third follow other
+    sm = dm_sender(r.port, me, other)             # other follows me
+    m = so.publish(wrap)
+    check("gift wrap stored (authenticated sender the recipient follows)", m and m[2] is True, m)
     dm_in = other.ev("cipher", 4, [["p", me.pk]]); dm_out = me.ev("cipher", 4, [["p", other.pk]])
-    dm_x = other.ev("cipher", 4, [["p", Key().pk]])
-    for e in (dm_in, dm_out, dm_x): m = pub.publish(e); assert m and m[2], m
+    dm_x = other.ev("cipher", 4, [["p", third.pk]])
+    for c, e in ((so, dm_in), (sm, dm_out), (so, dm_x)): m = c.publish(e); assert m and m[2], m
     _, end = w.req("dm", {"kinds": [4], "#p": [me.pk]})
     check("REQ kind 4 before AUTH -> CLOSED auth-required: + challenge", end and end[0] == "CLOSED"
           and end[2].startswith("auth-required:") and w.challenge is not None, (end, w.challenge))

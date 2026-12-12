@@ -10,7 +10,7 @@ REQs coalesce, a key is admitted only on its second miss, and the cache is bound
 from the relay's shutdown stats line."""
 import os, re, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary, until
+from ngtest import Key, WS, Relay, check, dm_sender, summary, until
 
 def stats(r):
     r.stop()
@@ -94,8 +94,9 @@ print("  stats:", st)
 
 # viewer isolation: AUTH-ed viewers bypass; anonymous never see gift wraps
 r = Relay("nip42 = 1\nquery_cache_mb = 16\n")
-anon, authed, pub = WS(r.port), WS(r.port), WS(r.port)
+anon, authed = WS(r.port), WS(r.port)
 me = Key()
+pub = dm_sender(r.port, Key(), me)
 wrap = Key().ev("wrap", 1059, [["p", me.pk]], now)
 pub.publish(wrap); pub.publish(Key().ev("hi", 1, [], now))
 a1, _ = anon.req("x", {"limit": 10})

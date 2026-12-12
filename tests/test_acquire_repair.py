@@ -23,7 +23,7 @@ def has(relay, eid, secs):
         time.sleep(0.3)
 
 def catcher(up, extra=""):
-    return Relay(f"acquire = 1\nacquire_relay = {up.url}\nacquire_hinted_relays = 0\nacquire_cursor_overlap_secs = 60\n"
+    return Relay(f"acquire = 1\nacquire_firehose = 1\nacquire_relay = {up.url}\nacquire_hinted_relays = 0\nacquire_cursor_overlap_secs = 60\n"
                  f"stats_log_secs = 1\n{extra}")
 
 def published(up, ev):

@@ -7,7 +7,7 @@ A wot on, depth 2, 3 vouches (the defaults are 3 / 2, XΞS t87u, checked in D): 
 B bans: NIP-86 banpubkey/unbanpubkey edit ban_file (npub per line), a hand
   edit reloads, bans win over trust and the allow list, the allow list is a
   union with trust, a config ban, migration of old database ban rows
-C depth 0 (owner, admins, DMs), depth 1, vouches 0, depth 3 rings (judged once,
+C depth 0 (owner, admins; DMs by the recipient's follow list), depth 1, vouches 0, depth 3 rings (judged once,
   rejected keys never vouch); a restart and a
   live SIGUSR2 handover (the snapshot is rebuilt before serving)
 D configuration: owner as npub, wot on without an owner refuses to start
@@ -97,8 +97,16 @@ def main():
     check("A E publishes after the refresh", ok(pub_until(w, lambda: E.ev("added"), ok)))
     check("A D is refused after the refresh", refused(pub_until(w, lambda: D.ev("dropped"), refused)))
     check("A Y lost D's vouch: refused again", refused(pub_until(w, lambda: Y.ev("2 vouches again"), refused)))
-    check("A a NIP-17 gift wrap to the owner from a throwaway key is accepted", ok(w.publish(Key().ev("x", 1059, [["p", O.pk]]))))
-    check("A a gift wrap to a stranger is refused", refused(w.publish(Key().ev("x", 1059, [["p", Z.pk]]))))
+    # DMs (XΞS t92u): decided by the recipient's follow list and the AUTH-ed sender, not by the web of trust
+    check("A a gift wrap to the owner before AUTH -> auth-required:", refused(w.publish(Key().ev("x", 1059, [["p", O.pk]])), "auth-required:"))
+    wa = WS(r.port); wa.auth(A, "ws://127.0.0.1")
+    wz = WS(r.port); wz.auth(Z, "ws://127.0.0.1")
+    check("A a gift wrap to the owner from a followed AUTH-ed sender is accepted", ok(wa.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    check("A ... from an AUTH-ed stranger is refused", refused(wz.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    check("A a gift wrap to a stranger with no follow list is refused", refused(wa.publish(Key().ev("x", 1059, [["p", Z.pk]]))))
+    check("A a kind 4 from the AUTH-ed sender, recipient follows: accepted", ok(wa.publish(A.ev("dm", 4, [["p", O.pk]]))))
+    check("A a kind 4 signed by someone else than the AUTH-ed key: refused", refused(wa.publish(B.ev("dm", 4, [["p", O.pk]]))))
+    wa.close(); wz.close()
     head, body = r.http("/", {"Accept": "application/nostr+json"})
     try: doc = json.loads(body)
     except ValueError: doc = {}
@@ -145,13 +153,17 @@ def main():
     r = wot("wot_depth = 0\nnip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     w = WS(r.port)
     w.publish(follows(O, A.pk))
-    wait_build(r, lambda d, n, l1, *a: l1 == 1)
+    b = wait_build(r, lambda d, *a: d == 0)
+    time.sleep(1.2); b = last_build(r)
+    check("C depth 0: ring 0 only, no follow lists read (XΞS t92u)", b is not None and b[2] == 0 and b[5] == 0, str(b))
     check("C depth 0: the owner and an admin publish", ok(w.publish(O.ev("o"))) and ok(w.publish(ADMIN.ev("admin"))))
     check("C depth 0: a follow's note is refused", refused(w.publish(A.ev("note"))))
-    check("C depth 0: a follow's kind 4 DM to the owner is accepted", ok(w.publish(A.ev("dm", 4, [["p", O.pk]]))))
-    check("C depth 0: a follow's kind 4 to someone else is refused", refused(w.publish(A.ev("dm", 4, [["p", Z.pk]]))))
-    check("C depth 0: a stranger's kind 4 to the owner is refused", refused(w.publish(Z.ev("dm", 4, [["p", O.pk]]))))
-    check("C depth 0: a gift wrap to the owner is accepted", ok(w.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    wa = WS(r.port); wa.auth(A, "ws://127.0.0.1"); wz = WS(r.port); wz.auth(Z, "ws://127.0.0.1")
+    check("C depth 0: a follow's AUTH-ed kind 4 DM to the owner is accepted", ok(wa.publish(A.ev("dm", 4, [["p", O.pk]]))))
+    check("C depth 0: a follow's kind 4 to someone without a follow list is refused", refused(wa.publish(A.ev("dm", 4, [["p", Z.pk]]))))
+    check("C depth 0: an AUTH-ed stranger's kind 4 to the owner is refused", refused(wz.publish(Z.ev("dm", 4, [["p", O.pk]]))))
+    check("C depth 0: a gift wrap to the owner over the follow's AUTH-ed connection is accepted", ok(wa.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    wa.close(); wz.close()
     w.close(); r.stop()
     r = wot("wot_depth = 1\n")
     w = WS(r.port)

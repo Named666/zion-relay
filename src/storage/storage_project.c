@@ -345,11 +345,16 @@ ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_
  * anywhere we can reach; hinted sessions after them only get the authors
  * that name them). lists[i] is a malloc'd comma-separated run of quoted
  * hex pubkeys (or NULL), counts[i] its length. */
-#define INTEREST_CTE \
-    "WITH r(pk) AS (SELECT DISTINCT unhex(trim(value)) FROM json_each('[\"' || replace(?1, ',', '\",\"') || '\"]')" \
-    "               WHERE length(trim(value)) = 64)," \
-    " i(pk) AS (SELECT pk FROM (SELECT pk FROM r WHERE pk IS NOT NULL UNION SELECT followed FROM follow_edge" \
-    "                          WHERE follower IN (SELECT pk FROM r)) ORDER BY pk LIMIT ?2)"
+#define INTEREST_ROOTS \
+    "WITH r(pk, o) AS (SELECT unhex(trim(value)), min(key) FROM json_each('[\"' || replace(?1, ',', '\",\"') || '\"]')" \
+    "                  WHERE length(trim(value)) = 64 GROUP BY 1),"
+#define INTEREST_CTE INTEREST_ROOTS \
+    " i(pk, o) AS (SELECT pk, pk FROM (SELECT pk FROM r WHERE pk IS NOT NULL UNION SELECT followed FROM follow_edge" \
+    "                                 WHERE follower IN (SELECT pk FROM r)) ORDER BY pk LIMIT ?2)"
+/* exactly the roots, in the caller's order (the web of trust: nearest ring
+ * first, so a REQ budget that cannot take them all drops the farthest) */
+#define INTEREST_EXACT INTEREST_ROOTS \
+    " i(pk, o) AS (SELECT pk, o FROM r WHERE pk IS NOT NULL ORDER BY o LIMIT ?2)"
 
 typedef struct { char *b; size_t n, cap; int count; } sbuf_t;
 static bool sb_add(sbuf_t *s, const char *hex) {
@@ -365,12 +370,15 @@ static bool sb_add(sbuf_t *s, const char *hex) {
     return true;
 }
 
-ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
+#define INTEREST_SELECT \
+        " SELECT lower(hex(i.pk))," \
+        "  (SELECT group_concat(DISTINCT ar.relay_id) FROM author_relay ar WHERE ar.pubkey = i.pk AND ar.direction IN (2, 3))" \
+        " FROM i ORDER BY i.o"
+ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           char **lists, int *counts) {
-    static const char sql[] = INTEREST_CTE
-        " SELECT lower(hex(i.pk)),"
-        "  (SELECT group_concat(DISTINCT ar.relay_id) FROM author_relay ar WHERE ar.pubkey = i.pk AND ar.direction IN (2, 3))"
-        " FROM i ORDER BY i.pk";
+    static const char sql_expand[] = INTEREST_CTE INTEREST_SELECT;
+    static const char sql_exact[] = INTEREST_EXACT INTEREST_SELECT;
+    const char *sql = expand ? sql_expand : sql_exact;
     sbuf_t sb[NG_ACQ_MAX_RELAYS];
     if (n_rel < 0 || n_rel > NG_ACQ_MAX_RELAYS) return NG_E_INVALID;
     memset(sb, 0, sizeof(sb));
@@ -411,14 +419,17 @@ ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t 
  * session, and not backing off (relay_source.retry_at <= now: after a
  * failure 2^failures minutes, at most 24 h; reset by a connection). Returns the
  * number written to ids/urls/authors (at most max), -1 on error. */
-int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
+#define HINTED_SELECT \
+        " SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n" \
+        " FROM i JOIN author_relay ar ON ar.pubkey = i.pk AND ar.direction IN (2, 3) AND ar.evidence_kind = 1" \
+        " JOIN relay_source rs ON rs.relay_id = ar.relay_id" \
+        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?3" \
+        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id"
+int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors) {
-    static const char sql[] = INTEREST_CTE
-        " SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
-        " FROM i JOIN author_relay ar ON ar.pubkey = i.pk AND ar.direction IN (2, 3) AND ar.evidence_kind = 1"
-        " JOIN relay_source rs ON rs.relay_id = ar.relay_id"
-        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?3"
-        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
+    static const char sql_expand[] = INTEREST_CTE HINTED_SELECT;
+    static const char sql_exact[] = INTEREST_EXACT HINTED_SELECT;
+    const char *sql = expand ? sql_expand : sql_exact;
     static const char discovered_sql[] =
         "SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
         " FROM author_relay ar JOIN relay_source rs ON rs.relay_id = ar.relay_id"

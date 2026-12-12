@@ -71,7 +71,7 @@ ws.close(); cat.stop()
 # With no acquire_interest, discovered NIP-65 write relays fill spare
 # acquisition slots and use the normal live/backfill stream.
 before = len(h1.reqs())
-cat = Relay(f"acquire = 1\nacquire_relay = {u1.url}\nacquire_hinted_relays = 1\n"
+cat = Relay(f"acquire = 1\nacquire_firehose = 1\nacquire_relay = {u1.url}\nacquire_hinted_relays = 1\n"
             f"acquire_hinted_private = 1\nacquire_interest_refresh_secs = 1\n"
             f"acquire_tls_ca_file = {ca}\nacquire_fetch_misses = 0\n")
 ws = WS(cat.port)

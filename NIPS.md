@@ -34,18 +34,18 @@ decision: NOSTR_COMPATABILITY.md "NIP support decisions".
 | [13](https://github.com/nostr-protocol/nips/blob/master/13.md) | Proof of Work | yes | min_pow_difficulty |
 | [15](https://github.com/nostr-protocol/nips/blob/master/15.md) | Nostr Marketplace | no | now the client-side Marketplace NIP (unrecommended). The old NIP-15 (EOSE) is NIP-01 EOSE |
 | [16](https://github.com/nostr-protocol/nips/blob/master/16.md) | Event Treatment | yes | moved to NIP-01: replaceable and ephemeral kinds |
-| [17](https://github.com/nostr-protocol/nips/blob/master/17.md) | Private Direct Messages | when nip42 != 0 (default 1) | gift wraps served only to their authenticated recipient |
+| [17](https://github.com/nostr-protocol/nips/blob/master/17.md) | Private Direct Messages | when nip42 != 0 (default 1) | gift wraps accepted only from an authenticated sender every recipient follows (stored kind 3), served only to their authenticated recipient; kinds 13 / 14 refused |
 | [20](https://github.com/nostr-protocol/nips/blob/master/20.md) | Command Results | yes | moved to NIP-01: OK with machine-readable prefixes |
 | [22](https://github.com/nostr-protocol/nips/blob/master/22.md) | Comment | no | now the client-side Comment NIP (kind 1111; #K/#E/#A/#I filters work). The old NIP-22 (created_at limits) is created_at_lower_limit / created_at_upper_limit |
 | [28](https://github.com/nostr-protocol/nips/blob/master/28.md) | Public Chat | no | kinds 40-44 stored and queryable; every kind 41 is kept (the spec allows, not requires, keeping only the newest). Client-side, unrecommended |
-| [29](https://github.com/nostr-protocol/nips/blob/master/29.md) | Relay-based Groups | when relay_secret_key_file is set |  |
+| [29](https://github.com/nostr-protocol/nips/blob/master/29.md) | Relay-based Groups | with the relay key (relay_secret_key_file, else the nsec.key generated beside the config: always) |  |
 | [33](https://github.com/nostr-protocol/nips/blob/master/33.md) | Parameterized Replaceable Events | yes | moved to NIP-01 as addressable events |
 | [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration Timestamp | yes |  |
 | [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Authentication of clients to relays | when nip42 != 0 (default 1) |  |
-| [43](https://github.com/nostr-protocol/nips/blob/master/43.md) | Relay Access Metadata and Requests | when nip43 = 1, nip42 != 0 and relay_secret_key_file is set |  |
+| [43](https://github.com/nostr-protocol/nips/blob/master/43.md) | Relay Access Metadata and Requests | when nip43 = 1 and nip42 != 0 (the relay key is always there) |  |
 | [45](https://github.com/nostr-protocol/nips/blob/master/45.md) | Counting results | yes | with HyperLogLog |
 | [50](https://github.com/nostr-protocol/nips/blob/master/50.md) | Search Capability | when search = 1 (default) | eventually consistent (docs/PERF-REFACTOR.md 8) |
-| [59](https://github.com/nostr-protocol/nips/blob/master/59.md) | Gift Wrap | when nip42 != 0 (default 1) |  |
+| [59](https://github.com/nostr-protocol/nips/blob/master/59.md) | Gift Wrap | when nip42 != 0 (default 1) | the wrap's author is a throwaway key: the authenticated connection is the sender (NIP-17 note) |
 | [62](https://github.com/nostr-protocol/nips/blob/master/62.md) | Request to Vanish | yes |  |
 | [67](https://github.com/nostr-protocol/nips/blob/master/67.md) | EOSE Completeness Hint | yes |  |
 | [70](https://github.com/nostr-protocol/nips/blob/master/70.md) | Protected Events | yes |  |

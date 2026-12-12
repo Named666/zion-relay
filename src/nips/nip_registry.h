@@ -19,7 +19,7 @@ typedef enum {
     NIP_WHEN_ALWAYS,        /* advertised unconditionally */
     NIP_WHEN_AUTH,          /* nip42 != 0 */
     NIP_WHEN_SEARCH,        /* search != 0 */
-    NIP_WHEN_RELAY_KEY,     /* relay_secret_key_file loaded */
+    NIP_WHEN_RELAY_KEY,     /* a relay key loaded (relay_secret_key_file or the generated nsec.key) */
     NIP_WHEN_NIP43,         /* nip43 = 1, nip42 != 0 and a relay key */
     NIP_WHEN_SYNC,          /* sync_enabled = 1 */
     NIP_WHEN_NIP86,         /* the NIP-86 API is active */

@@ -100,7 +100,7 @@ fake = Fake([script1, script2])
 good3 = k.ev("good three", 1, [], now - 1)
 fake2 = Fake([[["CLOSED", L, "rate-limited: slow down"]], [["EVENT", L, good3], ["EOSE", L]]], per_req=True)
 
-cat = Relay(f"acquire = 1\nacquire_fetch_misses = 0\nacquire_relays = ws://127.0.0.1:{fake.port},ws://127.0.0.1:{fake2.port}\nacquire_reconnect_min_ms = 100\n"
+cat = Relay(f"acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_relays = ws://127.0.0.1:{fake.port},ws://127.0.0.1:{fake2.port}\nacquire_reconnect_min_ms = 100\n"
             "acquire_reconnect_max_ms = 500\nmax_message_length = 64K\nmax_event_size = 16K\nacquire_backfill_jobs = 0\n")
 
 
@@ -142,7 +142,7 @@ try:
 except OSError as e:
     fake6 = None; print("skip IPv6:", e)
 if fake6:
-    cat6 = Relay(f"acquire = 1\nacquire_fetch_misses = 0\nacquire_relay = ws://[::1]:{fake6.port}\nacquire_relay = ws://[::1]:{fake6.port}/second\n"
+    cat6 = Relay(f"acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_relay = ws://[::1]:{fake6.port}\nacquire_relay = ws://[::1]:{fake6.port}/second\n"
                  "acquire_max_subs_per_relay = 1\nacquire_backfill_jobs = 1\n")
     t0 = time.monotonic()
     def have6(eid):

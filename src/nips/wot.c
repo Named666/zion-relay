@@ -12,11 +12,12 @@
  * the previous ring's accepted keys; it stops early when a ring adds no
  * one. wot_depth caps the rounds, wot_vouches filters each one. Admission
  * by wot_depth (0..6):
- *   0  ring 0, and DMs to the owner: kind 4 from ring 1, and NIP-17 gift
- *      wraps (kind 1059) addressed to the owner from anyone (their author is
- *      a throwaway key: the only way NIP-17 can reach the owner)
+ *   0  ring 0 only
  *   N  rings 0..N (default 3)
- * Gift wraps and DMs to the owner are accepted at every depth. Exempt at
+ * DMs (kinds 4, 1059, 21059) are not judged here: nip17.c admits them from
+ * a NIP-42 authenticated sender whom every recipient follows, at every
+ * depth and with wot off (XΞS t92u; it replaces the old depth-0 DM rule and
+ * "gift wraps to the owner from anyone"). Exempt at
  * every depth: the owner, the relay's own key, NIP-86 admins and allowed
  * authors, NIP-43 members. Bans (ban_file, banned_pubkeys, NIP-86) are
  * checked by the core and NIP-86 and always win.
@@ -29,12 +30,18 @@
  * without a snapshot. Rebuilt when a stored kind 3 / 5 / 62 comes from a
  * key whose list is part of the graph (on_event_committed, writer thread:
  * one probe and an atomic flag), at most every max(1 s, 10 x the last build
- * time), and in full every wot_refresh_interval. After a full build the
- * missing lists (graph authors with no stored kind 3) are asked of the
- * acquisition upstreams (nip_plugin_fetch_authors: acquire_fetch, when
- * acquire = 1); what arrives is stored through the normal pipeline and
- * triggers the next rebuild. The writer is never touched: the snapshot is
- * memory only and is rebuilt from the database after a restart or exec. */
+ * time), and in full every wot_refresh_interval. Trust-first fetch (XΞS
+ * t92u): after every build, and every FETCH_RETRY_MS while lists are
+ * missing, the missing lists (graph authors with no stored kind 3, nearest
+ * ring first: the owner's, then ring 1's ...) are asked of the acquisition
+ * upstreams (nip_plugin_fetch_authors: kinds 0 / 3 / 10002, acquire = 1;
+ * the acquirer asks each author at most once per 10 minutes); what arrives
+ * is stored through the normal pipeline and triggers the next rebuild. The
+ * accepted keys, nearest first, are also the acquirer's authors of interest
+ * (nip_plugin_set_interest_authors): their acquire_filter events are
+ * fetched by author, routed by NIP-65 where known. The writer is never
+ * touched: the snapshot is memory only and is rebuilt from the database
+ * after a restart or exec. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +53,7 @@
 #include "nip_plugin.h"
 #include "nip43.h"
 #include "nip86.h"
+#include "nip17.h"
 #include "crypto.h"
 #include "hex.h"
 #include "json_lite.h"
@@ -54,7 +62,8 @@
 
 #define CHUNK        500                /* authors per kind-3 scan */
 #define SCAN_CAP     100000
-#define FETCH_MAX    256                /* missing lists asked for per full build */
+#define FETCH_MAX    256                /* missing lists asked for per build */
+#define FETCH_RETRY_MS 30000            /* missing lists asked again (the acquirer drops repeats within 10 min) */
 #define POLL_MS      250
 #define HOP_MASK     0x7f
 #define RINGS        7                  /* rings 0..6: wot_depth max (XΞS t87u) */
@@ -272,8 +281,8 @@ static long long now_ms(void) {
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Lists that shape the graph: ring 0's always (ring 1 is also the depth-0
- * DM rule), then rings 1 .. depth - 1. */
+/* Lists that matter: ring 0's always (they shape ring 1, and the owner's is
+ * what DMs to the owner are checked against), then rings 1 .. depth - 1. */
 static int last_list_level(void) { return depth() >= 2 ? depth() - 1 : 0; }
 
 /* Ring 0: the owner and the NIP-86 admins (hex, comma or space separated). */
@@ -300,7 +309,7 @@ static snap_t *build(void) {
     if (!b.t) return NULL;
     bool ok = put_level0(b.t);
     bcur = &b;
-    for (int lvl = 1; ok && !b.oom && lvl <= (depth() > 1 ? depth() : 1); lvl++) {   /* ring 1 always: the DM rule */
+    for (int lvl = 1; ok && !b.oom && lvl <= depth(); lvl++) {
         b.level = lvl; b.last_ring = lvl;
         b.need = lvl >= 2 && vouches > 1 ? (uint32_t) vouches : 1;
         size_t n = 0;
@@ -343,6 +352,7 @@ static void publish(snap_t *t) {
 
 /* Ask the upstreams for missing lists (nearest levels first), when acquisition can. */
 static void fetch_missing(const snap_t *t) {
+    if (!t) return;
     nip_fetch_authors_fn fetch = nip_plugin_fetch_authors();
     if (!t->missing || !fetch) return;
     char (*a)[65] = (char (*)[65]) malloc(FETCH_MAX * sizeof *a);
@@ -365,7 +375,8 @@ static void *wot_main(void *arg) {
     (void) arg;
     bool db = !store->thread_open || store->thread_open(true);
     if (!db) fprintf(stderr, "wot: no read connection; trust stays at the owner\n");
-    long long next_full = 0, next_ok = 0;
+    long long next_full = 0, next_ok = 0, next_fetch = 0;
+    size_t last_n = 0;
     char admins[sizeof ng_info()->nip86_admins] = "";
     for (;;) {
         long long t = now_ms();
@@ -378,14 +389,22 @@ static void *wot_main(void *arg) {
             ng_atomic_store(&dirty, false);
             snap_t *s = build();
             if (s) {
-                if (full) fetch_missing(s);
+                fetch_missing(s);                        /* trust first: the nearest missing lists */
+                next_fetch = now_ms() + FETCH_RETRY_MS;
                 long long gap = (long long) s->build_ms * 10;
                 next_ok = now_ms() + (gap > 1000 ? gap : 1000);
+                bool grew = s->n != last_n;
+                last_n = s->n;
                 publish(s);
+                if (grew) nip_plugin_interest_bump();    /* the acquirer refreshes its by-author lists */
             } else {
                 next_ok = now_ms() + 5000;
             }
             if (full) next_full = now_ms() + (long long) ng_cfg()->wot.refresh_interval * 1000;
+        }
+        if (db && now_ms() >= next_fetch) {            /* upstreams may have opened since: ask again */
+            next_fetch = now_ms() + FETCH_RETRY_MS;
+            fetch_missing(cur);                          /* only this thread replaces cur */
         }
         pthread_mutex_lock(&mu);
         if (!first_done) { first_done = true; pthread_cond_broadcast(&cv); }
@@ -448,19 +467,13 @@ static bool exempt(const event_t *ev) {
            nip86_write_allowed(ev) || nip43_is_member(ev->pubkey);
 }
 
-static void tags_owner(const uint8_t k[32], void *arg) { if (!memcmp(k, owner_key, 32)) *(bool *) arg = true; }
-
 static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
     (void) c; (void) ctx;
     if (!wot_enforced() || exempt(ev)) return true;
+    if (nip17_restricted_kind(ev->kind)) return true;   /* DMs: nip17_dm_admit decides (the recipient's follows) */
     uint8_t k[32];
     int l = hex_decode(ev->pubkey, 32, k) ? level_of(k) : -1;
     if (l >= 0 && l <= depth()) return true;
-    if (ev->kind == 1059 || (ev->kind == 4 && l == 1)) {   /* l == 1: depth 0 (else trusted above) */    /* a DM to the owner (NIP-17 gift wrap: any author) */
-        bool to_owner = false;
-        each_p(ev->tags_json, ev->tags_json_len, tags_owner, &to_owner);
-        if (to_owner) return true;
-    }
     ng_atomic_fetch_add(&c_refused, 1);
     if (l == -2) snprintf(reason, rs, "restricted: the web of trust is loading; try again in a moment");
     else snprintf(reason, rs, "restricted: this relay only accepts events from its web of trust");
@@ -486,4 +499,31 @@ static nip_plugin_t wot_plugin = {
     .stop = stop,
 };
 
-__attribute__((constructor)) static void wot_register(void) { nip_plugin_register(&wot_plugin); }
+/* The acquirer's authors of interest: the accepted keys, nearest ring first
+ * (writer thread, under the read lock). NULL when wot is off or empty. */
+static char *interest_authors(int max, int *count) {
+    *count = 0;
+    if (!wot_enforced() || max <= 0) return NULL;
+    pthread_rwlock_rdlock(&lock);
+    char *b = NULL;
+    if (cur && cur->n) {
+        size_t cap = (size_t) (cur->n < (size_t) max ? cur->n : (size_t) max) * 65 + 1, n = 0;   /* "hex,hex" */
+        b = (char *) malloc(cap);
+        for (int hop = 1; b && hop <= depth() + 1 && hop <= RINGS && *count < max; hop++)
+            for (size_t i = 0; i < cur->cap && *count < max; i++) {
+                if ((cur->s[i].hop & HOP_MASK) != hop) continue;
+                if (n) b[n++] = ',';
+                hex_encode(cur->s[i].k, 32, b + n); n += 64;
+                (*count)++;
+            }
+        if (b) b[n] = '\0';
+    }
+    pthread_rwlock_unlock(&lock);
+    if (b && !*count) { free(b); b = NULL; }
+    return b;
+}
+
+__attribute__((constructor)) static void wot_register(void) {
+    nip_plugin_register(&wot_plugin);
+    nip_plugin_set_interest_authors(interest_authors);
+}

@@ -21,7 +21,8 @@ static const nip_info_t rows[] = {
     { 15, "Nostr Marketplace", NIP_URL("15"), NIP_WHEN_NEVER,
       "now the client-side Marketplace NIP (unrecommended). The old NIP-15 (EOSE) is NIP-01 EOSE" },
     { 16, "Event Treatment", NIP_URL("16"), NIP_WHEN_ALWAYS, "moved to NIP-01: replaceable and ephemeral kinds" },
-    { 17, "Private Direct Messages", NIP_URL("17"), NIP_WHEN_AUTH, "gift wraps served only to their authenticated recipient" },
+    { 17, "Private Direct Messages", NIP_URL("17"), NIP_WHEN_AUTH,
+      "gift wraps accepted only from an authenticated sender every recipient follows (stored kind 3), served only to their authenticated recipient; kinds 13 / 14 refused" },
     { 20, "Command Results", NIP_URL("20"), NIP_WHEN_ALWAYS, "moved to NIP-01: OK with machine-readable prefixes" },
     { 22, "Comment", NIP_URL("22"), NIP_WHEN_NEVER,
       "now the client-side Comment NIP (kind 1111; #K/#E/#A/#I filters work). The old NIP-22 (created_at limits) is created_at_lower_limit / created_at_upper_limit" },
@@ -34,7 +35,7 @@ static const nip_info_t rows[] = {
     { 43, "Relay Access Metadata and Requests", NIP_URL("43"), NIP_WHEN_NIP43, "" },
     { 45, "Counting results", NIP_URL("45"), NIP_WHEN_ALWAYS, "with HyperLogLog" },
     { 50, "Search Capability", NIP_URL("50"), NIP_WHEN_SEARCH, "eventually consistent (docs/PERF-REFACTOR.md 8)" },
-    { 59, "Gift Wrap", NIP_URL("59"), NIP_WHEN_AUTH, "" },
+    { 59, "Gift Wrap", NIP_URL("59"), NIP_WHEN_AUTH, "the wrap's author is a throwaway key: the authenticated connection is the sender (NIP-17 note)" },
     { 62, "Request to Vanish", NIP_URL("62"), NIP_WHEN_ALWAYS, "" },
     { 67, "EOSE Completeness Hint", NIP_URL("67"), NIP_WHEN_ALWAYS, "" },
     { 70, "Protected Events", NIP_URL("70"), NIP_WHEN_ALWAYS, "" },
@@ -54,8 +55,8 @@ const char *nip_when_text(nip_when_t when) {
     case NIP_WHEN_ALWAYS:    return "yes";
     case NIP_WHEN_AUTH:      return "when nip42 != 0 (default 1)";
     case NIP_WHEN_SEARCH:    return "when search = 1 (default)";
-    case NIP_WHEN_RELAY_KEY: return "when relay_secret_key_file is set";
-    case NIP_WHEN_NIP43:     return "when nip43 = 1, nip42 != 0 and relay_secret_key_file is set";
+    case NIP_WHEN_RELAY_KEY: return "with the relay key (relay_secret_key_file, else the nsec.key generated beside the config: always)";
+    case NIP_WHEN_NIP43:     return "when nip43 = 1 and nip42 != 0 (the relay key is always there)";
     case NIP_WHEN_SYNC:      return "when sync_enabled = 1 (default 0)";
     case NIP_WHEN_NIP86:     return "when the API is active (nip86 = auto with an admin and a URL)";
     case NIP_WHEN_VERIFIED:  return "when verified_users_mode = enabled (default disabled)";

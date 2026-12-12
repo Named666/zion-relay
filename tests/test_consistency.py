@@ -77,6 +77,8 @@ for i in range(60):                                 # replies, reactions, repost
     kind = random.choice((1, 7, 6))
     pub(k.ev(text() if kind == 1 else "+" if kind == 7 else "", kind, [["e", t["id"]], ["p", t["pubkey"]]], now + 200 + i))
 pub(V.ev("vanishword " + text(), 1, [], now + 300))
+pub(keys[1].ev("", 3, [["p", keys[0].pk]], now + 300))   # XΞS t92u: the recipient follows the sender
+m = ws.auth(keys[0], "ws://127.0.0.1"); assert m and m[2], m
 pub(keys[0].ev("secretword dm", 4, [["p", keys[1].pk]], now + 301))
 for k in keys:                                      # follow lists, then replaced
     pub(k.ev("", 3, [["p", x.pk] for x in random.sample(keys, 3)], now + 310))

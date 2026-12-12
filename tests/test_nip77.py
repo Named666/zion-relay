@@ -13,7 +13,7 @@ per-connection session limits, idle reclaim, item cap, search filters.
 Usage: RELAY_BIN=$PWD/build/main python tests/test_nip77.py"""
 import json, os, random, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, Relay, WS, check, summary
+from ngtest import Key, Relay, WS, check, dm_sender, summary
 
 from neg_client import INITIATORS, C, Init, recv_sub, sync, items_of, publish_all
 
@@ -44,10 +44,14 @@ old_meta = alice.ev('{"name":"old"}', 0, [], base + 100)
 new_meta = alice.ev('{"name":"new"}', 0, [], base + 200)
 dm = bob.ev("cipher", 4, [["p", alice.pk]], base + 7000)
 wrap = Key().ev("wrap", 1059, [["p", alice.pk]], base + 7001)
-n_ok = publish_all(w, pub + [deleted, old_meta, new_meta, dm, wrap])
+n_ok = publish_all(w, pub + [deleted, old_meta, new_meta])
+s = dm_sender(r.port, bob, alice)                   # XΞS t92u: alice follows bob, bob is authenticated
+n_ok += publish_all(s, [dm, wrap])
 n_ok += publish_all(w, [alice.ev("", 5, [["e", deleted["id"]]], base + 6001)])
 check("events stored", n_ok >= len(pub) + 5, n_ok)
 visible = items_of(pub + [new_meta])
+evs, _ = w.req("k3", {"kinds": [3]})                 # alice's follow list (dm_sender)
+visible += items_of(evs)
 evs, _ = w.req("k5", {"kinds": [5]})
 visible += items_of(evs)
 vis_ids = {i for _, i in visible}

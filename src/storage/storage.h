@@ -392,9 +392,11 @@ typedef struct storage_context {
      * all known authors when roots_csv is empty; wss:// only, not backing off after failures
      * (relay_source.retry_at <= now); up to max, most authors first. */
     int (*project_step)(int max, int64_t *applied_seq);
-    ng_status_t (*interest)(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
+    /* expand: the roots and whom they follow (acquire_interest); false: exactly
+     * the roots (the web of trust's accepted keys, already capped). */
+    ng_status_t (*interest)(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                             char **lists, int *counts);
-    int (*hinted)(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
+    int (*hinted)(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                   int max, int64_t *ids, char (*urls)[256], int *authors);
 } storage_context_t;
 

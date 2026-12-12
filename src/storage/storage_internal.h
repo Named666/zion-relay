@@ -86,9 +86,9 @@ extern ng_atomic_bool ngdb_proj_on;
 #define PJ_FRESH_MAX   4096             /* outbox rows a projection read checks for pending changes (else: the generic path) */
 int ngdb_project_step(int max, int64_t *applied_seq);
 ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
-ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
+ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           char **lists, int *counts);
-int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
+int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors);
 
 /* Engagement top-K views (storage_rank.c): the policy index of a
