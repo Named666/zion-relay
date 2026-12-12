@@ -15,7 +15,7 @@ rm -rf "$L"; mkdir -p "$L"
 # Longest first (they bound the wall time).
 ALL="consistency acquire mirror zdr overload nips nips_sqlite memidx_crash acquire_bad fetch sub_release zdr_live zdr_services plain_policy zdr_quiet nob_upgrade
 acquire_targeted acquire_hinted acquire_tls acquire_repair rebind durability wal_truncate qcache tls
-segment nip77 nip86 nip_compat nip_compat_sqlite nip_registry nip05 negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
+segment nip77 nip86 nip_compat nip_compat_sqlite nip_registry nip05 wot negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
 interest_share metrics export backup migration follow_list replaceable_compat
 replaceable_compat_sqlite reload config listen_backlog nip13 core dedupe dedupe_norecent
 strfry_interop ws_conformance"
@@ -30,7 +30,7 @@ listen_port() { local n p; for n in $(seq 1200); do
 # running (RELAY_URL, RELAY_DB).
 with_relay() {
   local d p rc; d=$(mktemp -d /tmp/ngsuite.XXXXXX)
-  printf '%s\n' "$1" > $d/r.conf; shift
+  printf 'wot = off\n%s\n' "$1" > $d/r.conf; shift      # the web of trust is on by default (needs an owner)
   $B --port 0 --db $d/t.sqlite --config $d/r.conf > $d/relay.log 2>&1 & local pid=$!
   p=$(listen_port $d/relay.log $pid) || { echo "relay did not listen"; cat $d/relay.log; kill $pid; return 1; }
   RELAY_URL=ws://127.0.0.1:$p RELAY_DB=$d/t.sqlite "$@"; rc=$?

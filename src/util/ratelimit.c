@@ -9,11 +9,15 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <libgen.h>
 
 #include "platform/ng_alloc.h"
 #include "crypto.h"
 #include "platform/ng_atomic.h"
 #include "hex.h"
+#include "ng_config.h"
 
 #define RL_SLOTS (1u << 16)     /* per row; two rows per enabled class */
 
@@ -36,6 +40,7 @@ typedef struct rl_state {
     bool own_tat[RL_CLASSES];   /* this state allocated classes[c].tat */
     uint64_t seed[2];
     unsigned char (*ban_pk)[32]; size_t ban_pk_n;
+    uint32_t *ban_pk_h; size_t ban_pk_hmask;    /* open addressing: index + 1 into ban_pk (O(1) lookups) */
     unsigned char (*ban_ip)[16]; size_t ban_ip_n;
     rl_net_t *trust; size_t trust_n;
     rl_net_t *plain; size_t plain_n;
@@ -144,7 +149,12 @@ bool rl_pubkey_banned(const char *hex) {
     if (!S || !S->ban_pk_n || !hex) return false;
     unsigned char k[32];
     if (!hex_decode(hex, 32, k)) return false;
-    return bsearch(k, S->ban_pk, S->ban_pk_n, 32, cmp32) != NULL;
+    uint64_t h; memcpy(&h, k, 8);
+    for (size_t i = (size_t) (h * 0x9E3779B97F4A7C15ull) & S->ban_pk_hmask;; i = (i + 1) & S->ban_pk_hmask) {
+        uint32_t x = S->ban_pk_h[i];
+        if (!x) return false;
+        if (!memcmp(S->ban_pk[x - 1], k, 32)) return true;
+    }
 }
 
 int rl_parse_peer(const char *peer, unsigned char out[16]) {
@@ -347,9 +357,27 @@ static ng_status_t add_list(vec_t *v, const char *list, ng_status_t (*add)(vec_t
     return NG_OK;
 }
 
+/* One ban-file pubkey token: npub or 64 hex. */
+static bool token_key(const char *s, size_t n, unsigned char k[32]) {
+    char buf[80], hex[65]; size_t got;
+    if (n == 0 || n >= sizeof buf) return false;
+    memcpy(buf, s, n); buf[n] = '\0';
+    if (n == 63) return ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, k);
+    return n == 64 && hex_to_bytes(buf, 64, k, 32, &got);
+}
+
+static ng_status_t add_token(vec_t *v, const char *s, size_t n) {
+    unsigned char k[32];
+    if (!token_key(s, n, k)) return NG_E_INVALID;
+    return vec_push(v, k) ? NG_OK : NG_E_NOMEM;
+}
+
+/* Lines: an npub or hex pubkey alone (the format NIP-86 writes), "pubkey <hex>",
+ * "ip <addr>"; # starts a comment. A missing file is an empty list (NIP-86
+ * creates it with its first ban). */
 static ng_status_t load_file(const char *path, vec_t *pk, vec_t *ip, unsigned *bad_line) {
     FILE *f = fopen(path, "r");
-    if (!f) return NG_E_IO;
+    if (!f) return errno == ENOENT ? NG_OK : NG_E_IO;
     char line[512];
     unsigned no = 0;
     ng_status_t st = NG_OK;
@@ -363,7 +391,7 @@ static ng_status_t load_file(const char *path, vec_t *pk, vec_t *ip, unsigned *b
         if (!*p) continue;
         if (!strncmp(p, "pubkey", 6) && (p[6] == ' ' || p[6] == '\t')) st = add_list(pk, p + 7, add_pubkey);
         else if (!strncmp(p, "ip", 2) && (p[2] == ' ' || p[2] == '\t')) st = add_list(ip, p + 3, add_ip);
-        else st = NG_E_INVALID;
+        else st = add_token(pk, p, strlen(p));
         if (st == NG_E_INVALID) *bad_line = no;
     }
     fclose(f);
@@ -381,7 +409,7 @@ static void dedup_sorted(vec_t *v) {
 
 static void state_free(rl_state_t *S) {
     for (int c = 0; c < RL_CLASSES; c++) if (S->own_tat[c]) free(S->classes[c].tat);
-    free(S->ban_pk); free(S->ban_ip); free(S->trust); free(S->plain); free(S);
+    free(S->ban_pk); free(S->ban_pk_h); free(S->ban_ip); free(S->trust); free(S->plain); free(S);
 }
 
 void rl_shutdown(void) {
@@ -413,7 +441,7 @@ static ng_status_t add_net(vec_t *v, const char *s, size_t n) {
     return vec_push(v, (const unsigned char *) &net) ? NG_OK : NG_E_NOMEM;
 }
 
-ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
+static ng_status_t configure(const rl_config_t *cfg, unsigned *bad_line) {
     unsigned dummy;
     if (!bad_line) bad_line = &dummy;
     *bad_line = 0;
@@ -452,6 +480,21 @@ ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
     if (ip.n) qsort(ip.p, ip.n, 16, cmp16);
     dedup_sorted(&pk); dedup_sorted(&ip);
     S->ban_pk = (unsigned char (*)[32]) pk.p; S->ban_pk_n = pk.n;
+    if (st == NG_OK && pk.n) {
+        size_t cap = 16;
+        while (cap < pk.n * 2) cap *= 2;
+        S->ban_pk_h = (uint32_t *) calloc(cap, sizeof *S->ban_pk_h);
+        if (!S->ban_pk_h) st = NG_E_NOMEM;
+        else {
+            S->ban_pk_hmask = cap - 1;
+            for (size_t i = 0; i < pk.n; i++) {
+                uint64_t h; memcpy(&h, S->ban_pk[i], 8);
+                size_t j = (size_t) (h * 0x9E3779B97F4A7C15ull) & S->ban_pk_hmask;
+                while (S->ban_pk_h[j]) j = (j + 1) & S->ban_pk_hmask;
+                S->ban_pk_h[j] = (uint32_t) i + 1;
+            }
+        }
+    }
     S->ban_ip = (unsigned char (*)[16]) ip.p; S->ban_ip_n = ip.n;
     S->trust = (rl_net_t *) (void *) tn.p; S->trust_n = tn.n;
     S->plain = (rl_net_t *) (void *) pn.p; S->plain_n = pn.n;
@@ -459,4 +502,133 @@ ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
     S->prev = old;
     ng_atomic_store_explicit(&current, (void *) S, NG_MO_RELEASE);
     return NG_OK;
+}
+
+/* ---- the last configuration, for rl_reload and the ban file ------------ */
+static pthread_mutex_t cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+static rl_config_t last;                /* strings owned (strdup), under cfg_mu */
+
+static char *dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
+
+static void last_set(const rl_config_t *c) {
+    free((char *) last.banned_pubkeys); free((char *) last.banned_ips); free((char *) last.ban_file);
+    free((char *) last.trusted_proxies); free((char *) last.plain_allow_from);
+    last = *c;
+    last.banned_pubkeys = dup_or_null(c->banned_pubkeys); last.banned_ips = dup_or_null(c->banned_ips);
+    last.ban_file = dup_or_null(c->ban_file); last.trusted_proxies = dup_or_null(c->trusted_proxies);
+    last.plain_allow_from = dup_or_null(c->plain_allow_from);
+}
+
+ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
+    pthread_mutex_lock(&cfg_mu);
+    ng_status_t st = configure(cfg, bad_line);
+    if (st == NG_OK && cfg != &last) last_set(cfg);
+    pthread_mutex_unlock(&cfg_mu);
+    return st;
+}
+
+ng_status_t rl_reload(void) {
+    pthread_mutex_lock(&cfg_mu);
+    unsigned line = 0;
+    ng_status_t st = configure(&last, &line);
+    pthread_mutex_unlock(&cfg_mu);
+    return st;
+}
+
+bool rl_pubkey_conf_banned(const char *hex) {
+    unsigned char k[32], e[32];
+    if (!hex || !hex_decode(hex, 32, k)) return false;
+    bool hit = false;
+    pthread_mutex_lock(&cfg_mu);
+    for (const char *p = last.banned_pubkeys ? last.banned_pubkeys : ""; *p && !hit;) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char *s0 = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+        hit = p > s0 && token_key(s0, (size_t) (p - s0), e) && !memcmp(e, k, 32);
+    }
+    pthread_mutex_unlock(&cfg_mu);
+    return hit;
+}
+
+/* Parse one ban-file line in place: its pubkey (true) and the comment after it. */
+static bool line_key(char *line, unsigned char k[32], char **comment) {
+    char *h = strchr(line, '#');
+    *comment = NULL;
+    if (h) { *h = '\0'; char *c = h + 1; while (*c == ' ') c++; size_t n = strlen(c); while (n && (c[n-1] == '\n' || c[n-1] == '\r')) c[--n] = '\0'; *comment = c; }
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "pubkey", 6) && (p[6] == ' ' || p[6] == '\t')) { p += 7; while (*p == ' ' || *p == '\t') p++; }
+    char *e = p;
+    while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '\r' && *e != ',') e++;
+    return token_key(p, (size_t) (e - p), k);
+}
+
+bool rl_foreach_ban_file(void (*cb)(const char *hex64, const char *reason, void *arg), void *arg) {
+    pthread_mutex_lock(&cfg_mu);
+    char *path = dup_or_null(last.ban_file);
+    pthread_mutex_unlock(&cfg_mu);
+    if (!path || !*path) { free(path); return true; }
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f) return errno == ENOENT;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned char k[32]; char *c, hex[65];
+        if (!line_key(line, k, &c)) continue;
+        hex_encode(k, 32, hex);
+        cb(hex, c ? c : "", arg);
+    }
+    fclose(f);
+    return true;
+}
+
+static pthread_mutex_t edit_mu = PTHREAD_MUTEX_INITIALIZER;
+
+ng_status_t rl_ban_file_edit(const char *hex, bool add, const char *reason) {
+    unsigned char k[32];
+    if (!hex || !hex_decode(hex, 32, k)) return NG_E_INVALID;
+    pthread_mutex_lock(&cfg_mu);
+    char *path = dup_or_null(last.ban_file);
+    pthread_mutex_unlock(&cfg_mu);
+    if (!path || !*path) { free(path); return NG_E_UNKNOWN; }
+    pthread_mutex_lock(&edit_mu);
+    ng_status_t st = NG_E_IO;
+    size_t plen = strlen(path);
+    char *tmp = (char *) malloc(plen + 8), *dir = strdup(path);
+    FILE *in = fopen(path, "r"), *out = NULL;
+    if (!tmp || !dir || (!in && errno != ENOENT)) goto done;
+    snprintf(tmp, plen + 8, "%s.tmp", path);
+    out = fopen(tmp, "w");
+    if (!out) goto done;
+    bool present = false, ok = true;
+    char line[512];
+    while (in && fgets(line, sizeof line, in)) {
+        char copy[512], *c; unsigned char lk[32];
+        memcpy(copy, line, sizeof copy);
+        bool mine = line_key(copy, lk, &c) && !memcmp(lk, k, 32);
+        if (mine) { present = true; if (!add) continue; }
+        size_t n = strlen(line);
+        ok = ok && fwrite(line, 1, n, out) == n && (n == 0 || line[n - 1] == '\n' || fputc('\n', out) != EOF);
+    }
+    if (add && !present) {
+        char npub[64], why[200];
+        size_t w = 0;
+        for (const char *r = reason ? reason : ""; *r && w < sizeof why - 1; r++) why[w++] = (*r == '\n' || *r == '\r') ? ' ' : *r;
+        why[w] = '\0';
+        if (!ng_config_encode_npub(hex, npub)) ok = false;
+        else ok = ok && fprintf(out, w ? "%s # %s\n" : "%s\n", npub, why) > 0;
+    }
+    ok = ok && fflush(out) == 0 && fsync(fileno(out)) == 0;
+    ok = fclose(out) == 0 && ok;
+    out = NULL;
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); goto done; }
+    int dfd = open(dirname(dir), O_RDONLY);      /* the rename itself durable */
+    if (dfd >= 0) { (void) fsync(dfd); close(dfd); }
+    st = rl_reload();
+done:
+    if (in) fclose(in);
+    if (out) { fclose(out); unlink(tmp); }
+    pthread_mutex_unlock(&edit_mu);
+    free(tmp); free(dir); free(path);
+    return st;
 }

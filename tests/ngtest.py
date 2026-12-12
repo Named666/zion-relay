@@ -200,7 +200,9 @@ class Relay:
         self.conf = os.path.join(self.dir, "nostrogotho.conf")
         # NG_TEST_CONF: extra config lines for every relay (e.g. "tag_index = sqlite"
         # to run a suite against the other tag index mode).
-        open(self.conf, "w").write(conf + ("\n" + os.environ["NG_TEST_CONF"] + "\n" if os.environ.get("NG_TEST_CONF") else ""))
+        # "wot = off" first: the web of trust is on by default and needs an owner
+        # key (docs/WOT.md); a test that wants it sets wot / owner itself (later lines win).
+        open(self.conf, "w").write("wot = off\n" + conf + ("\n" + os.environ["NG_TEST_CONF"] + "\n" if os.environ.get("NG_TEST_CONF") else ""))
         self.url = f"ws://127.0.0.1:{self.port}"
         self.env = dict(os.environ, **(env or {}))
         self.start()

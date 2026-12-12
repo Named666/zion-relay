@@ -48,6 +48,9 @@ void nip_plugins_stop(void) {
 static const nip_https_service_t *https_service;
 void nip_plugin_set_https(const nip_https_service_t *service) { https_service = service; }
 const nip_https_service_t *nip_plugin_https(void) { return https_service; }
+static nip_fetch_authors_fn fetch_authors;
+void nip_plugin_set_fetch_authors(nip_fetch_authors_fn fn) { fetch_authors = fn; }
+nip_fetch_authors_fn nip_plugin_fetch_authors(void) { return fetch_authors; }
 
 void nip_plugin_send_json(relay_conn_t *connection, const char *json) {
     if (connection && json) relay_conn_send(connection, json, strlen(json));

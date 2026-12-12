@@ -208,6 +208,14 @@ static bool load_relay_key(void) {
     return true;
 }
 
+/* The web of trust is on by default and needs the owner key (docs/WOT.md):
+ * without one, refuse (also --check-config) rather than run an open relay. */
+static bool wot_check(const ng_config_t *c) {
+    if (!c->wot.enabled || c->info.pubkey[0]) return true;
+    fprintf(stderr, "%s: the web of trust (wot = on, the default) needs the owner's key: set owner = <npub> or wot = off\n", config_path);
+    return false;
+}
+
 /* Rate limits and bans (ratelimit.h): at startup and on every reload (the
  * ban_file is re-read). On error the running policy stays. */
 static bool apply_policy(const ng_policy_t *p) {
@@ -225,7 +233,7 @@ static bool apply_policy(const ng_policy_t *p) {
     ng_status_t st = rl_configure(&rc, &line);
     if (st == NG_OK) return true;
     if (st == NG_E_IO) perror(p->ban_file);
-    else if (line) fprintf(stderr, "%s:%u: invalid ban entry (expected \"pubkey <hex>\" or \"ip <address>\")\n", p->ban_file, line);
+    else if (line) fprintf(stderr, "%s:%u: invalid ban entry (expected an npub or hex pubkey, \"pubkey <hex>\" or \"ip <address>\")\n", p->ban_file, line);
     else fprintf(stderr, "invalid banned_pubkeys / banned_ips / trusted_proxies / plain_allow_from entry: %s\n", ng_status_str(st));
     return false;
 }
@@ -460,11 +468,24 @@ static bool tls_files_changed(struct stat *last) {
     return changed;
 }
 
+/* The ban file (XΞS, t82u): an edit by hand or by NIP-86 reloads the bans,
+ * like a certificate renewal. */
+static bool ban_file_changed(struct stat *last) {
+    const char *f = ng_cfg()->policy.ban_file;
+    struct stat st;
+    if (!f[0] || stat(f, &st) != 0) memset(&st, 0, sizeof st);
+    if (same_file(&st, last)) return false;
+    *last = st;
+    return true;
+}
+
 static void *config_watch(void *arg) {
     (void) arg;
-    struct stat last, tls_last[2];
+    struct stat last, tls_last[2], ban_last;
     memset(tls_last, 0, sizeof tls_last);
+    memset(&ban_last, 0, sizeof ban_last);
     tls_files_changed(tls_last);                     /* the state at startup */
+    ban_file_changed(&ban_last);
     bool had = stat(config_path, &last) == 0;
     const bool poll = ng_cfg()->config_reload != 0;
     for (unsigned tick = 1; !ng_atomic_load(&watch_stop); tick++) {
@@ -480,6 +501,8 @@ static void *config_watch(void *arg) {
         }
         if (hup || changed) reload_config();
         else if (poll && tick % 10 == 5 && tls_files_changed(tls_last)) server_tls_reload(ng_cfg());
+        if (tick % 10 == 7 && ban_file_changed(&ban_last) && apply_policy(&ng_cfg()->policy))
+            fprintf(stderr, "bans: reloaded %s\n", ng_cfg()->policy.ban_file);
         if (ng_atomic_exchange(&restart_requested, false)) restart_begin();
     }
     return NULL;
@@ -682,7 +705,7 @@ int main(int argc, const char **argv) {
 
     over_url = service_url && *service_url ? service_url : NULL;
     over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
-    if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy) || !server_tls_check(&cfg)) return 1;
+    if (!read_config(&cfg) || !wot_check(&cfg) || !apply_startup() || !apply_policy(&cfg.policy) || !server_tls_check(&cfg)) return 1;
     if (check_config) {                    /* the restart preflight (and ./nob upgrade) */
         unsigned hw, hmin;
         server_handover_formats(&hw, &hmin);

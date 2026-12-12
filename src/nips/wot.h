@@ -5,14 +5,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* wot_depth > 0: only trusted authors (and the exemptions) may publish. */
+/* wot = on (the default): only the web of trust (and the exemptions) may publish. */
 bool wot_enforced(void);
-/* The hop of a 64-hex key in the current snapshot: 1 root, 2 follow,
- * 3 follow of follows, 0 not trusted, -1 no snapshot. Any thread. */
-int wot_hop(const char *pk);
+/* The level of a 64-hex key in the current graph: 0 the owner, 1..3, -1
+ * not in it, -2 no snapshot yet. Any thread. */
+int wot_level(const char *pk);
+/* wot = on and the key's level is within wot_depth. */
+bool wot_trusted(const char *pk);
 
 typedef struct {
-    size_t trusted, roots, follows, fof, lists, missing, bytes;
+    size_t in_graph, level[4], lists, missing, bytes;
     long long built_at;
     unsigned build_ms;
     unsigned long long builds, refused;

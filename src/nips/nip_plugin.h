@@ -228,6 +228,14 @@ typedef struct {
 void nip_plugin_set_https(const nip_https_service_t *service);
 const nip_https_service_t *nip_plugin_https(void);
 
+/* Follow lists from the acquisition upstreams, a service of the host (the
+ * backend sets it; unset in unit tests): ask for kinds 0 / 3 / 10002 of
+ * these authors (64 hex each); true when at least one is being fetched.
+ * What arrives is admitted and stored through the normal pipeline. */
+typedef bool (*nip_fetch_authors_fn)(const char (*authors)[65], int n);
+void nip_plugin_set_fetch_authors(nip_fetch_authors_fn fn);
+nip_fetch_authors_fn nip_plugin_fetch_authors(void);
+
 /* Convenience senders plugins may use instead of hand-rolling JSON. */
 void nip_plugin_send_json(relay_conn_t *connection, const char *json);
 void nip_plugin_send_status(relay_conn_t *connection, const char *type,

@@ -352,7 +352,7 @@ static bool nip86_ip_blocked(const unsigned char ip[16], int len) {
 }
 
 static bool nip86_commit_check(const event_t *ev, char *reason, size_t rs) {
-    if (hex_in(L_BAN_PK, ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is banned from this relay"); return false; }
+    if (rl_pubkey_banned(ev->pubkey) || hex_in(L_BAN_PK, ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is banned from this relay"); return false; }
     if (owner_has(ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is on the owner's kind 10084 ban list"); return false; }
     if (hex_in(L_BAN_EV, ev->id)) { snprintf(reason, rs, "blocked: this event is banned from this relay"); return false; }
     return true;
@@ -368,7 +368,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     (void) c; (void) ctx;
     if (!active(L_BAN_PK) && !active(L_BAN_EV) && !active(L_DENY_KIND) && !active(L_ALLOW_KIND) && !active(L_ALLOW_PK)
         && !owner_active())
-        return true;                                    /* the common case: nothing configured */
+        return true;                                    /* the common case: nothing configured (the core checks ban_file) */
     if (!nip86_commit_check(ev, reason, rs)) return false;
     uint8_t kk[32];
     kind_key((uint32_t) ev->kind, kk);
@@ -379,7 +379,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
         snprintf(reason, rs, "blocked: kind %d is not allowed on this relay", ev->kind); return false;
     }
     /* the allow list, NIP-43 members and the web of trust are one union (docs/WOT.md) */
-    if (active(L_ALLOW_PK) && !join && !hex_in(L_ALLOW_PK, ev->pubkey) && !nip43_is_member(ev->pubkey) && wot_hop(ev->pubkey) <= 0) {
+    if (active(L_ALLOW_PK) && !join && !hex_in(L_ALLOW_PK, ev->pubkey) && !nip43_is_member(ev->pubkey) && !wot_trusted(ev->pubkey)) {
         snprintf(reason, rs, "restricted: this pubkey is not allowed to publish on this relay"); return false;
     }
     return true;
@@ -974,6 +974,8 @@ static void items_from_set(items_t *it, int l) {
 
 static void conf_pk(const char *hex, void *arg) { items_add((items_t *) arg, hex, CONF_REASON, "config"); }
 static void conf_ip(const char *addr, void *arg) { items_add((items_t *) arg, addr, CONF_REASON, "config"); }
+static void conf_pk_only(const char *hex, void *arg) { if (rl_pubkey_conf_banned(hex)) conf_pk(hex, arg); }
+static void file_pk(const char *hex, const char *reason, void *arg) { items_add((items_t *) arg, hex, reason, "file"); }
 
 /* [{"<field>": key, "reason": value}, ...] */
 static void reply_objects(call_t *c, items_t *it, const char *field) {
@@ -998,7 +1000,7 @@ typedef void (*method_fn)(call_t *c);
 typedef struct { const char *name; method_fn fn; bool nip43; } method_t;
 static void m_supportedmethods(call_t *c);
 
-#define CONF_PK_MSG "this pubkey is banned in nostrogotho.conf (banned_pubkeys / ban_file); remove it there"
+#define CONF_PK_MSG "this pubkey is banned in nostrogotho.conf (banned_pubkeys); remove it there"
 #define CONF_IP_MSG "this IP is banned in nostrogotho.conf (banned_ips / ban_file); remove it there"
 
 /* ban / allow pairs: "put" adds to list `on` and removes from `off` (-1 none). */
@@ -1007,15 +1009,29 @@ static void hex_change(call_t *c, int on, int off, bool put, bool conf_check, co
     if (!param_hex(c, 0, hex, what)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     char *reason = put ? param_str(c, 1, true, NIP86_REASON_MAX) : NULL;
     if (put && !reason) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
-    if (conf_check && rl_pubkey_banned(hex)) { free(reason); send_error(c->reply, c->h, 200, NULL, CONF_PK_MSG, c->have_auth ? c->auth_id : NULL); return; }
+    if (conf_check && rl_pubkey_conf_banned(hex)) { free(reason); send_error(c->reply, c->h, 200, NULL, CONF_PK_MSG, c->have_auth ? c->auth_id : NULL); return; }
     if (put && on == L_BAN_PK && (is_operator(hex) || is_admin(hex))) {
         free(reason);
         send_error(c->reply, c->h, 200, NULL, "cannot ban the operator or a NIP-86 admin", c->have_auth ? c->auth_id : NULL);
         return;
     }
+    /* Pubkey bans live in the ban file (XΞS, t82u): banpubkey appends, unbanpubkey
+     * and allowpubkey remove, atomically, before the reply; the mgmt rows of
+     * older versions are dropped in the same job. */
+    bool file = on == L_BAN_PK || off == L_BAN_PK;
+    if (file) {
+        ng_status_t fs = rl_ban_file_edit(hex, put && on == L_BAN_PK, reason);
+        if (fs != NG_OK) {
+            free(reason);
+            send_error(c->reply, c->h, 200, NULL, fs == NG_E_UNKNOWN ? "error: no ban_file is configured" : "error: could not write the ban file",
+                       c->have_auth ? c->auth_id : NULL);
+            return;
+        }
+    }
     job_t *j = job_new(c, E_NONE);
     if (j) {
-        if (put) job_op(j, list_names[on], hex, reason);
+        if (on == L_BAN_PK) job_op(j, list_names[on], hex, NULL);
+        else if (put) job_op(j, list_names[on], hex, reason);
         else job_op(j, list_names[on], hex, NULL);
         if (off >= 0) job_op(j, list_names[off], hex, NULL);
         if (!put && on == L_BAN_PK && owner_has(hex))
@@ -1066,9 +1082,10 @@ static void items_from_owner(items_t *it) {
 
 static void m_listbannedpubkeys(call_t *c) {
     items_t it = {0};
-    rl_foreach_banned(conf_pk, NULL, &it);   /* source=config first: cannot be removed here */
+    rl_foreach_banned(conf_pk_only, NULL, &it); /* source=config first (banned_pubkeys): cannot be removed here */
     items_from_owner(&it);                   /* source=list next: cannot be lifted by unbanpubkey */
-    items_from_set(&it, L_BAN_PK);           /* source=api last; skipped if already listed */
+    rl_foreach_ban_file(file_pk, &it);       /* source=file: banpubkey / unbanpubkey edit it */
+    items_from_set(&it, L_BAN_PK);           /* rows of older versions, until migrated */
     reply_objects(c, &it, "pubkey");
 }
 static void m_listallowedpubkeys(call_t *c) { items_t it = {0}; items_from_set(&it, L_ALLOW_PK); reply_objects(c, &it, "pubkey"); }
@@ -1466,7 +1483,53 @@ static bool hook_http_match(const char *method, size_t method_len, const char *h
 }
 static void hook_http_serve(const nip_http_request_t *rq, nip_http_reply_fn reply, void *h, void *ctx) { (void) ctx; nip86_http(rq, reply, h); }
 
+/* Pubkey bans of older versions (mgmt rows "ban_pk") move into the ban file
+ * once: appended there (bans keep holding through rl), then the rows are
+ * deleted by a writer job. Idempotent: a failed job migrates again next start. */
+typedef struct { storage_mgmt_op_t *ops; char (*keys)[65]; size_t n; } mig_t;
+static bool mig_run(storage_context_t *st, void *arg, bool in_tx) {
+    mig_t *m = (mig_t *) arg;
+    return in_tx && st && st->mgmt_apply && st->mgmt_apply(m->ops, m->n);
+}
+static void mig_done(void *arg, bool durable) {
+    mig_t *m = (mig_t *) arg;
+    if (durable) {
+        pthread_rwlock_wrlock(&lock);
+        for (size_t i = 0; i < m->n; i++) (void) mem_apply(list_names[L_BAN_PK], m->keys[i], NULL);
+        publish_counts();
+        pthread_rwlock_unlock(&lock);
+        fprintf(stderr, "nip86: moved %zu banned pubkey(s) from the database to the ban file\n", m->n);
+    } else {
+        fprintf(stderr, "nip86: could not drop the migrated ban rows; retried at the next start\n");
+    }
+    free(m->ops); free(m->keys); free(m);
+}
+static bool hook_start(void *ctx) {
+    (void) ctx;
+    if (!active(L_BAN_PK)) return true;
+    mig_t *m = (mig_t *) calloc(1, sizeof *m);
+    if (!m) return true;
+    pthread_rwlock_rdlock(&lock);
+    const keyset_t *bs = &sets[L_BAN_PK];
+    m->ops = (storage_mgmt_op_t *) calloc(bs->n + 1, sizeof *m->ops);
+    m->keys = (char (*)[65]) calloc(bs->n + 1, sizeof *m->keys);
+    for (size_t i = 0; m->ops && m->keys && i < bs->cap; i++) {
+        if (!bs->slots[i].used) continue;
+        slot_text(L_BAN_PK, &bs->slots[i], m->keys[m->n], sizeof m->keys[m->n]);
+        if (rl_ban_file_edit(m->keys[m->n], true, bs->slots[i].val) != NG_OK) continue;
+        m->ops[m->n].list = list_names[L_BAN_PK]; m->ops[m->n].key = m->keys[m->n]; m->ops[m->n].value = NULL;
+        m->n++;
+    }
+    pthread_rwlock_unlock(&lock);
+    if (!m->n || !relay_core_submit_job(mig_run, mig_done, m)) {
+        if (m->n) fprintf(stderr, "nip86: the writer is not available; ban rows stay until the next start\n");
+        free(m->ops); free(m->keys); free(m);
+    }
+    return true;
+}
+
 static nip_plugin_t nip86_plugin = {
+    .start = hook_start,
     .name = "nip86",
     .init = init,
     .accept_publish = accept_publish,

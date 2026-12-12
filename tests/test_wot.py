@@ -1,38 +1,46 @@
 #!/usr/bin/env python3
-"""Web of trust (src/nips/wot.c, docs/WOT.md) against local relays only.
-Sections: A depth 3 admission (roots, follows, follows of follows with k,
-one vote per list, unknown authors), refresh after a follow-list change,
-gift wraps to a root, NIP-11; B NIP-86 precedence (config ban and API ban
-win over trust, the API allow list is a union with trust); C depth 1 and 2,
-a plain restart and a live SIGUSR2 handover (the snapshot is rebuilt before
-serving); D configuration (npub roots, no root refuses to start, bad
-values); E a large graph (NG_WOT_BIG=0 skips it), build time and memory."""
-import base64, hashlib, json, os, re, signal, sys, time
+"""Web of trust (src/nips/wot.c, docs/WOT.md; decisions XΞS t82u) and the
+ban file, against local relays only. Sections:
+A defaults (wot on, depth 2, 3 vouches): owner, follows, vouched level 2,
+  one vote per list, refresh after a follow-list change, DMs to the owner,
+  NIP-11
+B bans: NIP-86 banpubkey/unbanpubkey edit ban_file (npub per line), a hand
+  edit reloads, bans win over trust and the allow list, the allow list is a
+  union with trust, a config ban, migration of old database ban rows
+C depth 0 (owner, admins, DMs), depth 1, vouches 0, depth 3; a restart and a
+  live SIGUSR2 handover (the snapshot is rebuilt before serving)
+D configuration: owner as npub, wot on without an owner refuses to start
+  (also --check-config), bad values
+E a large graph (NG_WOT_BIG=0 skips it): build time and memory"""
+import base64, hashlib, json, os, re, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary, until
+from ngtest import BIN, Key, WS, Relay, check, summary, until
 
 URL = "https://wot.example/"
 
 def ok(m): return bool(m) and m[0] == "OK" and m[2] is True
 def refused(m, prefix="restricted:"): return bool(m) and m[0] == "OK" and m[2] is False and m[3].startswith(prefix)
+def rejected(m): return bool(m) and m[0] == "OK" and m[2] is False
 
 def follows(key, *pks, ca=None):
     return key.ev("", 3, [["p", p] for p in pks], ca=ca)
 
-def builds(r): return len(re.findall(r"wot: \d+ trusted", r.logtext()))
-
+BUILD_RE = (r"wot: depth (\d+), (\d+) in graph \(level 1: (\d+), level 2: (\d+), level 3: (\d+)\) from (\d+) lists, (\d+) missing; "
+            r"built in (\d+) ms, snapshot (\d+) KiB, vote table (\d+) KiB")
+def builds(r): return len(re.findall(BUILD_RE, r.logtext()))
 def last_build(r):
-    m = re.findall(r"wot: (\d+) trusted \(roots (\d+), follows (\d+), follows of follows (\d+)\) from (\d+) lists, (\d+) missing; "
-                   r"built in (\d+) ms, snapshot (\d+) KiB, vote table (\d+) KiB", r.logtext())
+    """(depth, in_graph, l1, l2, l3, lists, missing, ms, snap_kib, vote_kib) of the newest build line."""
+    m = re.findall(BUILD_RE, r.logtext())
     return tuple(int(x) for x in m[-1]) if m else None
 
 def wait_build(r, pred, secs=20):
-    """Until the newest build line satisfies pred(trusted, roots, follows, fof, lists, missing, ...)."""
-    return until(lambda: (lambda b: b is not None and pred(*b))(last_build(r)), secs)
+    until(lambda: (lambda b: b is not None and pred(*b))(last_build(r)), secs)
+    b = last_build(r)
+    return b if b is not None and pred(*b) else None
 
-def pub_until(w, key_fn, want, secs=15):
-    """Publish a fresh event (key_fn() makes it) until want(reply): admission follows the next rebuild."""
-    return until(lambda: w.publish(key_fn()), secs, ok=want, step=0.2)
+def pub_until(w, make, want, secs=15):
+    """Publish a fresh event (make() builds it) until want(reply): admission follows the next rebuild."""
+    return until(lambda: w.publish(make()), secs, ok=want, step=0.2)
 
 def auth_header(body, key):
     tags = [["u", URL], ["method", "POST"], ["nonce", os.urandom(4).hex()], ["payload", hashlib.sha256(body).hexdigest()]]
@@ -63,65 +71,121 @@ def npub(hexkey):
 
 O, ADMIN = Key(), Key()
 A, B, C, D, E = Key(), Key(), Key(), Key(), Key()
-X, Y, Z, W2 = Key(), Key(), Key(), Key()
+X, Y, Z, W2, X3 = Key(), Key(), Key(), Key(), Key()
+
+def wot(extra=""):
+    """A relay with the web of trust on and its defaults; owner O."""
+    return Relay("wot = on\nowner = %s\n%s" % (npub(O.pk), extra))
+
+def bans_text(r):
+    try: return open(os.path.join(r.dir, "bans.txt")).read()
+    except OSError: return ""
 
 def main():
-    # ---- A: depth 3 ------------------------------------------------------
-    r = Relay("relay_pubkey = %s\nwot_depth = 3\nwot_minimum_followers = 3\nnip86_url = %s\nnip86_admins = %s\n" % (O.pk, URL, ADMIN.pk))
-    check("A the first build precedes serving (roots only, nothing stored)",
-          r.logtext().find("wot: 1 trusted") != -1 and r.logtext().find("wot: 1 trusted") < r.logtext().find("listening on :"))
+    # ---- A: defaults -----------------------------------------------------
+    r = wot("nip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
+    lt = r.logtext()
+    check("A defaults: depth 2; the first build precedes serving", "wot: depth 2, 1 in graph" in lt and lt.find("wot: depth 2") < lt.find("listening on :"))
     w = WS(r.port)
     check("A unknown author refused (restricted:)", refused(w.publish(Z.ev("hi"))))
-    check("A the root publishes", ok(w.publish(O.ev("root note"))))
-    check("A a follow-to-be is refused before the root's list", refused(w.publish(A.ev("early"))))
-    check("A the root's follow list is stored", ok(w.publish(follows(O, A.pk, B.pk, C.pk, D.pk))))
-    check("A after the rebuild a follow publishes", ok(pub_until(w, lambda: A.ev("now trusted"), ok)))
-    # A, B, C follow X (3 votes); A and B follow Y (2 votes; A lists Y twice: one vote)
+    check("A the owner publishes", ok(w.publish(O.ev("owner note"))))
+    check("A a follow-to-be is refused before the owner's list", refused(w.publish(A.ev("early"))))
+    check("A the owner's follow list is stored", ok(w.publish(follows(O, A.pk, B.pk, C.pk, D.pk))))
+    check("A after the rebuild a follow (level 1) publishes", ok(pub_until(w, lambda: A.ev("now trusted"), ok)))
     check("A follows' lists stored", all(ok(w.publish(e)) for e in
           [follows(A, X.pk, Y.pk, Y.pk), follows(B, X.pk, Y.pk), follows(C, X.pk)]))
-    check("A follow of follows with k = 3 votes publishes", ok(pub_until(w, lambda: X.ev("fof"), ok)))
+    check("A level 2 with 3 vouches publishes", ok(pub_until(w, lambda: X.ev("level 2"), ok)))
     b = last_build(r)
-    check("A counts: roots 1, follows 4, fof 1, lists 4, 1 missing (D)", b is not None and b[1:6] == (1, 4, 1, 4, 1), str(b))
-    check("A 2 votes (one list naming Y twice) is not enough", refused(w.publish(Y.ev("2 votes"))))
-    check("A a key nobody follows is still refused", refused(w.publish(Z.ev("still no"))))
+    check("A counts: level 1 4, level 2 1, lists 4 (owner + A B C), 1 missing (D)", b is not None and b[2:7] == (4, 1, 0, 4, 1), str(b))
+    check("A 2 vouches (one list naming Y twice) is not enough", refused(w.publish(Y.ev("2 vouches"))))
     check("A the refusal text", w.publish(Z.ev("txt"))[3] == "restricted: this relay only accepts events from its web of trust")
-    # D's list adds the third vote for Y
-    check("A a third vote (D's new list) admits Y", ok(w.publish(follows(D, Y.pk))) and ok(pub_until(w, lambda: Y.ev("3 votes"), ok)))
-    # refresh: the root drops D, adds E
-    check("A the root's new list (drops D, adds E)", ok(w.publish(follows(O, A.pk, B.pk, C.pk, E.pk, ca=int(time.time()) + 1))))
+    check("A a third vouch (D's new list) admits Y", ok(w.publish(follows(D, Y.pk))) and ok(pub_until(w, lambda: Y.ev("3 vouches"), ok)))
+    check("A the owner's new list (drops D, adds E)", ok(w.publish(follows(O, A.pk, B.pk, C.pk, E.pk, ca=int(time.time()) + 1))))
     check("A E publishes after the refresh", ok(pub_until(w, lambda: E.ev("added"), ok)))
     check("A D is refused after the refresh", refused(pub_until(w, lambda: D.ev("dropped"), refused)))
-    check("A Y lost D's vote: refused again", refused(pub_until(w, lambda: Y.ev("2 votes again"), refused)))
-    # gift wraps: a throwaway author addressed to the root, or to a stranger
-    check("A a gift wrap to the root is accepted", ok(w.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    check("A Y lost D's vouch: refused again", refused(pub_until(w, lambda: Y.ev("2 vouches again"), refused)))
+    check("A a NIP-17 gift wrap to the owner from a throwaway key is accepted", ok(w.publish(Key().ev("x", 1059, [["p", O.pk]]))))
     check("A a gift wrap to a stranger is refused", refused(w.publish(Key().ev("x", 1059, [["p", Z.pk]]))))
     head, body = r.http("/", {"Accept": "application/nostr+json"})
     try: doc = json.loads(body)
     except ValueError: doc = {}
     check("A NIP-11 restricted_writes is true", doc.get("limitation", {}).get("restricted_writes") is True, str(doc.get("limitation")))
-    # ---- B: NIP-86 precedence --------------------------------------------
+    # ---- B: bans and NIP-86 ----------------------------------------------
     rb = rpc(r, ADMIN, "banpubkey", [A.pk, "spam"])
     check("B NIP-86 banpubkey of a trusted key", rb is not None and rb.get("result") is True, str(rb))
-    check("B an API ban wins over trust", refused(w.publish(A.ev("banned")), "blocked:") or refused(w.publish(A.ev("banned2")), "restricted:"))
+    check("B ... is written to bans.txt as an npub with the reason", npub(A.pk) + " # spam" in bans_text(r), bans_text(r))
+    check("B a ban wins over trust", rejected(w.publish(A.ev("banned"))))
+    lb = rpc(r, ADMIN, "listbannedpubkeys", [])
+    check("B listbannedpubkeys shows it with source file", lb and {"pubkey": A.pk, "reason": "spam", "source": "file"} in (lb.get("result") or []), str(lb))
+    ru = rpc(r, ADMIN, "unbanpubkey", [A.pk])
+    check("B unbanpubkey rewrites the file", ru and ru.get("result") is True and npub(A.pk) not in bans_text(r), str(ru))
+    check("B ... and A publishes again", ok(w.publish(A.ev("unbanned"))))
+    with open(os.path.join(r.dir, "bans.txt"), "a") as f: f.write("# by hand\n%s\n" % B.pk)
+    check("B a hand edit of bans.txt reloads (hex accepted)", rejected(pub_until(w, lambda: B.ev("hand ban"), rejected, 10)))
     ra = rpc(r, ADMIN, "allowpubkey", [Z.pk, "friend"])
     check("B NIP-86 allowpubkey of an untrusted key", ra is not None and ra.get("result") is True, str(ra))
     check("B the allow list admits an untrusted key", ok(w.publish(Z.ev("allowed"))))
-    check("B with an allow list, trusted keys still publish (union)", ok(w.publish(B.ev("trusted, not listed"))))
+    check("B with an allow list, trusted keys still publish (union)", ok(w.publish(C.ev("trusted, not listed"))))
     check("B with an allow list, strangers are still refused", refused(w.publish(W2.ev("stranger"))))
+    with open(os.path.join(r.dir, "bans.txt"), "a") as f: f.write(npub(Z.pk) + "\n")
+    check("B a ban wins over the allow list", rejected(pub_until(w, lambda: Z.ev("allowed but banned"), rejected, 10)))
     check("B the admin is exempt", ok(w.publish(ADMIN.ev("admin"))))
     w.close(); r.stop()
-    rc = Relay("relay_pubkey = %s\nwot_depth = 2\nbanned_pubkeys = %s\n" % (O.pk, B.pk))
+    rc = wot("banned_pubkeys = %s\n" % B.pk)
     wc = WS(rc.port)
     wc.publish(follows(O, A.pk, B.pk))
-    check("B a config ban wins over trust", ok(pub_until(wc, lambda: A.ev("ok"), ok)) and not ok(wc.publish(B.ev("banned"))))
+    check("B a config ban wins over trust", ok(pub_until(wc, lambda: A.ev("ok"), ok)) and rejected(wc.publish(B.ev("banned"))))
+    wc.close(); rc.stop()
+    # migration: a ban row of an older version (mgmt table) moves to the file
+    rc.start(); rc.stop()                                          # the schema exists
+    db = sqlite3.connect(rc.db)
+    db.execute("INSERT INTO mgmt (list, key, value) VALUES ('ban_pk', ?, 'old ban')", (C.pk,)); db.commit(); db.close()
+    rc.start()
+    wc = WS(rc.port)
+    check("B an old database ban moved to bans.txt", npub(C.pk) + " # old ban" in bans_text(rc), bans_text(rc))
+    rows = until(lambda: sqlite3.connect(rc.db).execute("SELECT count(*) FROM mgmt WHERE list = 'ban_pk'").fetchone()[0], 10, ok=lambda n: n == 0)
+    check("B ... and its row is gone", rows == 0, str(rows))
+    check("B ... and it still holds", rejected(wc.publish(C.ev("migrated ban"))))
     wc.close(); rc.stop()
 
-    # ---- C: depth 1 / 2, restart, live handover ---------------------------
-    r = Relay("relay_pubkey = %s\nwot_depth = 2\n" % O.pk)
+    # ---- C: depths, restart, handover -------------------------------------
+    r = wot("wot_depth = 0\nnip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     w = WS(r.port)
-    w.publish(follows(O, A.pk, B.pk)); w.publish(follows(A, X.pk)); w.publish(follows(B, X.pk))
-    check("C depth 2: a follow publishes", ok(pub_until(w, lambda: A.ev("d2"), ok)))
-    check("C depth 2: follows of follows are refused", refused(w.publish(X.ev("fof at d2"))))
+    w.publish(follows(O, A.pk))
+    wait_build(r, lambda d, n, l1, *a: l1 == 1)
+    check("C depth 0: the owner and an admin publish", ok(w.publish(O.ev("o"))) and ok(w.publish(ADMIN.ev("admin"))))
+    check("C depth 0: a follow's note is refused", refused(w.publish(A.ev("note"))))
+    check("C depth 0: a follow's kind 4 DM to the owner is accepted", ok(w.publish(A.ev("dm", 4, [["p", O.pk]]))))
+    check("C depth 0: a follow's kind 4 to someone else is refused", refused(w.publish(A.ev("dm", 4, [["p", Z.pk]]))))
+    check("C depth 0: a stranger's kind 4 to the owner is refused", refused(w.publish(Z.ev("dm", 4, [["p", O.pk]]))))
+    check("C depth 0: a gift wrap to the owner is accepted", ok(w.publish(Key().ev("x", 1059, [["p", O.pk]]))))
+    w.close(); r.stop()
+    r = wot("wot_depth = 1\n")
+    w = WS(r.port)
+    w.publish(follows(O, A.pk, B.pk))
+    check("C depth 1: a follow publishes", ok(pub_until(w, lambda: A.ev("d1"), ok)))
+    w.publish(follows(A, X.pk)); w.publish(follows(B, X.pk))
+    time.sleep(1.5)
+    check("C depth 1: level 2 is refused", refused(w.publish(X.ev("l2 at d1"))))
+    w.close(); r.stop()
+    r = wot("wot_vouches = 0\n")
+    w = WS(r.port)
+    w.publish(follows(O, A.pk)); pub_until(w, lambda: follows(A, X.pk), ok)
+    check("C vouches 0: every level-2 key publishes (one follower)", ok(pub_until(w, lambda: X.ev("no vouch check"), ok)))
+    w.close(); r.stop()
+    r = wot("wot_depth = 3\nwot_vouches = 2\n")
+    w = WS(r.port)
+    w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk, Y.pk), ok); w.publish(follows(B, X.pk, Y.pk))
+    pub_until(w, lambda: follows(X, X3.pk), ok); pub_until(w, lambda: follows(Y, X3.pk, W2.pk), ok)
+    check("C depth 3: level 3 with 2 vouches from level 2 publishes", ok(pub_until(w, lambda: X3.ev("level 3"), ok)))
+    check("C depth 3: level 3 with 1 vouch is refused", refused(w.publish(W2.ev("1 vouch"))))
+    b = last_build(r)
+    check("C depth 3 counts: levels 2 / 2 / 1", b is not None and b[2:5] == (2, 2, 1), str(b))
+    w.close(); r.stop()
+    r = wot("wot_depth = 2\n")
+    w = WS(r.port)
+    w.publish(follows(O, A.pk, B.pk))
+    check("C a follow publishes", ok(pub_until(w, lambda: A.ev("d2"), ok)))
     w.close(); r.stop()
     r.start()
     w = WS(r.port)
@@ -135,45 +199,43 @@ def main():
     check("C ... and a stranger is refused", refused(w.publish(Z.ev("after handover"))))
     tail = r.logtext()[r.logtext().rfind("ngws: handover:"):]
     check("C the new image rebuilt the snapshot before serving",
-          "wot: 3 trusted" in tail and tail.find("wot: 3 trusted") < tail.find("listening on :"), "")
+          "wot: depth 2, 3 in graph" in tail and tail.find("wot: depth 2, 3 in graph") < tail.find("listening on :"))
     check("C no connection closed in the handover", all(l.endswith("closed 0") for l in r.logtext().splitlines() if "ngws: handover:" in l))
-    w.close(); r.stop()
-    r = Relay("wot_roots = %s\nwot_depth = 1\n" % O.pk)
-    w = WS(r.port)
-    w.publish(follows(O, A.pk))
-    time.sleep(1.5)
-    check("C depth 1: only roots (a root's follow is refused)", ok(w.publish(O.ev("root"))) and refused(w.publish(A.ev("d1"))))
     w.close(); r.stop()
 
     # ---- D: configuration -------------------------------------------------
-    r = Relay("wot_roots = %s, %s\nwot_depth = 2\n" % (npub(O.pk), E.pk.upper()))
+    r = Relay("wot = on\nrelay_pubkey = %s\n" % O.pk)
     w = WS(r.port)
-    check("D npub and upper-case hex roots both work", ok(w.publish(O.ev("npub root"))) and ok(w.publish(E.ev("hex root"))))
-    check("D the root list replaces relay_pubkey as the seed", refused(w.publish(Z.ev("no"))))
+    check("D relay_pubkey (hex) is the owner too", ok(w.publish(O.ev("hex owner"))) and refused(w.publish(Z.ev("no"))))
     w.close(); r.stop()
     try:
-        Relay("wot_depth = 3\n")
-        check("D no root refuses to start", False)
+        Relay("wot = on\n")
+        check("D wot on without an owner refuses to start", False)
     except RuntimeError as e:
-        check("D no root refuses to start", "needs a root" in str(e), str(e)[-200:])
-    for bad in ("wot_depth = 4", "wot_roots = npub1notakey", "wot_minimum_followers = 0", "wot_refresh_interval = 5"):
+        check("D wot on without an owner refuses to start", "set owner = <npub> or wot = off" in str(e), str(e)[-300:])
+    conf = os.path.join(r.dir, "noowner.conf")
+    open(conf, "w").write("relay_name = x\n")
+    p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
+    check("D --check-config fails without an owner (the default wot = on)", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
+    for bad in ("wot_depth = 4", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
         try:
-            Relay("relay_pubkey = %s\n%s\n" % (O.pk, bad))
+            Relay("wot = on\nowner = %s\n%s\n" % (O.pk, bad))
             check("D rejects " + bad, False)
         except RuntimeError:
             check("D rejects " + bad, True)
-    r = Relay("")
+    r = Relay("")                                    # the harness's "wot = off"
     w = WS(r.port)
-    check("D off by default: anyone publishes", ok(w.publish(Z.ev("open relay"))))
+    check("D wot = off: anyone publishes", ok(w.publish(Z.ev("open relay"))))
     head, body = r.http("/", {"Accept": "application/nostr+json"})
-    check("D off by default: NIP-11 restricted_writes false", json.loads(body).get("limitation", {}).get("restricted_writes") is False)
-    check("D off by default: no wot log line", "wot:" not in r.logtext())
+    check("D wot = off: NIP-11 restricted_writes false", json.loads(body).get("limitation", {}).get("restricted_writes") is False)
+    check("D wot = off: no wot log line", "wot:" not in r.logtext())
     w.close(); r.stop()
 
     # ---- E: a large graph -------------------------------------------------
     if os.environ.get("NG_WOT_BIG", "1") != "0":
-        big(int(os.environ.get("NG_WOT_FOLLOWS", "2000")), int(os.environ.get("NG_WOT_PER_LIST", "500")),
-            int(os.environ.get("NG_WOT_POOL", "100000")))
+        san = "main_" in os.environ.get("RELAY_BIN", "")      # sanitizer builds: a smaller graph
+        big(int(os.environ.get("NG_WOT_FOLLOWS", "400" if san else "2000")), int(os.environ.get("NG_WOT_PER_LIST", "250" if san else "500")),
+            int(os.environ.get("NG_WOT_POOL", "20000" if san else "100000")))
 
 def rss_kib(pid):
     for line in open("/proc/%d/status" % pid):
@@ -183,15 +245,14 @@ def rss_kib(pid):
 def big(nf, per, pool_n):
     import random
     rnd = random.Random(7)
-    r = Relay("relay_pubkey = %s\nwot_depth = 3\nwot_minimum_followers = 3\nmax_event_tags = 100000\n"
-              "max_event_size = 4M\nmax_message_length = 8M\n" % O.pk)
+    r = wot("max_event_tags = 100000\nmax_event_size = 4M\nmax_message_length = 8M\n")
     rss0 = rss_kib(r.p.pid)
     fk = [Key() for _ in range(nf)]
     pool = ["%064x" % rnd.getrandbits(256) for _ in range(pool_n)]
     w = WS(r.port)
     t0 = time.monotonic()
-    check("E the root follows %d keys" % nf, ok(w.publish(follows(O, *[k.pk for k in fk]), timeout=30)))
-    wait_build(r, lambda t, ro, f, *a: f == nf, 60)
+    check("E the owner follows %d keys" % nf, ok(w.publish(follows(O, *[k.pk for k in fk]), timeout=30)))
+    wait_build(r, lambda d, n, l1, *a: l1 == nf, 60)
     evs = [follows(k, *rnd.sample(pool, per)) for k in fk]
     sent = 0
     for i in range(0, nf, 100):                     # pipelined in batches of 100
@@ -204,28 +265,25 @@ def big(nf, per, pool_n):
             if m[0] == "OK": got += 1; sent += m[2] is True
     check("E %d follow lists of %d keys stored (%d edges)" % (nf, per, nf * per), sent == nf, str(sent))
     pub_s = time.monotonic() - t0
-    b = wait_build(r, lambda t, ro, f, fof, lists, *a: lists == nf + 1, 120)
-    check("E the final build saw every list", b is not None and b[4] == nf + 1, str(b))
-    if b:
-        trusted, roots, f, fof, lists, missing, ms, snap_kib, vote_kib = b
-        print("PERF wot big: follows=%d per_list=%d pool=%d edges=%d -> trusted=%d (fof %d) build_ms=%d snapshot_kib=%d "
-              "vote_table_kib=%d publish_s=%.1f rss_before_kib=%d rss_after_kib=%d builds=%d"
-              % (nf, per, pool_n, nf * per, trusted, fof, ms, snap_kib, vote_kib, pub_s, rss0, rss_kib(r.p.pid), builds(r)), flush=True)
-        check("E the build is under 5 s", ms < 5000, "%d ms" % ms)
-    sample = [p for p in pool[:2000]]
-    # admission of a pool key: trusted iff >= 3 of the lists name it (computed here independently)
+    b = wait_build(r, lambda d, n, l1, l2, l3, lists, *a: lists == nf + 1, 120)
+    check("E the final build saw every list", b is not None and b[5] == nf + 1, str(b))
     votes = {}
     for e in evs:
         for t in e["tags"]: votes[t[1]] = votes.get(t[1], 0) + 1
-    # pool keys have no secret keys; check a trusted and an untrusted follow-list author instead via a fresh signer
+    expect = sum(1 for p in pool if votes.get(p, 0) >= 3)
+    if b:
+        d, n, l1, l2, l3, lists, missing, ms, snap_kib, vote_kib = b
+        print("PERF wot big: follows=%d per_list=%d pool=%d edges=%d -> in_graph=%d (level 2: %d) build_ms=%d snapshot_kib=%d "
+              "vote_table_kib=%d publish_s=%.1f rss_before_kib=%d rss_after_kib=%d builds=%d"
+              % (nf, per, pool_n, nf * per, n, l2, ms, snap_kib, vote_kib, pub_s, rss0, rss_kib(r.p.pid), builds(r)), flush=True)
+        check("E the build is under 5 s", ms < 5000, "%d ms" % ms)
+    check("E level 2 matches an independent count of keys with >= 3 vouches", b is not None and b[3] == expect, "%s vs %d" % (b and b[3], expect))
     check("E a follow publishes", ok(w.publish(fk[0].ev("big"))))
     check("E a stranger is refused", refused(w.publish(Z.ev("big"))))
-    expect = sum(1 for p in pool if votes.get(p, 0) >= 3)
-    check("E follows of follows count matches an independent count", b is not None and b[3] == expect, "%s vs %d" % (b and b[3], expect))
     t1 = time.monotonic()
-    n = r.logtext().count("listening on :")
+    n0 = r.logtext().count("listening on :")
     os.kill(r.p.pid, signal.SIGUSR2)
-    live = until(lambda: r.logtext().count("listening on :") > n, 60, step=0.01)
+    live = until(lambda: r.logtext().count("listening on :") > n0, 60, step=0.01)
     print("PERF wot big: SIGUSR2 to listening %.2f s (includes the rebuild)" % (time.monotonic() - t1), flush=True)
     check("E live handover with the big graph", live and ok(w.publish(fk[1].ev("after"))))
     w.close(); r.stop()

@@ -322,6 +322,25 @@ static void test_duration_and_verified(void) {
     CHECK(ng_config_set(&c, "verified_users_mode", "enabled") == NG_OK && c.verified.mode == NG_VERIFIED_ENABLED);
     CHECK(ng_config_set(&c, "verified_users_mode", "passive") == NG_OK && c.verified.mode == NG_VERIFIED_PASSIVE);
     CHECK(ng_config_set(&c, "verified_users_mode", "on") == NG_E_INVALID && c.verified.mode == NG_VERIFIED_PASSIVE);
+    /* web of trust (docs/WOT.md, XΞS t82u): on by default, depth 2, 3 vouches; owner = relay_pubkey */
+    {
+        ng_config_t d;
+        ng_config_defaults(&d);
+        CHECK(d.wot.enabled == 1 && d.wot.depth == 2 && d.wot.vouches == 3 && d.wot.refresh_interval == 3600);
+        CHECK(!strcmp(d.policy.ban_file, "bans.txt"));
+        CHECK(ng_config_set(&d, "wot", "off") == NG_OK && d.wot.enabled == 0);
+        CHECK(ng_config_set(&d, "wot", "maybe") == NG_E_INVALID && d.wot.enabled == 0);
+        CHECK(ng_config_set(&d, "wot", "on") == NG_OK && d.wot.enabled == 1);
+        CHECK(ng_config_set(&d, "wot_depth", "0") == NG_OK && d.wot.depth == 0);
+        CHECK(ng_config_set(&d, "wot_depth", "4") == NG_E_RANGE && d.wot.depth == 0);
+        CHECK(ng_config_set(&d, "wot_vouches", "0") == NG_OK && d.wot.vouches == 0);
+        CHECK(ng_config_set(&d, "wot_minimum_followers", "5") == NG_OK && d.wot.vouches == 5);
+        CHECK(ng_config_set(&d, "wot_refresh_interval", "24h") == NG_OK && d.wot.refresh_interval == 86400);
+        CHECK(ng_config_set(&d, "owner", "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6") == NG_OK &&
+              !strcmp(d.info.pubkey, "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"));
+        CHECK(ng_config_set(&d, "relay_pubkey", "npub1notakey") == NG_E_INVALID);
+        CHECK(ng_config_set(&d, "wot_roots", "x") == NG_E_UNKNOWN);
+    }
     CHECK(ng_config_set(&c, "verified_users_verify_expiration", "2 days") == NG_OK && c.verified.verify_expiration == 172800);
     CHECK(ng_config_set(&c, "verified_users_verify_update_frequency", "30 minutes") == NG_OK && c.verified.verify_update_frequency == 1800);
     CHECK(ng_config_set(&c, "verified_users_verify_update_frequency", "soon") == NG_E_RANGE && c.verified.verify_update_frequency == 1800);

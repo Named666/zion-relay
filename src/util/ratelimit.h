@@ -33,7 +33,7 @@ typedef struct {
     int burst[RL_CLASSES];      /* bucket depth (>= 1) */
     const char *banned_pubkeys; /* comma/space separated hex pubkeys (or NULL) */
     const char *banned_ips;     /* comma/space separated IPv4/IPv6 addresses (or NULL) */
-    const char *ban_file;       /* path: lines "pubkey <hex>" / "ip <addr>", # comments */
+    const char *ban_file;       /* path: one npub (or hex) per line, or "pubkey <hex>" / "ip <addr>"; # comments; missing = empty */
     /* Reverse proxies whose X-Forwarded-For / X-Real-IP are believed:
      * comma/space separated addresses or CIDR prefixes ("10.0.0.0/8").
      * NULL = RL_TRUSTED_PROXIES_DEFAULT, "" = none. */
@@ -84,5 +84,19 @@ bool rl_ip_text(const unsigned char ip[16], int len, char *out, size_t cap);
 /* Every configured ban (banned_pubkeys, banned_ips, ban_file): pk(hex64)
  * and ip(canonical address) for each, in sorted order; either may be NULL. */
 void rl_foreach_banned(void (*pk)(const char *hex64, void *arg), void (*ip)(const char *addr, void *arg), void *arg);
+
+/* Re-run the last successful rl_configure (the ban file is re-read). Any
+ * thread; serialized with rl_configure. */
+ng_status_t rl_reload(void);
+/* The pubkey is in the configured banned_pubkeys (not the ban file). */
+bool rl_pubkey_conf_banned(const char *hex64);
+/* cb(hex, comment) for each pubkey line of the ban file; false on a read error. */
+bool rl_foreach_ban_file(void (*cb)(const char *hex64, const char *reason, void *arg), void *arg);
+/* Add (with an optional reason, written as a comment) or remove a pubkey
+ * in the ban file: the file is rewritten whole (tmp, fsync, rename, fsync
+ * of the directory) and the bans reloaded before it returns. Other lines
+ * are kept. NG_E_UNKNOWN when no ban_file is configured, NG_E_IO on a file
+ * error. Any thread. */
+ng_status_t rl_ban_file_edit(const char *hex64, bool add, const char *reason);
 
 #endif /* RATELIMIT_H_ */

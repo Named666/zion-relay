@@ -1,19 +1,23 @@
-/* wot - web of trust: who may publish, from the follow lists (kind 3) the
- * relay stores. docs/WOT.md is the spec; this is the whole implementation.
+/* wot - web of trust: who may publish, from the owner's follow graph as the
+ * relay stores it (kind 3). docs/WOT.md is the spec (decisions: XΞS, t82u).
  *
- * Trusted set (haven's WOT_DEPTH levels, read from local storage only):
- *   depth 1  the roots (wot_roots, else relay_pubkey)
- *   depth 2  + every key a root's newest kind 3 follows
- *   depth 3  + every key followed by at least wot_minimum_followers of the
- *            depth-2 members (their newest kind 3 each, one vote per list)
- * depth 0 (default) turns all of this off.
+ * Levels: 0 the owner (owner = relay_pubkey, one key); 1 whom the owner's
+ * newest kind 3 follows; N >= 2 whom level N-1 follows, kept only when at
+ * least wot_vouches distinct vouchers follow them (0 = no check). Admission
+ * by wot_depth:
+ *   0  the owner, NIP-86 admins, and DMs to the owner: kind 4 from a
+ *      level-1 author, and NIP-17 gift wraps (kind 1059) addressed to the
+ *      owner from anyone (their author is a throwaway key: the only way
+ *      NIP-17 can reach the owner)
+ *   1  + level 1;  2 (default)  + level 2;  3  + level 3
+ * Who vouches for level N is can_vouch() (provisional: level N-1).
+ * Gift wraps and DMs to the owner are accepted at every depth. Exempt at
+ * every depth: the owner, the relay's own key, NIP-86 admins and allowed
+ * authors, NIP-43 members. Bans (ban_file, banned_pubkeys, NIP-86) are
+ * checked by the core and NIP-86 and always win.
  *
  * Admission (accept_publish, any worker): one hash probe in an immutable
- * snapshot under a read lock, O(1), no I/O. Exempt: relay_pubkey, the
- * relay's own key, NIP-86 allowed authors and admins, NIP-43 members, and a
- * gift wrap (kind 1059) addressed to a root (its author is a throwaway key,
- * so the owner's DMs would otherwise all be refused). NIP-86 bans are a
- * separate plugin and always win (any plugin's refusal refuses).
+ * snapshot under a read lock, O(1), no I/O.
  *
  * Build: one thread with its own read-only connection. start() waits for
  * the first build, so the relay never serves (nor resumes a live handover)
@@ -22,10 +26,10 @@
  * one probe and an atomic flag), at most every max(1 s, 10 x the last build
  * time), and in full every wot_refresh_interval. After a full build the
  * missing lists (graph authors with no stored kind 3) are asked of the
- * acquisition upstreams (acquire_fetch, when acquire = 1); what arrives is
- * stored through the normal pipeline and triggers the next rebuild.
- * The writer is never touched: the snapshot is memory only and is rebuilt
- * from the database after a restart or exec. */
+ * acquisition upstreams (nip_plugin_fetch_authors: acquire_fetch, when
+ * acquire = 1); what arrives is stored through the normal pipeline and
+ * triggers the next rebuild. The writer is never touched: the snapshot is
+ * memory only and is rebuilt from the database after a restart or exec. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +41,6 @@
 #include "nip_plugin.h"
 #include "nip43.h"
 #include "nip86.h"
-#include "acquire.h"
 #include "crypto.h"
 #include "hex.h"
 #include "json_lite.h"
@@ -52,10 +55,10 @@
 #define HAS_LIST     0x80
 
 /* ---- the snapshot: open addressing on the first 8 key bytes ------------ */
-typedef struct { uint8_t k[32]; uint8_t hop; } slot_t;      /* hop 0 = empty */
+typedef struct { uint8_t k[32]; uint8_t hop; } slot_t;      /* hop = level + 1 (0 = empty), | HAS_LIST */
 typedef struct {
     slot_t *s;
-    size_t cap, n, n_hop[4], lists, missing;
+    size_t cap, n, n_hop[5], lists, missing;
     long long built_at;
     unsigned build_ms;
 } snap_t;
@@ -85,7 +88,7 @@ static bool snap_grow(snap_t *t) {
     return true;
 }
 
-/* Insert at hop (1..3) or lower an existing entry's hop. NULL on OOM. */
+/* Insert at hop (1..4 = level 0..3) or lower an existing entry's hop. NULL on OOM. */
 static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
     slot_t *e = snap_find(t, k);
     if (e) {
@@ -146,32 +149,41 @@ static void each_p(const char *tags, size_t len, void (*cb)(const uint8_t k[32],
 static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
 static snap_t *cur;                     /* under lock; replaced whole, never edited */
 static storage_context_t *store;
+static char owner_hex[65];              /* fixed at start (a reload cannot move the root) */
+static uint8_t owner_key[32];
 static ng_atomic_bool dirty;
 static ng_atomic_ullong c_builds, c_refused;
 
 static int depth(void) { return ng_cfg()->wot.depth; }
-bool wot_enforced(void) { return depth() > 0; }
+bool wot_enforced(void) { return ng_cfg()->wot.enabled != 0; }
 
-/* hop of pk in the current snapshot (0 = not trusted, -1 = no snapshot). */
-static int hop_of(const uint8_t k[32]) {
+/* Level of a key in the current snapshot: 0..3, -1 not in the graph, -2 no snapshot. */
+static int level_of(const uint8_t k[32]) {
     pthread_rwlock_rdlock(&lock);
-    int h = -1;
-    if (cur) { const slot_t *e = snap_find(cur, k); h = e ? (e->hop & HOP_MASK) : 0; }
+    int l = -2;
+    if (cur) { const slot_t *e = snap_find(cur, k); l = e ? (e->hop & HOP_MASK) - 1 : -1; }
     pthread_rwlock_unlock(&lock);
-    return h;
+    return l;
 }
 
-int wot_hop(const char *pk) {
+int wot_level(const char *pk) {
     uint8_t k[32];
-    if (!pk || strlen(pk) != 64 || !hex_decode(pk, 32, k)) return 0;
-    return hop_of(k);
+    if (!pk || strlen(pk) != 64 || !hex_decode(pk, 32, k)) return -1;
+    return level_of(k);
+}
+
+bool wot_trusted(const char *pk) {
+    if (!wot_enforced()) return false;
+    int l = wot_level(pk);
+    return l >= 0 && l <= depth();
 }
 
 void wot_stats(wot_stats_t *out) {
     memset(out, 0, sizeof *out);
     pthread_rwlock_rdlock(&lock);
     if (cur) {
-        out->trusted = cur->n; out->roots = cur->n_hop[1]; out->follows = cur->n_hop[2]; out->fof = cur->n_hop[3];
+        out->in_graph = cur->n;
+        for (int l = 0; l < 4; l++) out->level[l] = cur->n_hop[l + 1];
         out->lists = cur->lists; out->missing = cur->missing; out->built_at = cur->built_at; out->build_ms = cur->build_ms;
         out->bytes = cur->cap * sizeof(slot_t);
     }
@@ -180,47 +192,27 @@ void wot_stats(wot_stats_t *out) {
     out->refused = (unsigned long long) ng_atomic_load(&c_refused);
 }
 
-/* The configured roots as hex (wot_roots, else relay_pubkey); count. */
-static int roots_of(char (*out)[65], int max) {
-    const char *list = ng_cfg()->wot.roots[0] ? ng_cfg()->wot.roots : ng_info()->pubkey;
-    int n = 0;
-    for (const char *p = list; *p && n < max;) {
-        while (*p == ',' || *p == ' ') p++;
-        if (strlen(p) < 64) break;
-        memcpy(out[n], p, 64); out[n][64] = '\0';
-        uint8_t k[32];
-        if (hex_decode(out[n], 32, k)) n++;
-        p += 64;
-    }
-    return n;
-}
-
 /* ---- build -------------------------------------------------------------- */
 typedef struct {
     snap_t *t;
     votes_t votes;
-    int depth, k;
-    uint32_t list_no;
+    int level;                          /* the level being added (its lists are level - 1's) */
+    uint32_t need, list_no;
     bool oom;
     size_t peak_votes;
 } build_t;
 
+static bool can_vouch(int voucher, int target);
 static build_t *bcur;                   /* the build in progress (the scan callback has no argument) */
-
-static void add_follow(const uint8_t k[32], void *arg) {
-    build_t *b = (build_t *) arg;
-    if (!snap_put(b->t, k, 2)) b->oom = true;
-}
 
 static void add_vote(const uint8_t k[32], void *arg) {
     build_t *b = (build_t *) arg;
-    const slot_t *e = snap_find(b->t, k);
-    if (e) return;                                  /* already trusted */
+    if (snap_find(b->t, k)) return;                 /* already at this level or nearer */
     vote_t *v = votes_get(&b->votes, h8(k));
     if (!v) { b->oom = true; return; }
     if (v->last == b->list_no) return;              /* one vote per list */
     v->last = b->list_no;
-    if (++v->votes >= (uint32_t) b->k && !snap_put(b->t, k, 3)) b->oom = true;
+    if (++v->votes == b->need && !snap_put(b->t, k, b->level + 1)) b->oom = true;
 }
 
 static void on_list(const char *json, const event_t *ev) {
@@ -229,12 +221,11 @@ static void on_list(const char *json, const event_t *ev) {
     uint8_t a[32];
     if (!b || !ev || ev->kind != 3 || !hex_decode(ev->pubkey, 32, a)) return;
     slot_t *e = snap_find(b->t, a);
-    if (!e || (e->hop & HAS_LIST)) return;          /* not asked for, or a second list */
-    int hop = e->hop & HOP_MASK;
+    if (!e || (e->hop & HOP_MASK) > b->level || !can_vouch((e->hop & HOP_MASK) - 1, b->level)) return;   /* not a voucher */
+    if (!(e->hop & HAS_LIST)) b->t->lists++;
     e->hop |= HAS_LIST;
-    b->t->lists++;
-    if (hop == 1 && b->depth >= 2) each_p(ev->tags_json, ev->tags_json_len, add_follow, b);
-    else if (hop == 2 && b->depth >= 3) { b->list_no++; each_p(ev->tags_json, ev->tags_json_len, add_vote, b); }
+    b->list_no++;
+    each_p(ev->tags_json, ev->tags_json_len, add_vote, b);
 }
 
 /* Scan the newest kind 3 of these authors into on_list. */
@@ -251,7 +242,7 @@ static bool scan_lists(char **authors, size_t n) {
     return true;
 }
 
-/* Hex of every snapshot key at this hop (malloc'd array of malloc'd strings). */
+/* Hex of every snapshot key with this hop (malloc'd array of malloc'd strings). */
 static char **keys_at(const snap_t *t, int hop, size_t *n) {
     char **v = (char **) malloc((t->n_hop[hop] + 1) * sizeof *v);
     *n = 0;
@@ -274,47 +265,58 @@ static long long now_ms(void) {
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Lists that shape the graph: the owner's always (level 1 also serves the
+ * depth-0 DM rule), then those of levels 1 .. depth - 1. */
+static int last_list_level(void) { return depth() >= 2 ? depth() - 1 : 0; }
+
+/* Who vouches (owner decision pending, docs/WOT.md "Voucher rule"): may a
+ * member at level "voucher" count toward a key entering at level "target"?
+ * Provisional rule (b): exactly the level one hop inward. Rule (a) would be
+ * "voucher <= 1" (only the owner and the owner's follows). Level 1 always
+ * comes from the owner's list alone (target 1: voucher 0). */
+static bool can_vouch(int voucher, int target) {
+    return voucher == target - 1;
+}
+
 /* A new snapshot from the stored lists; NULL on a database error or OOM. */
 static snap_t *build(void) {
     long long t0 = now_ms();
     build_t b;
     memset(&b, 0, sizeof b);
-    b.depth = depth(); b.k = ng_cfg()->wot.minimum_followers;
+    int vouches = ng_cfg()->wot.vouches;
     b.t = (snap_t *) calloc(1, sizeof *b.t);
     if (!b.t) return NULL;
-    char roots[NG_WOT_MAX_ROOTS][65];
-    int nr = roots_of(roots, NG_WOT_MAX_ROOTS);
-    char *rp[NG_WOT_MAX_ROOTS];
-    for (int i = 0; i < nr; i++) {
-        uint8_t k[32];
-        hex_decode(roots[i], 32, k);
-        if (!snap_put(b.t, k, 1)) b.oom = true;
-        rp[i] = roots[i];
-    }
-    bool ok = !b.oom;
+    bool ok = snap_put(b.t, owner_key, 1) != NULL;
     bcur = &b;
-    if (ok && b.depth >= 2) ok = scan_lists(rp, (size_t) nr);
-    if (ok && b.depth >= 3 && !b.oom) {
-        size_t n = 0;
-        char **h2 = keys_at(b.t, 2, &n);
-        ok = h2 && scan_lists(h2, n);
-        if (h2) keys_free(h2, n);
+    for (int lvl = 1; ok && !b.oom && lvl <= (depth() > 1 ? depth() : 1); lvl++) {
+        b.level = lvl;
+        b.need = lvl >= 2 && vouches > 1 ? (uint32_t) vouches : 1;
+        b.list_no = 0;
+        for (int v = 0; ok && v < lvl; v++) {        /* the voucher levels' lists */
+            if (!can_vouch(v, lvl)) continue;
+            size_t n = 0;
+            char **authors = keys_at(b.t, v + 1, &n);   /* level v is stored as hop v + 1 */
+            ok = authors && scan_lists(authors, n);
+            if (authors) keys_free(authors, n);
+        }
+        if (b.votes.cap * sizeof(vote_t) > b.peak_votes) b.peak_votes = b.votes.cap * sizeof(vote_t);
+        free(b.votes.v);
+        memset(&b.votes, 0, sizeof b.votes);
     }
     bcur = NULL;
-    b.peak_votes = b.votes.cap * sizeof(vote_t);
-    free(b.votes.v);
     if (!ok || b.oom) {
         fprintf(stderr, "wot: build failed (%s); the previous snapshot stays\n", b.oom ? "out of memory" : "database error");
         snap_free(b.t);
         return NULL;
     }
-    size_t asked = b.t->n_hop[1] + (b.depth >= 3 ? b.t->n_hop[2] : 0);
-    b.t->missing = b.depth >= 2 && asked > b.t->lists ? asked - b.t->lists : 0;
+    size_t asked = 0;
+    for (int l = 0; l <= last_list_level(); l++) asked += b.t->n_hop[l + 1];
+    b.t->missing = asked > b.t->lists ? asked - b.t->lists : 0;
     b.t->built_at = (long long) time(NULL);
     b.t->build_ms = (unsigned) (now_ms() - t0);
-    fprintf(stderr, "wot: %zu trusted (roots %zu, follows %zu, follows of follows %zu) from %zu lists, %zu missing; "
+    fprintf(stderr, "wot: depth %d, %zu in graph (level 1: %zu, level 2: %zu, level 3: %zu) from %zu lists, %zu missing; "
             "built in %u ms, snapshot %zu KiB, vote table %zu KiB\n",
-            b.t->n, b.t->n_hop[1], b.t->n_hop[2], b.t->n_hop[3], b.t->lists, b.t->missing, b.t->build_ms,
+            depth(), b.t->n, b.t->n_hop[2], b.t->n_hop[3], b.t->n_hop[4], b.t->lists, b.t->missing, b.t->build_ms,
             b.t->cap * sizeof(slot_t) / 1024, b.peak_votes / 1024);
     return b.t;
 }
@@ -328,19 +330,17 @@ static void publish(snap_t *t) {
     ng_atomic_fetch_add(&c_builds, 1);
 }
 
-/* Ask the upstreams for missing lists (roots first), when acquisition can. */
+/* Ask the upstreams for missing lists (nearest levels first), when acquisition can. */
 static void fetch_missing(const snap_t *t) {
-    if (!t->missing || !acquire_fetch_enabled()) return;
+    nip_fetch_authors_fn fetch = nip_plugin_fetch_authors();
+    if (!t->missing || !fetch) return;
     char (*a)[65] = (char (*)[65]) malloc(FETCH_MAX * sizeof *a);
     if (!a) return;
     int n = 0;
-    for (int hop = 1; hop <= (depth() >= 3 ? 2 : 1); hop++)
+    for (int hop = 1; hop <= last_list_level() + 1; hop++)
         for (size_t i = 0; i < t->cap && n < FETCH_MAX; i++)
             if (t->s[i].hop == hop) hex_encode(t->s[i].k, 32, a[n++]);        /* hop without HAS_LIST */
-    if (n) {
-        bool asked = acquire_fetch(NULL, 0, (const char (*)[65]) a, n);
-        fprintf(stderr, "wot: asked the upstreams for %d missing follow list(s)%s\n", n, asked ? "" : " (none open)");
-    }
+    if (n && fetch((const char (*)[65]) a, n)) fprintf(stderr, "wot: asked the upstreams for %d missing follow list(s)\n", n);
     free(a);
 }
 
@@ -353,7 +353,7 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static void *wot_main(void *arg) {
     (void) arg;
     bool db = !store->thread_open || store->thread_open(true);
-    if (!db) fprintf(stderr, "wot: no read connection; trust stays at the roots\n");
+    if (!db) fprintf(stderr, "wot: no read connection; trust stays at the owner\n");
     long long next_full = 0, next_ok = 0;
     for (;;) {
         long long t = now_ms();
@@ -391,20 +391,15 @@ static void init(storage_context_t *st, void *ctx) { (void) ctx; store = st; }
 static bool start(void *ctx) {
     (void) ctx;
     if (!wot_enforced() || running) return true;
-    char roots[NG_WOT_MAX_ROOTS][65];
-    if (roots_of(roots, NG_WOT_MAX_ROOTS) == 0) {
-        fprintf(stderr, "wot: wot_depth = %d needs a root: set wot_roots or relay_pubkey; refusing to start\n", depth());
+    const char *o = ng_info()->pubkey;
+    if (strlen(o) != 64 || !hex_decode(o, 32, owner_key)) {     /* main checks this first; a unit host may not */
+        fprintf(stderr, "wot: the web of trust needs the owner's key: set owner = <npub> or wot = off\n");
         return false;
     }
+    memcpy(owner_hex, o, 65);
     if (!store || !store->scan_records) { fprintf(stderr, "wot: the storage backend cannot scan; refusing to start\n"); return false; }
-    /* a fresh snapshot of just the roots first: admission is never without one */
-    snap_t *t = (snap_t *) calloc(1, sizeof *t);
-    if (!t) return false;
-    for (int i = 0, n = roots_of(roots, NG_WOT_MAX_ROOTS); i < n; i++) {
-        uint8_t k[32];
-        hex_decode(roots[i], 32, k);
-        snap_put(t, k, 1);
-    }
+    snap_t *t = (snap_t *) calloc(1, sizeof *t);    /* the owner alone first: admission is never without a snapshot */
+    if (!t || !snap_put(t, owner_key, 1)) { snap_free(t); return false; }
     publish(t);
     pthread_mutex_lock(&mu);
     stopping = false; first_done = false;
@@ -433,25 +428,25 @@ static void stop(void *ctx) {
 /* ---- admission ---------------------------------------------------------- */
 static bool exempt(const event_t *ev) {
     const char *self = crypto_relay_pubkey();
-    return (ng_info()->pubkey[0] && !strcasecmp(ng_info()->pubkey, ev->pubkey)) || (self && !strcmp(self, ev->pubkey)) ||
+    return !strcmp(owner_hex, ev->pubkey) || (self && !strcmp(self, ev->pubkey)) ||
            nip86_write_allowed(ev) || nip43_is_member(ev->pubkey);
 }
 
-static void tags_root(const uint8_t k[32], void *arg) { if (hop_of(k) == 1) *(bool *) arg = true; }
+static void tags_owner(const uint8_t k[32], void *arg) { if (!memcmp(k, owner_key, 32)) *(bool *) arg = true; }
 
 static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
     (void) c; (void) ctx;
     if (!wot_enforced() || exempt(ev)) return true;
     uint8_t k[32];
-    int h = hex_decode(ev->pubkey, 32, k) ? hop_of(k) : 0;
-    if (h > 0) return true;
-    if (ev->kind == 1059) {                         /* a gift wrap to a root (NIP-59: the author is a throwaway key) */
-        bool to_root = false;
-        each_p(ev->tags_json, ev->tags_json_len, tags_root, &to_root);
-        if (to_root) return true;
+    int l = hex_decode(ev->pubkey, 32, k) ? level_of(k) : -1;
+    if (l >= 0 && l <= depth()) return true;
+    if (ev->kind == 1059 || (ev->kind == 4 && l == 1)) {    /* a DM to the owner (NIP-17 gift wrap: any author) */
+        bool to_owner = false;
+        each_p(ev->tags_json, ev->tags_json_len, tags_owner, &to_owner);
+        if (to_owner) return true;
     }
     ng_atomic_fetch_add(&c_refused, 1);
-    if (h < 0) snprintf(reason, rs, "restricted: the web of trust is loading; try again in a moment");
+    if (l == -2) snprintf(reason, rs, "restricted: the web of trust is loading; try again in a moment");
     else snprintf(reason, rs, "restricted: this relay only accepts events from its web of trust");
     return false;
 }
@@ -459,11 +454,11 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
 /* Writer thread: a list that is part of the graph changed. */
 static void on_event_committed(const event_t *ev, bool stored, void *ctx) {
     (void) ctx;
-    if (!stored || (ev->kind != 3 && ev->kind != 5 && ev->kind != 62) || !wot_enforced() || depth() < 2) return;
+    if (!stored || (ev->kind != 3 && ev->kind != 5 && ev->kind != 62) || !wot_enforced()) return;
     uint8_t k[32];
     if (!hex_decode(ev->pubkey, 32, k)) return;
-    int h = hop_of(k);
-    if (h == 1 || (h == 2 && depth() >= 3)) ng_atomic_store(&dirty, true);
+    int l = level_of(k);
+    if (l >= 0 && l <= last_list_level()) ng_atomic_store(&dirty, true);
 }
 
 static nip_plugin_t wot_plugin = {

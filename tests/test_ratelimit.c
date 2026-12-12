@@ -74,9 +74,28 @@ static void test_bans(void) {
     f = fopen(path, "w"); if (f) { fprintf(f, "ip 1.2.3.4\nuser nobody\n"); fclose(f); }
     unsigned line = 0;
     CHECK(rl_configure(&c, &line) == NG_E_INVALID && line == 2);
-    c.ban_file = "/nonexistent/bans";
-    CHECK(rl_configure(&c, NULL) == NG_E_IO);
-    c.ban_file = NULL; c.banned_pubkeys = "abc";
+    c.ban_file = "/nonexistent/bans";               /* missing = no bans (NIP-86 creates it) */
+    CHECK(rl_configure(&c, NULL) == NG_OK);
+    /* the npub-per-line format, NIP-86 edits (XΞS, t82u) */
+    const char *jb = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
+    f = fopen(path, "w");
+    if (f) { fprintf(f, "# owner's bans\nnpub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6  # spam\n\n%s\nip 192.0.2.9\n", pk2); fclose(f); }
+    c.ban_file = path; c.banned_pubkeys = pk;
+    CHECK(rl_configure(&c, NULL) == NG_OK);
+    CHECK(rl_pubkey_banned(jb) && rl_pubkey_banned(pk2) && rl_pubkey_banned(pk) && peer_banned("192.0.2.9:1"));
+    CHECK(rl_pubkey_conf_banned(pk) && !rl_pubkey_conf_banned(jb));
+    const char *pk3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    CHECK(rl_ban_file_edit(pk3, true, "abuse\nreport") == NG_OK && rl_pubkey_banned(pk3));
+    CHECK(rl_ban_file_edit(pk3, true, "again") == NG_OK);          /* already there: one line */
+    CHECK(rl_ban_file_edit(jb, false, NULL) == NG_OK && !rl_pubkey_banned(jb) && rl_pubkey_banned(pk2));
+    char buf[1024] = {0};
+    f = fopen(path, "r"); if (f) { size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f); }
+    CHECK(strstr(buf, "# owner's bans") && strstr(buf, "ip 192.0.2.9") && !strstr(buf, "npub180cvv") &&
+          strstr(buf, "# abuse report") && !strstr(buf, "again"));
+    CHECK(rl_reload() == NG_OK && rl_pubkey_banned(pk3));
+    c.ban_file = NULL;
+    CHECK(rl_configure(&c, NULL) == NG_OK && rl_ban_file_edit(pk3, true, "") == NG_E_UNKNOWN);
+    c.banned_pubkeys = "abc";
     CHECK(rl_configure(&c, NULL) == NG_E_INVALID);
     rl_shutdown();
     unlink(path);

@@ -117,7 +117,9 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->verified.verify_expiration = 7 * 86400;            /* nostr-rs-relay's documented examples: 1 week, 24 hours, 20 failures */
     cfg->verified.verify_update_frequency = 86400;
     cfg->verified.max_consecutive_failures = 20;
-    cfg->wot.minimum_followers = 3;                         /* haven .env.example */
+    cfg->wot.enabled = 1;                                   /* XΞS (t82u): never an open relay by accident */
+    cfg->wot.depth = 2;
+    cfg->wot.vouches = 3;                                   /* haven .env.example WOT_MINIMUM_FOLLOWERS */
     cfg->wot.refresh_interval = 3600;
     limits_defaults(&cfg->limits);
     info_defaults(&cfg->info);
@@ -125,6 +127,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->policy.event_pubkey_burst = 30;
     cfg->policy.req_ip_burst = 60;
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
+    snprintf(cfg->policy.ban_file, sizeof(cfg->policy.ban_file), "%s", "bans.txt");     /* NIP-86 banpubkey writes it; missing = no bans */
     cfg->acquire.max_connections = 8;
     cfg->acquire.max_subs_per_relay = 5;     /* live 1 + backfill 1 + on-demand fetch 1 + targeted 2 */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
@@ -417,7 +420,7 @@ bool ng_config_encode_npub(const char *hex, char out[64]) {
     return true;
 }
 
-static bool decode_npub(const char *npub, char hex[65]) {
+bool ng_config_decode_npub(const char *npub, char hex[65]) {
     if (strlen(npub) != 63) return false;
     bool uppercase = strncmp(npub, "NPUB1", 5) == 0;
     if (!uppercase && strncmp(npub, npub_prefix, 5) != 0) return false;
@@ -445,7 +448,7 @@ static bool decode_npub(const char *npub, char hex[65]) {
     return true;
 }
 
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_KEYLIST } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_ONOFF } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -484,7 +487,7 @@ static const cfg_key_t keys[] = {
     { "relay_url",          K_STR,     0, sizeof(((ng_relay_info_t *) 0)->relay_url), F(info.relay_url) },
     { "relay_name",         K_STR,     0, sizeof(((ng_relay_info_t *) 0)->name), F(info.name) },
     { "relay_description",  K_STR,     0, sizeof(((ng_relay_info_t *) 0)->description), F(info.description) },
-    { "relay_pubkey",       K_HEX64,   0, 65, F(info.pubkey) },
+    { "relay_pubkey",       K_NPUB,    0, 65, F(info.pubkey) },
     { "relay_self",         K_NPUB,    0, 65, F(info.self) },
     { "relay_secret_key_file", K_STR,  0, sizeof(((ng_relay_info_t *) 0)->secret_key_file), F(info.secret_key_file) },
     { "relay_contact",      K_STR,     0, sizeof(((ng_relay_info_t *) 0)->contact), F(info.contact) },
@@ -573,10 +576,12 @@ static const cfg_key_t keys[] = {
     { "verified_users_tls_ca_file", K_STR, 0, sizeof(((ng_verified_t *) 0)->tls_ca_file), F(verified.tls_ca_file) },
     { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
     { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
+    { "wot",                K_ONOFF,   0, 0,                           F(wot.enabled) },
     { "wot_depth",          K_INT,     0, 3,                           F(wot.depth) },
-    { "wot_roots",          K_KEYLIST, 0, sizeof(((ng_wot_t *) 0)->roots), F(wot.roots) },
-    { "wot_minimum_followers", K_INT,  1, 1000000,                     F(wot.minimum_followers) },
+    { "wot_vouches",        K_INT,     0, 1000000,                     F(wot.vouches) },
+    { "wot_minimum_followers", K_INT,  0, 1000000,                     F(wot.vouches) },     /* haven's name */
     { "wot_refresh_interval", K_DUR,   60, 30 * 86400,                 F(wot.refresh_interval) },
+    { "owner",              K_NPUB,    0, 65, F(info.pubkey) },                               /* = relay_pubkey */
     { "projections",        K_INT,     0, 1,                             F(projections) },
     { "mirror",             K_MIRROR,  0, sizeof(((ng_config_t *) 0)->mirror), F(mirror) },
 };
@@ -673,36 +678,15 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         memcpy(field + have, value, n + 1);
         return NG_OK;
     }
-    case K_KEYLIST: {                           /* hex or npub keys, comma/space separated; stored as lowercase hex, comma separated */
-        char out[NG_WOT_MAX_ROOTS * 65 + 1];
-        size_t o = 0;
-        out[0] = '\0';
-        for (const char *p = value; *p;) {
-            while (*p == ',' || *p == ' ' || *p == '\t') p++;
-            const char *e = p;
-            while (*e && *e != ',' && *e != ' ' && *e != '\t') e++;
-            size_t n = (size_t) (e - p);
-            if (!n) break;
-            char tok[80], hex[65];
-            if (n >= sizeof tok) return NG_E_INVALID;
-            memcpy(tok, p, n); tok[n] = '\0';
-            if (n == 63) { if (!decode_npub(tok, hex)) return NG_E_INVALID; }
-            else if (n == 64) {
-                for (size_t i = 0; i <= 64; i++) hex[i] = (tok[i] >= 'A' && tok[i] <= 'F') ? (char) (tok[i] + 32) : tok[i];
-                if (!hex_is(hex, 64)) return NG_E_INVALID;
-            } else return NG_E_INVALID;
-            if (o + 65 + 1 > k->hi) return NG_E_RANGE;
-            if (o) out[o++] = ',';
-            memcpy(out + o, hex, 64); o += 64; out[o] = '\0';
-            p = e;
-        }
-        memcpy(field, out, o + 1);
+    case K_ONOFF:
+        if (!strcmp(value, "on") || !strcmp(value, "1")) *(int *) (void *) field = 1;
+        else if (!strcmp(value, "off") || !strcmp(value, "0")) *(int *) (void *) field = 0;
+        else return NG_E_INVALID;
         return NG_OK;
-    }
     case K_NPUB:
     case K_HEX64:
         if (k->kind == K_NPUB && strlen(value) == 63)
-            return decode_npub(value, field) ? NG_OK : NG_E_INVALID;
+            return ng_config_decode_npub(value, field) ? NG_OK : NG_E_INVALID;
         if (*value && (strlen(value) != 64 || !hex_is(value, 64))) return NG_E_INVALID;
         memcpy(field, value, strlen(value) + 1);
         return NG_OK;

@@ -111,7 +111,7 @@ typedef struct {
     int req_ip_burst;           /* rate_reqs_burst_ip */
     char banned_pubkeys[480];   /* banned_pubkeys: hex, comma separated */
     char banned_ips[480];       /* banned_ips: comma separated */
-    char ban_file[256];         /* ban_file: "pubkey <hex>" / "ip <addr>" lines */
+    char ban_file[256];         /* ban_file: one npub/hex per line (or "pubkey <hex>" / "ip <addr>"), # comments; default bans.txt, missing = empty; NIP-86 edits it */
     char plain_allow_from[480]; /* plain ws:// / http:// is accepted from loopback and these addresses / CIDRs only (default: loopback only) */
     char trusted_proxies[480];  /* trusted_proxies: addresses / CIDRs whose X-Forwarded-For is believed */
 } ng_policy_t;
@@ -188,13 +188,13 @@ typedef struct {
     char connect_to[128];       /* verified_users_connect_to: host:port every lookup connects to instead of the domain (tests, a local proxy) */
     int allow_private;          /* verified_users_allow_private: 1 = a domain may resolve to a loopback / private address (tests, LANs) */
 } ng_verified_t;
-/* Web of trust (src/nips/wot.c, docs/WOT.md): who may publish, from follow
- * lists the relay stores. haven's WOT_* settings, lowercased. Off by default. */
-#define NG_WOT_MAX_ROOTS 16
+/* Web of trust (src/nips/wot.c, docs/WOT.md): who may publish, from the
+ * owner's follow graph as stored here. On by default; it needs the owner
+ * key (owner = relay_pubkey): without one the relay refuses to start. */
 typedef struct {
-    int depth;                  /* wot_depth: 0 off (default) | 1 roots only | 2 roots + their follows | 3 also follows of follows */
-    char roots[NG_WOT_MAX_ROOTS * 65]; /* wot_roots: hex or npub, comma/space separated, stored as hex; "" = relay_pubkey */
-    int minimum_followers;      /* wot_minimum_followers: depth 3, how many depth-2 members must follow a key (default 3) */
+    int enabled;                /* wot: on (default) | off */
+    int depth;                  /* wot_depth: 0 owner + admins + DMs to the owner | 1 + follows | 2 + their follows (default) | 3 */
+    int vouches;                /* wot_vouches: depth >= 2, followers needed one hop inward (default 3, 0 = none) */
     int refresh_interval;       /* wot_refresh_interval: seconds between full rebuilds and fetches of missing lists (1 hour) */
 } ng_wot_t;
 /* Mirroring (docs/ARCHITECTURE.md "Mirroring"): one upstream per `mirror`
@@ -292,6 +292,8 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value);
  * '=' or the key is empty. */
 ng_status_t ng_config_parse_line(char *line, char **key, char **value);
 bool ng_config_encode_npub(const char *hex, char out[64]);
+/* "npub1..." (63 chars, either case) -> 64 lowercase hex + NUL. */
+bool ng_config_decode_npub(const char *npub, char hex[65]);
 
 /* Decimal integer (strtoull syntax, no '-') with optional K/M/G suffix
  * (x1024^n) in [lo, hi]. false on syntax error, negative input, overflow

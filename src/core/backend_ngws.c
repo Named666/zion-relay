@@ -528,6 +528,11 @@ static int inherit_from_env(void) {
 
 /* Live restart: the previous image's saved connections (NG_HANDOVER_FD, a
  * memfd; only with NG_LISTEN_PID naming this process). malloc'd, or NULL. */
+/* nip_plugin_fetch_authors: acquire's on-demand fetch (acquire = 1, upstreams open). */
+static bool core_fetch_authors(const char (*authors)[65], int n) {
+    return acquire_fetch_enabled() && acquire_fetch(NULL, 0, authors, n);
+}
+
 static unsigned char *handover_from_env(size_t *len) {
     *len = 0;
     const char *e = getenv("NG_HANDOVER_FD"), *pid = getenv("NG_LISTEN_PID");
@@ -650,6 +655,7 @@ bool server_run(int port) {
 
     signal(SIGPIPE, SIG_IGN);
     nip_plugin_set_https(&core_https_service);
+    nip_plugin_set_fetch_authors(core_fetch_authors);
     relay_core_set_publisher(ngb_writer_publish);
     relay_core_set_job_runner(ngb_writer_job);       /* NIP-86 changes: durable before the reply */
     relay_core_set_ip_sweep(sweep_ips);

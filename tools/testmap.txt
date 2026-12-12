@@ -11,7 +11,7 @@ src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
 src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
 src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
 src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr tls zdr_live zdr_services plain_policy zdr_quiet
-src/*/ng_config.*         ctest:test_config_parse config reload mirror plain_policy
+src/*/ng_config.*         ctest:test_config_parse config reload mirror plain_policy wot
 src/*/ratelimit.*         ctest:test_ratelimit config reload nip86 plain_policy
 src/*/ring.*              ctest:test_ring segment
 src/*/segment.*           segment export
@@ -41,10 +41,11 @@ src/*/main.c              config reload backup export rebind nip_registry zdr zd
 src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips
 src/nips/nip40.c          ctest:test_nip40 nips qcache
-src/nips/nip86.*          nip86 nips nip05
+src/nips/nip86.*          nip86 nips nip05 wot
 src/nips/nip43.*          nip86 nips
-src/nips/nip11.*          nip86 nips nip_registry nip05
+src/nips/nip11.*          nip86 nips nip_registry nip05 wot
 src/nips/nip05.*          ctest:test_nip05 nip05 nip_registry nip86
+src/nips/wot.*            wot nip86 nips
 src/*/https_*             nip05 acquire_tls
 src/*/acquire_tls.*       acquire_tls nip05
 src/nips/nip_registry.*   nip_registry nips
