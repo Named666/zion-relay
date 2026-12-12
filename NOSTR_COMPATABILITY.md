@@ -396,7 +396,9 @@ returns at most 500 entries. `reason` is `reported: <report type>` (the third el
    `members_only = 1`. Writers allowed: NIP-86-allowed pubkeys, NIP-43 members, admins and the
    operator, and (with `wot = on`) the web of trust. Join and leave requests are exempt. The error is `restricted:`.
 8. **Web of trust** (`wot = on`, the default; docs/WOT.md): the author must be within
-   `wot_depth` rings of the owner, or the event a DM / gift wrap to the owner. The owner, the
+   `wot_depth` rings of the owner. DMs (kind 4 / 1059 / 21059) skip this step and are decided by the
+   NIP-17 rule instead: only over an AUTH-ed connection whose key every "p" recipient's stored
+   kind 3 follows (OK `auth-required:` / `restricted:`; docs/RELEASE-NOTES-trust.md). The owner, the
    relay key, admins, NIP-86-allowed pubkeys and NIP-43 members are exempt. The error is
    `restricted: this relay only accepts events from its web of trust`.
 

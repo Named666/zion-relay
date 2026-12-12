@@ -12,7 +12,7 @@ estimate, with how it was made; **[S]** speculation or judgement.
 - **Web of trust is now in scope** and no longer just "not a wedge": see
   docs/WOT.md. **Built (branch trust1, 2026-12-12, XΞS t82u-t87u):** on by
   default, one owner key, rings 0..6 (default 3) with a vouch threshold
-  (default 2), DMs and NIP-17 gift wraps to the owner always accepted, one
+  (default 2), DMs only from people the recipient follows after AUTH (t92u), trust-first acquisition, one
   `ban_file` of npubs; haven / wot-relay keys map one to one (WOT.md 7).
 - **Push mirroring (strfry stream and router, haven blastr) is REQUIRED.**
 - **DEFERRED:** strfry-style write-policy plugins ("we may want to handle this

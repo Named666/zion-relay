@@ -1943,6 +1943,9 @@ static bool acq_prepare(void) {
     if (ng_atomic_load(&fetch_on)) t_max_subs--;
     else if (A.fetch_misses)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for on-demand fetches: off\n");
+    if (wot_targeted && !ng_atomic_load(&fetch_on))
+        fprintf(stderr, "acquire: no on-demand fetch REQ: the web of trust can fetch only follow lists newer than "
+                        "acquire_targeted_lookback_secs (set acquire_fetch_misses = 1)\n");
     if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
     if (targeted_on && t_max_subs <= 0)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
