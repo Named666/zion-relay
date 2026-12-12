@@ -411,6 +411,7 @@ int main(void) {
     test_parse_size();
     test_acquire();
     test_acquire_relays();
+    test_wot_acquire();
     test_keys();
     test_load();
     test_limits_and_info();
