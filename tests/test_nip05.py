@@ -283,7 +283,7 @@ w.close(); r.stop()
 
 # ---- a missing CA bundle fails closed at startup ---------------------------------
 from ngtest import BIN
-open(os.path.join(D, "bad.conf"), "w").write("verified_users_mode = enabled\nverified_users_tls_ca_file = /nonexistent/ca.pem\n")
+open(os.path.join(D, "bad.conf"), "w").write("wot = off\nverified_users_mode = enabled\nverified_users_tls_ca_file = /nonexistent/ca.pem\n")
 p = subprocess.run([BIN, "--port", "0", "--db", os.path.join(D, "x.sqlite"), "--config", os.path.join(D, "bad.conf")],
                    capture_output=True, text=True, timeout=30)
 out = p.stdout + p.stderr

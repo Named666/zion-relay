@@ -193,7 +193,7 @@ typedef struct {
  * key (owner = relay_pubkey): without one the relay refuses to start. */
 typedef struct {
     int enabled;                /* wot: on (default) | off */
-    int depth;                  /* wot_depth: 0 owner + admins + DMs to the owner | 1 + follows | 2 + their follows (default) | 3 */
+    int depth;                  /* wot_depth: 0 owner + admins + DMs to the owner | 1 + follows | 2 + vouched ring 2 (default) | 3 + ring 3 */
     int vouches;                /* wot_vouches: depth >= 2, followers needed one hop inward (default 3, 0 = none) */
     int refresh_interval;       /* wot_refresh_interval: seconds between full rebuilds and fetches of missing lists (1 hour) */
 } ng_wot_t;

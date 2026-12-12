@@ -1,16 +1,19 @@
 /* wot - web of trust: who may publish, from the owner's follow graph as the
- * relay stores it (kind 3). docs/WOT.md is the spec (decisions: XΞS, t82u).
+ * relay stores it (kind 3). docs/WOT.md is the spec (decisions: XΞS, t82u,
+ * t85u).
  *
- * Levels: 0 the owner (owner = relay_pubkey, one key); 1 whom the owner's
- * newest kind 3 follows; N >= 2 whom level N-1 follows, kept only when at
- * least wot_vouches distinct vouchers follow them (0 = no check). Admission
- * by wot_depth:
- *   0  the owner, NIP-86 admins, and DMs to the owner: kind 4 from a
- *      level-1 author, and NIP-17 gift wraps (kind 1059) addressed to the
- *      owner from anyone (their author is a throwaway key: the only way
- *      NIP-17 can reach the owner)
- *   1  + level 1;  2 (default)  + level 2;  3  + level 3
- * Who vouches for level N is can_vouch() (provisional: level N-1).
+ * Rings, built outward: ring 0 the owner (owner = relay_pubkey) and the
+ * NIP-86 admins; ring 1 whom ring 0 follows (newest kind 3), accepted
+ * outright; ring N >= 2 the keys first reached at hop N (followed by ring
+ * N-1, by no nearer ring), accepted only when at least wot_vouches distinct
+ * accepted keys follow them (0 = no check). A key is judged once, at its
+ * shortest hop: rejected keys never vouch, never come back at a later
+ * ring, and their lists extend nothing. One pass per ring over the lists of
+ * the previous ring's accepted keys. Admission by wot_depth (0..3):
+ *   0  ring 0, and DMs to the owner: kind 4 from ring 1, and NIP-17 gift
+ *      wraps (kind 1059) addressed to the owner from anyone (their author is
+ *      a throwaway key: the only way NIP-17 can reach the owner)
+ *   1  + ring 1;  2 (default)  + ring 2;  3  + ring 3
  * Gift wraps and DMs to the owner are accepted at every depth. Exempt at
  * every depth: the owner, the relay's own key, NIP-86 admins and allowed
  * authors, NIP-43 members. Bans (ban_file, banned_pubkeys, NIP-86) are
@@ -106,8 +109,8 @@ static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
 
 static void snap_free(snap_t *t) { if (t) { free(t->s); free(t); } }
 
-/* ---- depth-3 vote counts: 8-byte key prefix, one vote per list ---------- */
-typedef struct { uint64_t k; uint32_t votes, last; } vote_t;
+/* ---- vote counts: 8-byte key prefix, one vote per list, the ring that first reached the key */
+typedef struct { uint64_t k; uint32_t votes, last; int ring; } vote_t;
 typedef struct { vote_t *v; size_t cap, n; } votes_t;
 
 static vote_t *votes_get(votes_t *m, uint64_t k) {
@@ -157,7 +160,7 @@ static ng_atomic_ullong c_builds, c_refused;
 static int depth(void) { return ng_cfg()->wot.depth; }
 bool wot_enforced(void) { return ng_cfg()->wot.enabled != 0; }
 
-/* Level of a key in the current snapshot: 0..3, -1 not in the graph, -2 no snapshot. */
+/* Level (ring) of a key in the current snapshot: 0..3, -1 not in the graph, -2 no snapshot. */
 static int level_of(const uint8_t k[32]) {
     pthread_rwlock_rdlock(&lock);
     int l = -2;
@@ -196,21 +199,21 @@ void wot_stats(wot_stats_t *out) {
 typedef struct {
     snap_t *t;
     votes_t votes;
-    int level;                          /* the level being added (its lists are level - 1's) */
+    int level;                          /* the ring being added (from the lists of ring level - 1) */
     uint32_t need, list_no;
     bool oom;
     size_t peak_votes;
 } build_t;
 
-static bool can_vouch(int voucher, int target);
 static build_t *bcur;                   /* the build in progress (the scan callback has no argument) */
 
 static void add_vote(const uint8_t k[32], void *arg) {
     build_t *b = (build_t *) arg;
-    if (snap_find(b->t, k)) return;                 /* already at this level or nearer */
+    if (snap_find(b->t, k)) return;                 /* accepted at this ring or nearer */
     vote_t *v = votes_get(&b->votes, h8(k));
     if (!v) { b->oom = true; return; }
-    if (v->last == b->list_no) return;              /* one vote per list */
+    if (!v->ring) v->ring = b->level;             /* its shortest hop */
+    if (v->ring != b->level || v->last == b->list_no) return;   /* judged (rejected) at a nearer ring; one vote per list */
     v->last = b->list_no;
     if (++v->votes == b->need && !snap_put(b->t, k, b->level + 1)) b->oom = true;
 }
@@ -221,7 +224,7 @@ static void on_list(const char *json, const event_t *ev) {
     uint8_t a[32];
     if (!b || !ev || ev->kind != 3 || !hex_decode(ev->pubkey, 32, a)) return;
     slot_t *e = snap_find(b->t, a);
-    if (!e || (e->hop & HOP_MASK) > b->level || !can_vouch((e->hop & HOP_MASK) - 1, b->level)) return;   /* not a voucher */
+    if (!e || (e->hop & HOP_MASK) != b->level) return;    /* not in the previous ring (ring r is hop r + 1) */
     if (!(e->hop & HAS_LIST)) b->t->lists++;
     e->hop |= HAS_LIST;
     b->list_no++;
@@ -265,17 +268,22 @@ static long long now_ms(void) {
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Lists that shape the graph: the owner's always (level 1 also serves the
- * depth-0 DM rule), then those of levels 1 .. depth - 1. */
+/* Lists that shape the graph: ring 0's always (ring 1 is also the depth-0
+ * DM rule), then rings 1 .. depth - 1. */
 static int last_list_level(void) { return depth() >= 2 ? depth() - 1 : 0; }
 
-/* Who vouches (owner decision pending, docs/WOT.md "Voucher rule"): may a
- * member at level "voucher" count toward a key entering at level "target"?
- * Provisional rule (b): exactly the level one hop inward. Rule (a) would be
- * "voucher <= 1" (only the owner and the owner's follows). Level 1 always
- * comes from the owner's list alone (target 1: voucher 0). */
-static bool can_vouch(int voucher, int target) {
-    return voucher == target - 1;
+/* Ring 0: the owner and the NIP-86 admins (hex, comma or space separated). */
+static bool put_level0(snap_t *t) {
+    if (!snap_put(t, owner_key, 1)) return false;
+    const char *p = ng_info()->nip86_admins;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        size_t n = strcspn(p, ", \t");
+        uint8_t k[32];
+        if (n == 64 && hex_decode(p, 32, k) && !snap_put(t, k, 1)) return false;
+        p += n;
+    }
+    return true;
 }
 
 /* A new snapshot from the stored lists; NULL on a database error or OOM. */
@@ -286,23 +294,18 @@ static snap_t *build(void) {
     int vouches = ng_cfg()->wot.vouches;
     b.t = (snap_t *) calloc(1, sizeof *b.t);
     if (!b.t) return NULL;
-    bool ok = snap_put(b.t, owner_key, 1) != NULL;
+    bool ok = put_level0(b.t);
     bcur = &b;
-    for (int lvl = 1; ok && !b.oom && lvl <= (depth() > 1 ? depth() : 1); lvl++) {
+    for (int lvl = 1; ok && !b.oom && lvl <= (depth() > 1 ? depth() : 1); lvl++) {   /* ring 1 always: the DM rule */
         b.level = lvl;
         b.need = lvl >= 2 && vouches > 1 ? (uint32_t) vouches : 1;
-        b.list_no = 0;
-        for (int v = 0; ok && v < lvl; v++) {        /* the voucher levels' lists */
-            if (!can_vouch(v, lvl)) continue;
-            size_t n = 0;
-            char **authors = keys_at(b.t, v + 1, &n);   /* level v is stored as hop v + 1 */
-            ok = authors && scan_lists(authors, n);
-            if (authors) keys_free(authors, n);
-        }
+        size_t n = 0;
+        char **authors = keys_at(b.t, lvl, &n);         /* ring lvl - 1 (hop lvl): the vouchers */
+        ok = authors && scan_lists(authors, n);
+        if (authors) keys_free(authors, n);
         if (b.votes.cap * sizeof(vote_t) > b.peak_votes) b.peak_votes = b.votes.cap * sizeof(vote_t);
-        free(b.votes.v);
-        memset(&b.votes, 0, sizeof b.votes);
     }
+    free(b.votes.v);                                 /* kept across rings: who was judged where */
     bcur = NULL;
     if (!ok || b.oom) {
         fprintf(stderr, "wot: build failed (%s); the previous snapshot stays\n", b.oom ? "out of memory" : "database error");
@@ -314,9 +317,9 @@ static snap_t *build(void) {
     b.t->missing = asked > b.t->lists ? asked - b.t->lists : 0;
     b.t->built_at = (long long) time(NULL);
     b.t->build_ms = (unsigned) (now_ms() - t0);
-    fprintf(stderr, "wot: depth %d, %zu in graph (level 1: %zu, level 2: %zu, level 3: %zu) from %zu lists, %zu missing; "
+    fprintf(stderr, "wot: depth %d, %zu in graph (ring 0: %zu, ring 1: %zu, ring 2: %zu, ring 3: %zu) from %zu lists, %zu missing; "
             "built in %u ms, snapshot %zu KiB, vote table %zu KiB\n",
-            depth(), b.t->n, b.t->n_hop[2], b.t->n_hop[3], b.t->n_hop[4], b.t->lists, b.t->missing, b.t->build_ms,
+            depth(), b.t->n, b.t->n_hop[1], b.t->n_hop[2], b.t->n_hop[3], b.t->n_hop[4], b.t->lists, b.t->missing, b.t->build_ms,
             b.t->cap * sizeof(slot_t) / 1024, b.peak_votes / 1024);
     return b.t;
 }
@@ -355,8 +358,13 @@ static void *wot_main(void *arg) {
     bool db = !store->thread_open || store->thread_open(true);
     if (!db) fprintf(stderr, "wot: no read connection; trust stays at the owner\n");
     long long next_full = 0, next_ok = 0;
+    char admins[sizeof ng_info()->nip86_admins] = "";
     for (;;) {
         long long t = now_ms();
+        if (strcmp(admins, ng_info()->nip86_admins)) {          /* ring 0 changed (a reload) */
+            snprintf(admins, sizeof admins, "%s", ng_info()->nip86_admins);
+            ng_atomic_store(&dirty, true);
+        }
         bool full = t >= next_full, again = ng_atomic_load(&dirty) && t >= next_ok;
         if (db && (full || again)) {
             ng_atomic_store(&dirty, false);
@@ -440,7 +448,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     uint8_t k[32];
     int l = hex_decode(ev->pubkey, 32, k) ? level_of(k) : -1;
     if (l >= 0 && l <= depth()) return true;
-    if (ev->kind == 1059 || (ev->kind == 4 && l == 1)) {    /* a DM to the owner (NIP-17 gift wrap: any author) */
+    if (ev->kind == 1059 || (ev->kind == 4 && l == 1)) {   /* l == 1: depth 0 (else trusted above) */    /* a DM to the owner (NIP-17 gift wrap: any author) */
         bool to_owner = false;
         each_p(ev->tags_json, ev->tags_json_len, tags_owner, &to_owner);
         if (to_owner) return true;

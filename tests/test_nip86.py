@@ -6,7 +6,7 @@ SIGKILL restart. SIGUSR2 empties the in-memory NIP-98 replay ring (expected).
 Spec: NIP-86 / NIP-43 @62d5fed, NIP-98 @ae0fd96."""
 import base64, hashlib, json, os, signal, socket, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary, until
+from ngtest import Key, WS, Relay, check, npub, summary, until
 
 URL = "https://relay.example.com/"          # nip86_url: what nginx serves (TLS terminated)
 CT = "application/nostr+json+rpc"
@@ -211,7 +211,9 @@ def main():
     check("banned pubkey's EVENT -> OK false blocked:", m and m[2] is False and m[3].startswith("blocked:"), m)
     lb = result(r, "listbannedpubkeys")
     check("listbannedpubkeys: NIP-86 ban with reason + config ban marked nostrogotho.conf",
-          rec("pubkey", bob.pk, "spam") in lb and rec("pubkey", CONF_BANNED.pk, "nostrogotho.conf", "config") in lb, lb)
+          rec("pubkey", bob.pk, "spam", "file") in lb and rec("pubkey", CONF_BANNED.pk, "nostrogotho.conf", "config") in lb, lb)
+    bans = open(os.path.join(r.dir, "bans.txt")).read()
+    check("banpubkey wrote the ban file (npub # reason, XΞS t82u)", npub(bob.pk) + " # spam" in bans, bans)
     e, doc = err(r, "unbanpubkey", [CONF_BANNED.pk])
     check("unbanpubkey of a config ban -> error (edit the config)", e and "nostrogotho.conf" in doc["error"], doc)
     e, doc = err(r, "allowpubkey", [CONF_BANNED.pk])
@@ -237,7 +239,7 @@ def main():
     check("listallowedevents", result(r, "listallowedevents") == [rec("id", dev["id"], "ok this one")], result(r, "listallowedevents"))
     check("unallowevent -> true", ok(r, "unallowevent", [dev["id"]])[0] and result(r, "listallowedevents") == [])
     check("banpubkey removes it from the allow list", ok(r, "banpubkey", [carol.pk])[0] and result(r, "listallowedpubkeys") == []
-          and rec("pubkey", carol.pk, "") in result(r, "listbannedpubkeys"), result(r, "listbannedpubkeys"))
+          and rec("pubkey", carol.pk, "", "file") in result(r, "listbannedpubkeys"), result(r, "listbannedpubkeys"))
     check("allowpubkey removes it from the ban list", ok(r, "allowpubkey", [carol.pk])[0] and
           all(x["pubkey"] != carol.pk for x in result(r, "listbannedpubkeys")), result(r, "listbannedpubkeys"))
     check("unallowpubkey -> true, list empty", ok(r, "unallowpubkey", [carol.pk])[0] and result(r, "listallowedpubkeys") == [])

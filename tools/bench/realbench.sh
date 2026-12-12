@@ -31,7 +31,7 @@ start() {
     sed -e "s#^db = .*#db = \"$D/db/\"#" -e "s#port = 7447#port = $PORT#" /workspace/bench/xrelay/strfry.conf > "$D/strfry.conf"
     taskset -c 0-3 $STRFRY --config "$D/strfry.conf" relay > "$D/relay.log" 2>&1 & P=$!
   else
-    printf 'metrics = 1\n' > "$D/ng.conf"; [ -z "$RB_TLS_CHAIN" ] || printf 'tls_cert_file = %s\ntls_key_file = %s\n' "$RB_TLS_CHAIN" "$RB_TLS_KEY" >> "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
+    printf 'metrics = 1\nwot = off\n' > "$D/ng.conf"; [ -z "$RB_TLS_CHAIN" ] || printf 'tls_cert_file = %s\ntls_key_file = %s\n' "$RB_TLS_CHAIN" "$RB_TLS_KEY" >> "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
     taskset -c 0-3 $BIN --port $PORT --db "$D/db/ng.sqlite" --config "$D/ng.conf" > "$D/relay.log" 2>&1 & P=$!
   fi
   for i in $(seq 120); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return 0; sleep 0.25; done

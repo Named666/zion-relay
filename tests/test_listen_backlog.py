@@ -12,7 +12,7 @@ ok = []
 
 def backlogs(conf):
     with tempfile.TemporaryDirectory(prefix="ng-backlog-") as td:
-        pathlib.Path(td, "r.conf").write_text(conf)
+        pathlib.Path(td, "r.conf").write_text("wot = off\n" + conf)
         errf = open(td + "/err.log", "wb")
         p = subprocess.Popen([BIN, "--port", "0", "--db", td + "/t.sqlite", "--config", td + "/r.conf"],
                              stdout=subprocess.DEVNULL, stderr=errf, env=dict(os.environ, NG_IO_THREADS="3"))

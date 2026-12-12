@@ -75,15 +75,16 @@ def acq_state():
 # a source schema newer than this build: refuse to start, change nothing
 import shutil
 newer = db + ".newer"; shutil.copy(db, newer)
+offconf = db + ".conf"; open(offconf, "w").write("wot = off\n")   # WoT is on by default and needs an owner
 c = sqlite3.connect(newer); c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '99')"); c.commit(); c.close()
-p = subprocess.run([BIN, "--port", "1", "--db", newer], capture_output=True, text=True, timeout=120)
+p = subprocess.run([BIN, "--port", "1", "--db", newer, "--config", offconf], capture_output=True, text=True, timeout=120)
 check("newer source schema: startup refused with a reason", p.returncode != 0 and "newer than this build" in p.stderr, p.stderr[-200:])
 c = sqlite3.connect(newer)
 check("newer source schema: left as it was", c.execute("SELECT v FROM meta WHERE k = 'acq_schema'").fetchone()[0] == "99")
 c.close()
 
 # ---- interrupted migration -------------------------------------------------
-p = subprocess.run([BIN, "--port", "1", "--db", db], env=dict(os.environ, NG_TEST_MIGRATE_ABORT="fts"),
+p = subprocess.run([BIN, "--port", "1", "--db", db, "--config", offconf], env=dict(os.environ, NG_TEST_MIGRATE_ABORT="fts"),
                    capture_output=True, text=True, timeout=120)
 check("migration killed mid search-index build", p.returncode != 0 and "NG_TEST_MIGRATE_ABORT" in p.stderr, (p.returncode, p.stderr[-200:]))
 mid = schema(db)

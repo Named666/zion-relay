@@ -25,7 +25,7 @@ def tick():
 error=None
 try:
  with tempfile.TemporaryDirectory(prefix='ng-diag-') as td:
-  pathlib.Path(td+'/relay.conf').write_text('db_sync = full\n')
+  pathlib.Path(td+'/relay.conf').write_text('db_sync = full\nwot = off\n')
   env=os.environ.copy(); env.setdefault('NG_IO_THREADS','2'); env.setdefault('NG_WORKERS','4'); env['NG_WRITER_STATS']='1'
   if os.environ.get('NG_DEFAULT_THREADS')=='1': env.pop('NG_IO_THREADS'); env.pop('NG_WORKERS')
   relay=spawn(['taskset','-c','0-3',a.relay,'--port','17548','--db',td+'/relay.sqlite','--config',td+'/relay.conf'],'relay',td,env)

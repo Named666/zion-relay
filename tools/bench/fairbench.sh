@@ -17,11 +17,11 @@ SUBS=${RB_SUBS:-2000}; RATE=${RB_RATE:-2000}; SECS=${RB_SECS:-10}; BROWSE=${RB_B
 D=$(mktemp -d /tmp/fb-XXXXXX)
 trap 'kill $A $S 2>/dev/null; [ -n "$P" ] && { kill -INT $P; wait $P; } 2>/dev/null; rm -rf "$D"' EXIT
 if [ ! -f "$FB_DB/ng.sqlite" ]; then
-  mkdir -p "$FB_DB"; printf 'metrics = 1\n' > "$D/c"
+  mkdir -p "$FB_DB"; printf 'metrics = 1\nwot = off\n' > "$D/c"
   taskset -c 0-3 $BIN --port $PORT --db "$FB_DB/ng.sqlite" --config "$D/c" > /dev/null 2>&1 & P=$!; sleep 1
   taskset -c 4-7 $L -p $PORT -t 4 -q -c 64 -P 16 -d 60 -f $W/preload.txt nostr-pub > /dev/null; kill -INT $P; wait $P; P=
 fi
-cp -r "$FB_DB" "$D/db"; printf 'metrics = 1\n' > "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
+cp -r "$FB_DB" "$D/db"; printf 'metrics = 1\nwot = off\n' > "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
 taskset -c 0-3 $BIN --port $PORT --db "$D/db/ng.sqlite" --config "$D/ng.conf" > "$D/relay.log" 2>&1 & P=$!
 for i in $(seq 120); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.25; done
 ( m=0; while sleep 0.5; do s=$(stat -c %s "$D/db/ng.sqlite-wal" 2>/dev/null || echo 0); [ "$s" -gt "$m" ] && m=$s && echo $m > "$D/walmax"; done ) & S=$!

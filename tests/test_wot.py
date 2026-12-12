@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Web of trust (src/nips/wot.c, docs/WOT.md; decisions XΞS t82u) and the
+"""Web of trust (src/nips/wot.c, docs/WOT.md; decisions XΞS t82u, t85u) and the
 ban file, against local relays only. Sections:
 A defaults (wot on, depth 2, 3 vouches): owner, follows, vouched level 2,
   one vote per list, refresh after a follow-list change, DMs to the owner,
@@ -7,14 +7,15 @@ A defaults (wot on, depth 2, 3 vouches): owner, follows, vouched level 2,
 B bans: NIP-86 banpubkey/unbanpubkey edit ban_file (npub per line), a hand
   edit reloads, bans win over trust and the allow list, the allow list is a
   union with trust, a config ban, migration of old database ban rows
-C depth 0 (owner, admins, DMs), depth 1, vouches 0, depth 3; a restart and a
+C depth 0 (owner, admins, DMs), depth 1, vouches 0, depth 3 rings (judged once,
+  rejected keys never vouch); a restart and a
   live SIGUSR2 handover (the snapshot is rebuilt before serving)
 D configuration: owner as npub, wot on without an owner refuses to start
   (also --check-config), bad values
 E a large graph (NG_WOT_BIG=0 skips it): build time and memory"""
 import base64, hashlib, json, os, re, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import BIN, Key, WS, Relay, check, summary, until
+from ngtest import BIN, Key, WS, Relay, check, npub, summary, until
 
 URL = "https://wot.example/"
 
@@ -25,7 +26,7 @@ def rejected(m): return bool(m) and m[0] == "OK" and m[2] is False
 def follows(key, *pks, ca=None):
     return key.ev("", 3, [["p", p] for p in pks], ca=ca)
 
-BUILD_RE = (r"wot: depth (\d+), (\d+) in graph \(level 1: (\d+), level 2: (\d+), level 3: (\d+)\) from (\d+) lists, (\d+) missing; "
+BUILD_RE = (r"wot: depth (\d+), (\d+) in graph \(ring 0: \d+, ring 1: (\d+), ring 2: (\d+), ring 3: (\d+)\) from (\d+) lists, (\d+) missing; "
             r"built in (\d+) ms, snapshot (\d+) KiB, vote table (\d+) KiB")
 def builds(r): return len(re.findall(BUILD_RE, r.logtext()))
 def last_build(r):
@@ -52,26 +53,10 @@ def rpc(r, key, method, params):
     try: return json.loads(payload)
     except ValueError: return None
 
-CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-def npub(hexkey):
-    def polymod(values):
-        g = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]; chk = 1
-        for v in values:
-            b = chk >> 25; chk = (chk & 0x1ffffff) << 5 ^ v
-            for i in range(5): chk ^= g[i] if ((b >> i) & 1) else 0
-        return chk
-    data, acc, bits = [], 0, 0
-    for byte in bytes.fromhex(hexkey):
-        acc = (acc << 8) | byte; bits += 8
-        while bits >= 5: bits -= 5; data.append((acc >> bits) & 31)
-    if bits: data.append((acc << (5 - bits)) & 31)
-    hrp = "npub"
-    pm = polymod([ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + data + [0] * 6) ^ 1
-    return hrp + "1" + "".join(CHARSET[d] for d in data + [(pm >> 5 * (5 - i)) & 31 for i in range(6)])
 
 O, ADMIN = Key(), Key()
 A, B, C, D, E = Key(), Key(), Key(), Key(), Key()
-X, Y, Z, W2, X3 = Key(), Key(), Key(), Key(), Key()
+X, Y, Z, W2 = Key(), Key(), Key(), Key()
 
 def wot(extra=""):
     """A relay with the web of trust on and its defaults; owner O."""
@@ -85,7 +70,7 @@ def main():
     # ---- A: defaults -----------------------------------------------------
     r = wot("nip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     lt = r.logtext()
-    check("A defaults: depth 2; the first build precedes serving", "wot: depth 2, 1 in graph" in lt and lt.find("wot: depth 2") < lt.find("listening on :"))
+    check("A defaults: depth 2, ring 0 = owner + admin; the first build precedes serving", "wot: depth 2, 2 in graph (ring 0: 2," in lt and lt.find("wot: depth 2") < lt.find("listening on :"))
     w = WS(r.port)
     check("A unknown author refused (restricted:)", refused(w.publish(Z.ev("hi"))))
     check("A the owner publishes", ok(w.publish(O.ev("owner note"))))
@@ -96,7 +81,7 @@ def main():
           [follows(A, X.pk, Y.pk, Y.pk), follows(B, X.pk, Y.pk), follows(C, X.pk)]))
     check("A level 2 with 3 vouches publishes", ok(pub_until(w, lambda: X.ev("level 2"), ok)))
     b = last_build(r)
-    check("A counts: level 1 4, level 2 1, lists 4 (owner + A B C), 1 missing (D)", b is not None and b[2:7] == (4, 1, 0, 4, 1), str(b))
+    check("A counts: ring 1 4, ring 2 1, lists 4 (owner + A B C), 2 missing (admin, D)", b is not None and b[2:7] == (4, 1, 0, 4, 2), str(b))
     check("A 2 vouches (one list naming Y twice) is not enough", refused(w.publish(Y.ev("2 vouches"))))
     check("A the refusal text", w.publish(Z.ev("txt"))[3] == "restricted: this relay only accepts events from its web of trust")
     check("A a third vouch (D's new list) admits Y", ok(w.publish(follows(D, Y.pk))) and ok(pub_until(w, lambda: Y.ev("3 vouches"), ok)))
@@ -173,14 +158,26 @@ def main():
     w.publish(follows(O, A.pk)); pub_until(w, lambda: follows(A, X.pk), ok)
     check("C vouches 0: every level-2 key publishes (one follower)", ok(pub_until(w, lambda: X.ev("no vouch check"), ok)))
     w.close(); r.stop()
-    r = wot("wot_depth = 3\nwot_vouches = 2\n")
+    # depth 3, 3 vouches (XΞS t85u): rings outward, judged once at the shortest hop
+    r = wot("wot_depth = 3\nnip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     w = WS(r.port)
-    w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk, Y.pk), ok); w.publish(follows(B, X.pk, Y.pk))
-    pub_until(w, lambda: follows(X, X3.pk), ok); pub_until(w, lambda: follows(Y, X3.pk, W2.pk), ok)
-    check("C depth 3: level 3 with 2 vouches from level 2 publishes", ok(pub_until(w, lambda: X3.ev("level 3"), ok)))
-    check("C depth 3: level 3 with 1 vouch is refused", refused(w.publish(W2.ev("1 vouch"))))
-    b = last_build(r)
-    check("C depth 3 counts: levels 2 / 2 / 1", b is not None and b[2:5] == (2, 2, 1), str(b))
+    R1 = [Key() for _ in range(4)]; P, Q, R, S, S2, T, U, V = (Key() for _ in range(8))
+    w.publish(follows(O, *(k.pk for k in R1)))
+    pub_until(w, lambda: follows(R1[0], P.pk, Q.pk, R.pk, S.pk, S2.pk), ok)
+    for k in R1[1:2]: w.publish(follows(k, P.pk, Q.pk, R.pk, S.pk, S2.pk))
+    w.publish(follows(R1[2], P.pk, Q.pk, R.pk))
+    check("C3 ring 2 with 3 vouches publishes", ok(pub_until(w, lambda: P.ev("ring 2"), ok)))
+    check("C3 ring 2 with 2 vouches is refused", refused(w.publish(S.ev("2 vouches"))))
+    rs = rpc(r, ADMIN, "allowpubkey", [S.pk, "store the rejected key's list"])      # its list is stored, but must not count
+    check("C3 (allow-listed so its list is stored)", rs is not None and rs.get("result") is True, str(rs))
+    check("C3 the rejected key's list stored", ok(w.publish(follows(S, V.pk))))
+    for k in (P, Q, R): pub_until(w, lambda k=k: follows(k, T.pk, S2.pk, *( [U.pk] if k is not R else [] ), *( [V.pk] if k is not R else [] )), ok)
+    check("C3 ring 3 with 3 accepted ring-2 followers publishes", ok(pub_until(w, lambda: T.ev("ring 3"), ok)))
+    check("C3 ring 3 with 2 is refused", refused(w.publish(U.ev("2 vouches"))))
+    check("C3 a rejected follower does not count (2 accepted + 1 rejected)", refused(w.publish(V.ev("rejected voucher"))))
+    check("C3 rejected at hop 2 stays rejected though 3 ring-2 keys follow it", refused(w.publish(S2.ev("judged once"))))
+    b = wait_build(r, lambda d, n, l1, l2, l3, *a: l3 == 1)
+    check("C3 counts: rings 1 / 2 / 3 = 4 / 3 / 1", b is not None and b[2:5] == (4, 3, 1), str(b))
     w.close(); r.stop()
     r = wot("wot_depth = 2\n")
     w = WS(r.port)

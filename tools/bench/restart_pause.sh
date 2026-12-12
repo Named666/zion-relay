@@ -13,7 +13,7 @@ BIN=$1; SUBS=$2; MODE=${3:-plain}
 PORT=${PORT:-7494}; L=${L:-$PWD/build/ngload}; EV=${RP_EV:-/workspace/bench/ev400k.txt}
 RATE=${RP_RATE:-1000}; SECS=${RP_SECS:-12}; AT=${RP_AT:-5}
 D=$(mktemp -d /tmp/rp-XXXXXX); trap 'kill -INT $P 2>/dev/null; wait $P 2>/dev/null; rm -rf "$D"' EXIT
-printf 'metrics = 1\n' > "$D/ng.conf"; T=
+printf 'metrics = 1\nwot = off\n' > "$D/ng.conf"; T=
 if [ "$MODE" = tls ]; then printf 'tls_cert_file = %s\ntls_key_file = %s\n' "$RP_CHAIN" "$RP_KEY" >> "$D/ng.conf"; T="-T $RP_CHAIN"; fi
 taskset -c 0-3 $BIN --port $PORT --db "$D/ng.sqlite" --config "$D/ng.conf" 2> >(while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done > "$D/relay.log") & P=$!
 for i in $(seq 120); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.25; done

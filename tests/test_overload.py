@@ -97,7 +97,7 @@ class WS:
 class Relay:
     def __init__(self, conf, extra_env=None):
         self.td = tempfile.TemporaryDirectory(prefix="ng-overload-")
-        pathlib.Path(self.td.name, "r.conf").write_text(conf)
+        pathlib.Path(self.td.name, "r.conf").write_text("wot = off\n" + conf)
         self.err = open(pathlib.Path(self.td.name, "err.log"), "w+")
         env = dict(os.environ, NG_IO_THREADS="2", NG_WORKERS="2", **(extra_env or {}))
         self.p = subprocess.Popen([BIN, "--port", "0", "--db", self.td.name + "/t.sqlite",

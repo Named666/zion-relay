@@ -127,7 +127,8 @@ def main():
 
     env = dict(os.environ, MIN_POW_DIFFICULTY=str(DIFFICULTY))
     tmp = tempfile.mkdtemp(prefix="ng-nip13-")
-    proc = subprocess.Popen([exe, "--port", str(PORT), "--db", os.path.join(tmp, "t.sqlite")], env=env, cwd=tmp,
+    open(os.path.join(tmp, "nostrogotho.conf"), "w").write("wot = off\n")   # WoT is on by default and needs an owner
+    proc = subprocess.Popen([exe, "--port", str(PORT), "--db", os.path.join(tmp, "t.sqlite"), "--config", os.path.join(tmp, "nostrogotho.conf")], env=env, cwd=tmp,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 60

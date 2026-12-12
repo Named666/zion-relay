@@ -190,6 +190,25 @@ def wait_listen(proc, log_path, start=0, timeout=60):
         time.sleep(.02)
 
 
+
+# bech32 npub of a hex pubkey (NIP-19), for configs and the ban file
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+def npub(hexkey):
+    def polymod(values):
+        g = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]; chk = 1
+        for v in values:
+            b = chk >> 25; chk = (chk & 0x1ffffff) << 5 ^ v
+            for i in range(5): chk ^= g[i] if ((b >> i) & 1) else 0
+        return chk
+    data, acc, bits = [], 0, 0
+    for byte in bytes.fromhex(hexkey):
+        acc = (acc << 8) | byte; bits += 8
+        while bits >= 5: bits -= 5; data.append((acc >> bits) & 31)
+    if bits: data.append((acc << (5 - bits)) & 31)
+    hrp = "npub"
+    pm = polymod([ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + data + [0] * 6) ^ 1
+    return hrp + "1" + "".join(BECH32[d] for d in data + [(pm >> 5 * (5 - i)) & 31 for i in range(6)])
+
 class Relay:
     """build/main on a free port with a temp DB and an optional config text."""
     def __init__(self, conf="", env=None, db=None, port=None):
@@ -210,6 +229,10 @@ class Relay:
     def start(self):
         """Start (or restart on the same port). The first start binds port 0
         and reads the port back from the log; a restart asks for that port."""
+        try: text = open(self.conf).read()
+        except FileNotFoundError: text = ""
+        if not re.search(r"(?m)^\s*wot\s*=", text):  # a test rewrote the conf: keep WoT off (see __init__)
+            open(self.conf, "w").write("wot = off\n" + text)
         path = os.path.join(self.dir, "relay.log")
         self.log = open(path, "ab")
         start = self.log.tell()                      # the startup line of this run only

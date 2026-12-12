@@ -216,7 +216,7 @@ m = w.publish(Key().ev("after refusal"))
 check("C a config the new image rejects: restart refused", "restart: refused" in r.logtext() and listens(r) == n and r.p.poll() is None)
 check("C ... the client stays connected and served", m and m[0] == "OK" and m[2] and w.close_code is None, str(m))
 w.close()
-open(r.conf, "w").write("io_threads = 3\n")
+open(r.conf, "w").write("wot = off\nio_threads = 3\n")
 w = WS(r.port); w.req("x", {"kinds": [1]})
 check("D 2 loops now", "io_loops=2" in r.logtext())
 ok = restart(r)
@@ -228,7 +228,7 @@ ws = [WS(r.port) for _ in range(12)]
 good = [x.publish(Key().ev(f"spread {i}")) for i, x in enumerate(ws)]
 check("D every inherited socket is served (12 connections)", all(g and g[0] == "OK" and g[2] for g in good))
 for x in ws: x.close()
-open(r.conf, "w").write("io_threads = 1\n")
+open(r.conf, "w").write("wot = off\nio_threads = 1\n")
 ok = restart(r)
 check("D 3 -> 1 loops: one loop serves all three sockets", ok and "io_loops=1" in r.logtext() and "adopted 3" in r.logtext())
 ws = [WS(r.port) for _ in range(9)]
@@ -238,7 +238,7 @@ for x in ws: x.close()
 r.stop(signal.SIGTERM)
 
 # ------------------------------------------------------------------ E -----
-d = tempfile.mkdtemp(prefix="ngzdr-"); open(os.path.join(d, "r.conf"), "w").write("io_threads = 2\n")
+d = tempfile.mkdtemp(prefix="ngzdr-"); open(os.path.join(d, "r.conf"), "w").write("wot = off\nio_threads = 2\n")
 ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); ls.bind(("127.0.0.1", 0)); ls.listen(64)
 port = ls.getsockname()[1]
 early = socket.create_connection(("127.0.0.1", port))        # connects before any relay exists: it queues in the kernel

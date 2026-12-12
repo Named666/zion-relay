@@ -19,8 +19,8 @@ BINARY = os.environ.get("RELAY_BIN") or str(Path(__file__).resolve().parents[1] 
 def check(text, valid, explicit=True):
     with tempfile.TemporaryDirectory(prefix="ng-config-") as root:
         config = Path(root) / "nostrogotho.conf"
-        if text is not None:
-            config.write_text(text)
+        if text is not None:   # WoT is on by default and needs an owner: off unless the case sets it
+            config.write_text(text if "wot" in text or "owner" in text else "wot = off\n" + text)
         args = [BINARY, "--port", "0", "--db", str(Path(root) / "test.sqlite")]
         if explicit:
             args += ["--config", str(config)]
@@ -47,7 +47,9 @@ def check(text, valid, explicit=True):
 
 
 for text, valid, explicit in [
-    (None, True, False),  # absent optional file -> FULL default
+    (None, False, False),  # absent optional file -> defaults: WoT on without an owner refuses (XΞS t82u)
+    ("wot = on\n", False, True),   # the same, said explicitly
+    ("owner = npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m\n", True, True),
     ("", True, True),
     ("db_sync=full\n", True, True),
     ("  db_sync = normal  # performance opt-in\n", True, True),
@@ -81,13 +83,13 @@ for text, valid, explicit in [
      "acquire_relays = wss://r.example\n", False, True),
 ]:
     check(text, valid, explicit)
-print("PASS: 30 runtime config startup cases")
+print("PASS: 32 runtime config startup cases")
 
 
 with tempfile.TemporaryDirectory(prefix="ng-relay-identity-") as root:
     config = Path(root) / "nostrogotho.conf"
     key = Path(root) / "nsec.key"
-    config.write_text("relay_name = Identity test")
+    config.write_text("wot = off\nrelay_name = Identity test")
     args = [BINARY, "--config", str(config), "--db", str(Path(root) / "test.sqlite"), "--port", "0"]
     subprocess.run(args + ["--check-config"], cwd=root, check=True, capture_output=True)
     assert not key.exists()
@@ -108,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix="ng-relay-identity-") as root:
             saved_config = config.read_text()
             assert re.fullmatch(rb"[0-9a-f]{64}\n", saved_key)
             assert stat.S_IMODE(key.stat().st_mode) == 0o600
-            match = re.fullmatch(r"relay_name = Identity test\nrelay_self = (npub1[a-z0-9]{58})\n", saved_config)
+            match = re.fullmatch(r"wot = off\nrelay_name = Identity test\nrelay_self = (npub1[a-z0-9]{58})\n", saved_config)
             assert match
             assert match[1] in log.read_text()
         else:

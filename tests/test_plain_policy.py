@@ -113,7 +113,7 @@ check("C an unrelated range does not admit the box's address", refused(IP, r.por
 r.stop()
 
 # ---- D: bad entry -----------------------------------------------------------
-cfgp = os.path.join(D, "bad.conf"); open(cfgp, "w").write("plain_allow_from = not-an-address\n")
+cfgp = os.path.join(D, "bad.conf"); open(cfgp, "w").write("wot = off\nplain_allow_from = not-an-address\n")
 p = subprocess.run([BIN, "--port", "0", "--db", os.path.join(D, "x.sqlite"), "--config", cfgp], capture_output=True, text=True, timeout=30)
 check("D a bad plain_allow_from entry stops startup", p.returncode != 0 and "plain_allow_from" in p.stdout + p.stderr, (p.returncode, (p.stdout + p.stderr)[-200:]))
 summary()
