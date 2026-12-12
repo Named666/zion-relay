@@ -1,6 +1,6 @@
 # Nostrogotho — Unified Nostr Relay, Cache, Discovery and Distributed Database
 
-**Status:** Design proposal (2026-11-18). Phases A-D are built (as-built map: docs/ARCHITECTURE.md); Phase E, the NIP-666 Chord/DSHT federation (docs/CHORD-DSHT.html), is not: only the keyspace primitives in src/util/ring.c exist
+**Status:** Design proposal (2026-11-18). Phases A-D are built (as-built map: docs/ARCHITECTURE.md); Phase E, the NIP-666 Chord/DSHT federation (docs/CHORD-DSHT.html), is not. Its keyspace and ring (src/util/ring.c) are in use: since t98u the ring of relays that name a NIP-11 key, with latency rings, decides which upstreams are asked for each author (docs/ARCHITECTURE.md 9.1)
 **Target:** `Named666/nostrogotho`, branch `usockets`
 **Protocol proposal:** NIP-666 (proposed, not an accepted NIP)
 **Implementation:** C99, uSockets, existing SQLite backend and NIP plugins
@@ -178,8 +178,7 @@ fetch_cursor(relay_id, stream_id, query_fingerprint, since_checkpoint,
              last_eose_at, last_success_at, last_error, reconcile_state,
              PRIMARY KEY(relay_id, stream_id));
 
-acquisition_job(job_id PRIMARY KEY, kind, selector, priority,
-                state, retry_at, attempt_count, checkpoint);
+-- (acquisition_job was proposed here; never used, dropped in acq schema v6, t98u.)
 
 -- Materialization changes and progress are local durable metadata.
 projection_outbox(seq PRIMARY KEY, event_id, operation, committed_at);
@@ -772,6 +771,10 @@ outage does not block already-cached queries; no false global completeness.
       inside). An author shard is a pubkey range of the existing
       (pubkey, kind, created_at) index: no schema change. tests/test_ring.c.
       Open: event/tag partitions have keys but no partitioned storage yet.
+      In use since t98u: the ring of relays that name a NIP-11 key (self, else
+      pubkey) at ring_public_token, successor-list lookups with latency tiers
+      (< 36 / < 72 / < 216 ms / global) pick each author's upstreams
+      (docs/ARCHITECTURE.md 9.1, tests/test_acquire_ring.py).
 - [~] Add immutable segment format and verified snapshot transfer.
       `src/core/segment.c`: `--segment-export dir --shard B/S` writes one read
       transaction's author shard as SHA-256-named pieces (<= 1 MiB of

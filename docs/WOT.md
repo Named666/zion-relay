@@ -181,7 +181,7 @@ NIP-86.
   lists published here. With `wot = off` the `acquire` default is unchanged (0).
   The accepted keys (nearest rings first; all of them unless the optional cap `acquire_interest_max` is set) are also the
   acquirer's authors of interest: their acquire_filter events are asked for by
-  author, routed by NIP-65 where known, refreshed within 2 s of the graph
+  author, from his NIP-65 relays and his 3 ring-responsible relays (ARCHITECTURE.md 9.1, t98u), refreshed within 2 s of the graph
   growing (trust-first fetch, XΞS t92u, RELEASE-NOTES-trust.md 2). The broad
   acquire_filter stream (firehose) is off unless `acquire_firehose = 1` (default 0
   since t92u); with it on, admission is unchanged. Fetched lists come in

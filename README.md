@@ -129,7 +129,7 @@ acquisition (above), NIP-50 full-text search (FTS5), rate limits and
 connection/backpressure quotas, metrics, backups, migrations, NIP-29, NIP-43,
 NIP-70, NIP-77 (opt-in), NIP-86 management API (all 32 methods; `nip86 =
 auto` by default when an admin and a URL are set, or `off`; see
-NOSTR_COMPATABILITY.md). Open: the Chord/DSHT federation phase (Phase E). See docs/ARCHITECTURE.md and
+NOSTR_COMPATABILITY.md). Open: the Chord/DSHT federation phase (Phase E); its ring already picks each author's upstreams (t98u). See docs/ARCHITECTURE.md and
 docs/QUERY-RESEARCH.md for the measured design and future work.
 
 ## Documentation
@@ -142,7 +142,7 @@ Chord-DSHT proposal. The Markdown sources:
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
-| [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Proposed federation profile (Phase E, not built), routing walkthrough, placement vectors and pilot gates. |
+| [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Federation profile (Phase E, proposed), routing walkthrough, placement vectors and pilot gates; the as-built acquisition ring (t98u). |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
 | [docs/WOT.md](docs/WOT.md), [docs/RELEASE-NOTES-trust.md](docs/RELEASE-NOTES-trust.md) | Web of trust, DMs, acquisition: the rules and the decisions. |
 | [docs/TLS.md](docs/TLS.md) | The built-in TLS server and client. |

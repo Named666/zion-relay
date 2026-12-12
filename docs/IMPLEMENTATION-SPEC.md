@@ -9,7 +9,7 @@
 **Status (reviewed 2026-11-28, updated 2026-12-12):** M0-M6 done (M3 NIP-77 opt-in), M7 partial
 (docs/DEPLOYMENT.md verified; no full comparison against strfry / nostr-rs-relay / khatru run). Since then:
 NIP-86 (all 32 methods), the web of trust, DM rules and trust-first acquisition (docs/RELEASE-NOTES-trust.md).
-Phase E (NIP-666 Chord/DSHT) is deferred. The as-built map is docs/ARCHITECTURE.md. The per-item review
+Phase E (NIP-666 Chord/DSHT) is deferred; its ring is used for acquisition routing since t98u (ARCHITECTURE.md 9.1). The as-built map is docs/ARCHITECTURE.md. The per-item review
 (docs/SPEC-REVIEW.md, docs/SPEC-MAPPING.md) is in git history before 2026-12-12.
 
 ## 1. Objective and scope

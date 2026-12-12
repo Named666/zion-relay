@@ -68,10 +68,11 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, th
 <p>With <code>wot = on</code>, acquisition is on unless you write <code>acquire = 0</code>. The relay connects to <code>acquire_relays</code> (seven NIP-77-capable public relays by default) and fetches in this order:</p>
 <ol>
 <li><b>Trust first</b>: the missing follow lists, nearest ring first, along with kinds 0 and 10002. Each arrival triggers a rebuild that may reveal the next ring.</li>
-<li><b>Trusted authors</b>: the <code>acquire_filter</code> kinds of every accepted key, by author. Requests are routed by NIP-65 where known, packed up to 500 authors per REQ and up to 200 REQs per upstream, or less if the upstream's NIP-11 says so. Author chunks that don't fit rotate, one REQ a second.</li>
+<li><b>Trusted authors</b>: the <code>acquire_filter</code> kinds of every accepted key, by author. Each author is asked of his NIP-65 write relays and of the 3 relays the ring makes responsible for him (<code>acquire_ring_replicas</code>; see below), not of every upstream. Requests are packed up to 500 authors per REQ and up to 200 REQs per upstream, or less if the upstream's NIP-11 says so. Author chunks that don't fit rotate, one REQ a second.</li>
 <li><b>History</b>: <code>acquire_history_secs</code> back, 7 days by default; set 0 for all time, for a personal backup relay. Each (upstream, author) keeps its progress (<code>author_mark</code>), saved after each page is committed. A kill, restart or rebuilt author list resumes where it stopped and never restarts from the newest events. A newly trusted author is read back to the floor.</li>
 <li><b>Optional</b>: fetch-on-miss for ids or profiles a local REQ did not find (on by default); the broad firehose (<code>acquire_firehose = 1</code>); NIP-77 repair (<code>acquire_repair_secs</code>).</li>
 </ol>
+<p><b>The ring.</b> Every relay whose NIP-11 document names a relay key (<code>self</code>, else <code>pubkey</code>; hex or npub) is placed on a Chord ring at SHA-256("nip666:node:v1" || 32 zero bytes || key). An author's pubkey is looked up clockwise: the next members, nearest latency ring first (TCP connect time under 36 ms, then 72, then 216, then everyone). Members the authors need that are not connected take the discovered-relay slots first. Relays learned from NIP-65 lists are probed with one NIP-11 GET (one at a time, at most daily each). A member that goes down hands its authors to the next one. <code>acquire_ring_replicas = 0</code> turns it off.</p>
 <p>Everything fetched goes through the same admission path as a client EVENT, so bans, the web of trust and the DM rules apply. The DM kinds are never imported.</p>
 
 <h2 id="operate">8. Operate</h2>
@@ -84,7 +85,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, th
 </ul>
 <p>Full guide: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>.</p>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at 72703a8 (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at c609d0d (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>
