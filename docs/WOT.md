@@ -218,3 +218,68 @@ fetches. Their DM rules differ: haven has separate inbox relays.
 - Per-ring limits, and reasons that name the missing vouches.
 - Using kind 10000 mute lists as negative votes.
 - WoT on reads.
+
+## 9. Compared to the reference (XΞS t89u: always compare to the official reference)
+
+References read at these commits:
+
+- bitvora/wot-relay master 8d86e3e (2026-11-14, archived)
+- bitvora/haven master 59ded4d (2026-11-14, archived)
+- nostr-protocol/nips f6a79e4: there is no WoT NIP. NIP-85 defines trusted
+  assertions from service providers, not a relay write policy. NIP-17 line
+  110 and NIP-59 lines 102-104 say gift wraps are signed by random keys, so
+  pubkey reputation cannot gate them, and recommend NIP-42 AUTH.
+- strfry e96f967 has no built-in WoT. Its write policy is an external plugin
+  (strfry.conf:131-135, docs/plugins.md:35).
+- khatru 9f99b98 has no built-in WoT either. It offers policy hooks
+  (policies/*.go) that wot-relay and haven build on.
+
+| aspect | wot-relay 8d86e3e | haven 59ded4d | nostrogotho trust1 |
+|---|---|---|---|
+| root(s) | RELAY_PUBKEY, one key (main.go:407) | OWNER_NPUB plus the whitelist file; their connections are merged (config.go:87,145; docs/wot.md) | owner (= relay_pubkey) plus nip86_admins |
+| hops / depth | fixed: the owner's follows and their follows (main.go:585-660) | WOT_DEPTH 0 off, 1 owner+whitelist, 2 +follows, 3 +follows' follows (simple_in_memory.go:87-124) | wot_depth 0..6 rings (default 3), built outward, early stop |
+| follower threshold | MINIMUM_FOLLOWERS (code default 1, main.go:316-317; .env.example 5). Applies to every key, direct follows included, except the keys the owner follows: those get one vote per copy of the owner's list returned by the seed relays (main.go:589-604). Counted over the owner's list plus every direct follow's list, trusted or not. Old counts are carried into the next refresh (main.go:565-569) | WOT_MINIMUM_FOLLOWERS (code default 0, config.go:123; .env.example 3). Applies only at depth 3, and direct follows are kept whatever their count (simple_in_memory.go:113-119, 216-221). Counted over the seeds' and direct follows' lists | wot_vouches (default 2). Applies from ring 2; rings 0-1 are never filtered. Counted only from accepted keys in earlier rings; judged once at the shortest hop |
+| refresh | every REFRESH_INTERVAL_HOURS (default 3 h, main.go:309-313, 688) | every WOT_REFRESH_INTERVAL (default 24 h, config.go:125) | a relevant kind 3/5/62 change (at most every max(1 s, 10 x build)), plus a full rebuild every wot_refresh_interval (1 h) |
+| where lists come from | crawls SEED_RELAYS (12 built-in relays) for kind 3 (main.go:55-66, 589, 648) | crawls its import seed relays for kind 3 (simple_in_memory.go:104, 145) | stored kind 3 only. Missing lists are fetched by authors (kinds 0, 3, 10002) only when acquire = 1 (off by default) |
+| DMs / gift wraps | kind 4 always refused; 1059 only if its throwaway author is trusted, i.e. never in practice (main.go:212-214) | inbox: kind 4 refused; 1059 accepted if the author or the AUTH user is in the WoT, and it must p-tag the owner or a whitelisted key (policies.go:49-61, 255-283; init.go:551-554) | 1059 p-tagging the owner accepted from anyone; kind 4 p-tagging the owner from ring 1 |
+| bans / allow | IGNORE_FOLLOWS_LIST only (main.go:353) | blacklist file plus NIP-86 bans, checked before the WoT; whitelist file and NIP-86 allow (policies.go:64-99) | ban_file (npub per line), banned_pubkeys, kind 10084, NIP-86; all win over the WoT; NIP-86 allow list is a union with the WoT |
+| no owner set | does not start: RELAY_PUBKEY is required (main.go:431-437) | does not start: OWNER_NPUB is required (config.go:87) | wot on without an owner refuses to start |
+| before the first build | fail-open: accepts everything while the map is empty (main.go:200-206) | fail-closed (simple_in_memory.go:49-52) | fail-closed: start waits for the first build |
+| caps | MAX_TRUST_NETWORK 40000, MAX_ONE_HOP_NETWORK 50000 | none | none |
+
+Differences, ranked by impact:
+
+1. **List source (high).** Both references crawl kind 3 from public relays.
+   We use what is stored here. With acquire = 0 (the default) and no mirror
+   pull, only lists published to this relay exist, so rings 2+ can starve.
+   Proposed minimal fix, not implemented: when wot = on and acquire = 1, ask
+   for the graph's missing lists by default. That already happens after each
+   full build (fetch_missing). Adding kind 3 to the default acquire_filter
+   would not help much, because the default filter only covers the last
+   24 h. The better option is a documented default of acquire = 1 for WoT
+   relays, or an operator note. Owner decision.
+2. **Gift wraps (high, ours looser).** wot-relay effectively drops NIP-17
+   to the owner. haven accepts it from WoT members who authenticate. We
+   accept any 1059 addressed to the owner, which lets NIP-17 in without
+   AUTH but opens a spam path. The NIP-59 recommendation is AUTH. Owner
+   decision if spam shows up.
+3. **Threshold scope (medium).** wot-relay applies MINIMUM_FOLLOWERS to
+   direct follows too; ours never filters ring 1. haven keeps direct follows
+   like we do. Our "accepted vouchers only" rule is stricter than both from
+   ring 3 on, which helps sybil resistance.
+4. **Depth (medium).** The references stop at follows of follows. We go to
+   6 rings, default 3 (= their second hop). At the default we include one
+   more hop than either reference.
+5. **Refresh (low).** Ours reacts to list changes within seconds; theirs
+   refresh on a timer.
+6. **Startup (low).** wot-relay is fail-open before its first build; we
+   are fail-closed, like haven.
+
+Migration with the same values:
+
+- haven WOT_DEPTH 1/2/3 maps to our wot_depth 0/1/2. WOT_MINIMUM_FOLLOWERS
+  maps to wot_vouches. At depth 2 the trusted set matches haven's except
+  for lists we do not have stored.
+- wot-relay MINIMUM_FOLLOWERS = N gives a different set whenever N > 1,
+  because it can drop direct follows. With N <= 1 the sets match at our
+  depth 2, again apart from stored lists.
