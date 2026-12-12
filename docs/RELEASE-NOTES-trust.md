@@ -668,7 +668,7 @@ Outbound to an upstream (src/core/acquire.c): the subscription budget is the ups
 
 **Rotation, kept only as the overflow path.** It runs only when the chunks outnumber what the upstream actually allows (a small NIP-11 `max_subscriptions`, an operator cap, or a CLOSED). The alternative, dropping authors, loses events; opening more REQs than the upstream allows gets us CLOSED or banned. So the overflow polls each chunk in turn at haven's 1 s pace. Deleting it would break "nothing dropped", so it stays; nothing else in the path is new.
 
-### 9.2 Per-author fetch progress (table `author_mark`)
+### 9.2 Per-author fetch progress (table `author_mark`; the backfill cursor and per-page saving came in t96u, section 10)
 
 - One row per (upstream relay, author): `t`, the time up to which that upstream was asked for that author and everything it had was taken (acquisition schema 3, WITHOUT ROWID, foreign key to `relay_source`; storage.h `marks_get` / `marks_put`, through the single writer, synchronous=FULL like everything else; a v1/v2 database migrates on open).
 - A REQ chunk's `since` is the oldest mark among its authors minus the overlap (never older than the history); the lists are sorted by mark so newly added authors share chunks. A rebuilt list therefore **does not re-read history** of authors already fetched; only the new authors go back to the window.
@@ -678,10 +678,10 @@ Outbound to an upstream (src/core/acquire.c): the subscription budget is the ups
 
 ### 9.3 One acquisition history: `acquire_history_secs`
 
-- One number: how far back a first start, a first-time author and the backfill reach. **Default 7 days. 0 = all time** (clearest: "no limit", like `acquire_interest_max = 0`; the word "all" would need a second value type for one key). An all-time backfill pages in full pages at 1 REQ a second; an interrupted one restarts from the newest (marks move only when a chunk's catch-up ends).
+- One number: how far back a first start, a first-time author and the backfill reach. **Default 7 days. 0 = all time** (clearest: "no limit", like `acquire_interest_max = 0`; the word "all" would need a second value type for one key). An all-time backfill pages in full pages, one REQ a second when polled in turn; an interrupted one resumes from its cursor (section 10).
 - `acquire_backfill_lookback_secs` (was 24 h) and `acquire_targeted_lookback_secs` (was 7 days) are deprecated aliases; setting either logs a warning at start-up; the last one set wins.
 - Tests that asserted the 24 h window (test_acquire_repair.py) now set `acquire_history_secs = 86400` explicitly; test_acquire_targeted.py also proves 0 reaches a 30-day-old note.
-- Not reached: authors that already have a mark do not get a *widened* history retroactively (their progress says they are caught up). To re-read, `DELETE FROM author_mark` (conf comment).
+- A history widened later is walked from the old floor on (9.2 as changed by t96u, section 10); nothing to delete by hand.
 
 ### 9.4 Newly trusted authors
 
@@ -695,9 +695,54 @@ Unchanged: off by default (`allow_kind4 = 0`); per the owner, old clients are no
 
 1. A chunk starts at the oldest mark among its authors, so one never-fetched author in a chunk re-reads that chunk's other authors back to his since. Sorting by mark makes new authors share the first chunks, bounding the waste to chunks that contain new authors.
 2. The marks table grows with authors x upstreams; stale rows are never deleted.
-3. A history widened later is not applied to authors that already have a mark (9.3).
-4. An interrupted all-time backfill restarts from the newest: paging goes newest to oldest and no mark is written before a chunk's catch-up completes.
+3. (removed in t96u: a widened history and an interrupted backfill now resume, section 10)
+4. (removed in t96u)
 5. Every upstream is still asked for every author it is not named for (N times the load); NIP-65 routing narrows it where known (unchanged, t94u item 2).
 6. A skipped push is still final (t94u item 3); not changed.
 7. Live chunks cost one small writer job each (about 500 rows) every 60 s for the mark refresh.
 8. Superseded text above: the 16 / 5 REQ defaults in 8.3 and the references to `acquire_targeted_lookback_secs`, the hourly NIP-11 read and the poll interval are replaced by this section.
+
+## 10. t96u: a backfill resumes where it stopped (XΞS t96u)
+
+> "If an all-time backfill is interrupted, it starts over from the newest events — this is not intended behavior. Fix it immediately." (XΞS, pt96u)
+
+The t95u marks held one number per author, the newest time fetched; a walk from newest to oldest cannot be resumed from that, and the mark moved only when a chunk's whole catch-up ended. Now the store keeps both bounds and the cursor moves per page.
+
+### 10.1 What is stored (table §author_mark§, acquisition schema 4)
+
+Per (upstream, author): §t§ and §lo§. The times **(lo, t]** are fetched.
+- §t§: the newest time covered. The forward catch-up resumes from it (less §acquire_cursor_overlap_secs§).
+- §lo§: the oldest time reached, the backfill cursor. The next page asks §until = lo§ (inclusive: that second is asked again, deduplicated).
+- "Reached the floor" needs no flag: the history is complete when §lo <= floor§ (floor = now - §acquire_history_secs§, 0 for all time). A never fetched author is §t = 0§ (no row) and is read from now.
+- Migration: a version 3 row (t95u, never released) becomes §lo = t§, so it walks its window once more. Versions 1 and 2 create the table.
+
+### 10.2 How a chunk works
+
+1. **Backfill**, while some author of the chunk has §lo§ above the floor: §since = floor§, §until =§ the newest such §lo§ (a new author: now, which becomes his §t§). Pages run newest to oldest. A page ends at EOSE; **only when everything it delivered is stored** (the writer has answered every event, the gate the old cursors used) is §lo§ lowered, through the single writer (synchronous=FULL), to where the next page starts, and that page asked. So a SIGKILL loses at most the page in flight.
+2. **Forward**: §since =§ the oldest §t§ of the chunk less the overlap (not before the floor), then live; its marks are refreshed as in t95u.
+Rotating chunks (more chunks than the upstream's REQs, 9.1) take **one backfill page per poll**, so one long all-time walk cannot hold the slot while other chunks wait; each poll resumes from the cursor.
+- Equal timestamps: the next page's §until§ is the page's oldest second (asked again); when a full page is all one second (no progress) it steps to §until - 1§, so the walk always ends. This is NIP-01's only tool for paging by time; strfry's own REQ answers the same way (by index order), haven walks fixed time windows with a 1 s pause (import.go:79-90, 153-156), wot-relay does not page. Negentropy (strfry sync, hoytech negentropy) has no time cursor at all: it resumes by recomputing the set difference, which is NIP-77's (existing, §acquire_repair_secs§) job, not this walk's.
+- Sort order of the author list: complete authors first (oldest §t§ first), then backfills under way (oldest cursor first), never fetched last, so authors needing the same walk share chunks.
+
+### 10.3 A history widened later
+
+It falls out of the design: the floor moves older, §lo§ is above it, the chunk walks from §until = lo§ (the old floor) down. No §DELETE FROM author_mark§ any more. A history narrowed later simply finds the authors complete.
+
+### 10.4 Tests (tests/test_acquire_resume.py, tests/test_storage_acquire.c)
+
+- An all-time backfill (120 notes, 10 a page, 0.3 s a page) is **killed with SIGKILL** mid-walk: the stored cursor is a real second inside the walk; the restarted relay's first backfill REQ asks **until = that cursor** (not the fresh top), later pages ask older, the store ends with all 120, §lo = 0§. Verified non-vacuous: with the cursor write disabled four checks fail.
+- 25 notes in one second plus 5 older, 10 a page: until runs now, that second, one below it, and the walk ends with the 5 older notes and a full page of the crowded second.
+- History 3 days, then 0 on the same database: the first REQ asks until = the old floor with since 0; the 5- and 9-day notes arrive; a note posted while the relay was down arrives by the forward catch-up.
+- Storage: §marks_put§ (t raises, a new row has lo = t), §marks_back§ (lo lowers, a new row gets t = t0), restart, the v3 to v4 migration.
+
+### 10.5 Constants
+
+None added. The page size is the existing limit (the upstream's max_limit, else §acquire_backfill_limit§ 500); the pacing is the existing tick and, when polled in turn, haven's 1 s (9.1).
+
+### 10.6 Trade-offs and open questions (t96u)
+
+1. More than §limit§ events by one chunk's authors in one second cannot be paged (the upstream answers the same first §limit§ each time, strfry too); the walk steps past that second. This is inherent to NIP-01; NIP-77 repair (§acquire_repair_secs§) is the tool for exactness.
+2. The forward gap (between §t§ and now after a long downtime) is walked newest to oldest and restarts if interrupted; it is bounded by the downtime, and §t§ advances when it ends. Making it resumable too would need a second interval per author; not done.
+3. A chunk's live stream starts after its own backfill (as before). During an all-time walk the chunk's newest events wait for it; the gap is then closed by the forward catch-up. Other chunks are unaffected.
+4. A chunk's backfill starts from the newest cursor among its authors who still need one, so an author with a lower cursor re-reads the part above it (deduplicated); sorting by cursor keeps this to chunk boundaries.
+5. The marks table still grows with authors x upstreams; stale rows are never deleted.

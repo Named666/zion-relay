@@ -95,6 +95,9 @@ typedef struct {
     char error[128];
 } storage_cursor_t;
 
+/* One author's progress at one upstream (author_mark): the times (lo, t] are fetched; t == 0: never. */
+typedef struct { int64_t t, lo; } storage_mark_t;
+
 /* storage_context_t - Abstract storage backend interface
  * 
  * Function pointers to storage operations. Allows switching between
@@ -381,11 +384,15 @@ typedef struct storage_context {
     ng_status_t (*cursor_get)(int64_t relay_id, const char *stream_id, storage_cursor_t *out);
     ng_status_t (*cursor_put)(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
     ng_status_t (*relay_status)(int64_t relay_id, int64_t now, bool connected, const char *error);
-    /* Per-author fetch progress (XΞS t95u): marks_get fills out[i] with the time up to which relay_id was
-     * asked for author pks[32 * i] and everything it had was taken (0: never); marks_put raises the
-     * mark of n authors to t. Writer thread. */
-    ng_status_t (*marks_get)(int64_t relay_id, const uint8_t *pks, int n, int64_t *out);
+    /* Per-author fetch progress (XΞS t95u, t96u): what relay_id gave of author pks[32 * i] is stored for the
+     * times (lo, t]. t is the newest covered time (the forward catch-up goes on from it); lo is the oldest
+     * reached so far, the backfill cursor: the next page asks until = lo (inclusive, the second is asked
+     * again). The author's history is complete back to the floor F when lo <= F. t == 0: never fetched.
+     * marks_get fills out[i]; marks_put raises t of n authors (a new row starts with lo = t);
+     * marks_back lowers lo (a new row gets t = t0). Writer thread. */
+    ng_status_t (*marks_get)(int64_t relay_id, const uint8_t *pks, int n, storage_mark_t *out);
     ng_status_t (*marks_put)(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
+    ng_status_t (*marks_back)(int64_t relay_id, const uint8_t *pks, int n, int64_t t0, int64_t lo);
 
     /* Social projections (Phase C; writer thread, inside its batch).
      * project_step: apply up to max queued changes, advancing the

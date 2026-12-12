@@ -34,7 +34,7 @@ src/*/relay_body.*        nips qcache sub_release overload
 src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86 mirror zdr_live
 src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services plain_policy zdr_quiet
 src/*/projector.*         projections follow_list interest_share
-src/*/acquire*            acquire acquire_bad acquire_targeted acquire_limits acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
+src/*/acquire*            acquire acquire_bad acquire_targeted acquire_limits acquire_resume acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
 src/*/pushq.*             ctest:test_pushq mirror
 tests/fakeup.py           acquire_targeted acquire_hinted acquire_tls fetch interest_share rebind sub_release mirror
 src/*/main.c              config reload backup export rebind nip_registry zdr zdr_live zdr_quiet nob_upgrade
