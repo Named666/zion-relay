@@ -349,7 +349,6 @@ static void r_start(sess_t *s, long long now) {
     if (fl <= 0 || (size_t) fl >= cap) { free(flt); return; }
     filter_t f;
     if (!json_parse_filter(flt, &f)) { free(flt); return; }
-    free(flt);
     neg_storage_init(&s->r_st);
     r_cur = &s->r_st;
     bool over = false;
@@ -367,10 +366,11 @@ static void r_start(sess_t *s, long long now) {
     const char *err = NULL;
     neg_buf_t out = {0};
     if (!neg_init(&s->r_ne, &s->r_st, R_FRAME_LIMIT, &err) || !neg_initiate(&s->r_ne, &out, &err)) {
-        neg_buf_free(&out); r_end(s, false, now); return;
+        neg_buf_free(&out); free(flt); r_end(s, false, now); return;
     }
     s->r_open = true; s->r_sent_ms = now;
-    r_send_msg(s, true, flt, &out);
+    r_send_msg(s, true, flt, &out);              /* the NEG-OPEN carries the filter text */
+    free(flt);
     neg_buf_free(&out);
 }
 
