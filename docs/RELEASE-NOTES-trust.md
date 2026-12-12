@@ -708,41 +708,64 @@ Unchanged: off by default (`allow_kind4 = 0`); per the owner, old clients are no
 
 The t95u marks held one number per author, the newest time fetched; a walk from newest to oldest cannot be resumed from that, and the mark moved only when a chunk's whole catch-up ended. Now the store keeps both bounds and the cursor moves per page.
 
-### 10.1 What is stored (table §author_mark§, acquisition schema 4)
+### 10.1 What is stored (table `author_mark`, acquisition schema 4)
 
-Per (upstream, author): §t§ and §lo§. The times **(lo, t]** are fetched.
-- §t§: the newest time covered. The forward catch-up resumes from it (less §acquire_cursor_overlap_secs§).
-- §lo§: the oldest time reached, the backfill cursor. The next page asks §until = lo§ (inclusive: that second is asked again, deduplicated).
-- "Reached the floor" needs no flag: the history is complete when §lo <= floor§ (floor = now - §acquire_history_secs§, 0 for all time). A never fetched author is §t = 0§ (no row) and is read from now.
-- Migration: a version 3 row (t95u, never released) becomes §lo = t§, so it walks its window once more. Versions 1 and 2 create the table.
+Per (upstream, author): `t` and `lo`. The times **(lo, t]** are fetched.
+- `t`: the newest time covered. The forward catch-up resumes from it (less `acquire_cursor_overlap_secs`).
+- `lo`: the oldest time reached, the backfill cursor. The next page asks `until = lo` (inclusive: that second is asked again, deduplicated).
+- "Reached the floor" needs no flag: the history is complete when `lo <= floor` (floor = now - `acquire_history_secs`, 0 for all time). A never fetched author is `t = 0` (no row) and is read from now.
+- Migration: a version 3 row (t95u, never released) becomes `lo = t`, so it walks its window once more. Versions 1 and 2 create the table.
 
 ### 10.2 How a chunk works
 
-1. **Backfill**, while some author of the chunk has §lo§ above the floor: §since = floor§, §until =§ the newest such §lo§ (a new author: now, which becomes his §t§). Pages run newest to oldest. A page ends at EOSE; **only when everything it delivered is stored** (the writer has answered every event, the gate the old cursors used) is §lo§ lowered, through the single writer (synchronous=FULL), to where the next page starts, and that page asked. So a SIGKILL loses at most the page in flight.
-2. **Forward**: §since =§ the oldest §t§ of the chunk less the overlap (not before the floor), then live; its marks are refreshed as in t95u.
+1. **Backfill**, while some author of the chunk has `lo` above the floor: `since = floor`, `until =` the newest such `lo` (a new author: now, which becomes his `t`). Pages run newest to oldest. A page ends at EOSE; **only when everything it delivered is stored** (the writer has answered every event, the gate the old cursors used) is `lo` lowered, through the single writer (synchronous=FULL), to where the next page starts, and that page asked. So a SIGKILL loses at most the page in flight.
+2. **Forward**: `since =` the oldest `t` of the chunk less the overlap (not before the floor), then live; its marks are refreshed as in t95u.
 Rotating chunks (more chunks than the upstream's REQs, 9.1) take **one backfill page per poll**, so one long all-time walk cannot hold the slot while other chunks wait; each poll resumes from the cursor.
-- Equal timestamps: the next page's §until§ is the page's oldest second (asked again); when a full page is all one second (no progress) it steps to §until - 1§, so the walk always ends. This is NIP-01's only tool for paging by time; strfry's own REQ answers the same way (by index order), haven walks fixed time windows with a 1 s pause (import.go:79-90, 153-156), wot-relay does not page. Negentropy (strfry sync, hoytech negentropy) has no time cursor at all: it resumes by recomputing the set difference, which is NIP-77's (existing, §acquire_repair_secs§) job, not this walk's.
-- Sort order of the author list: complete authors first (oldest §t§ first), then backfills under way (oldest cursor first), never fetched last, so authors needing the same walk share chunks.
+- Equal timestamps: the next page's `until` is the page's oldest second (asked again); when a full page is all one second (no progress) it steps to `until - 1`, so the walk always ends. This is NIP-01's only tool for paging by time; strfry's own REQ answers the same way (by index order), haven walks fixed time windows with a 1 s pause (import.go:79-90, 153-156), wot-relay does not page. Negentropy (strfry sync, hoytech negentropy) has no time cursor at all: it resumes by recomputing the set difference, which is NIP-77's (existing, `acquire_repair_secs`) job, not this walk's.
+- Sort order of the author list: complete authors first (oldest `t` first), then backfills under way (oldest cursor first), never fetched last, so authors needing the same walk share chunks.
 
 ### 10.3 A history widened later
 
-It falls out of the design: the floor moves older, §lo§ is above it, the chunk walks from §until = lo§ (the old floor) down. No §DELETE FROM author_mark§ any more. A history narrowed later simply finds the authors complete.
+It falls out of the design: the floor moves older, `lo` is above it, the chunk walks from `until = lo` (the old floor) down. No `DELETE FROM author_mark` any more. A history narrowed later simply finds the authors complete.
 
 ### 10.4 Tests (tests/test_acquire_resume.py, tests/test_storage_acquire.c)
 
-- An all-time backfill (120 notes, 10 a page, 0.3 s a page) is **killed with SIGKILL** mid-walk: the stored cursor is a real second inside the walk; the restarted relay's first backfill REQ asks **until = that cursor** (not the fresh top), later pages ask older, the store ends with all 120, §lo = 0§. Verified non-vacuous: with the cursor write disabled four checks fail.
+- An all-time backfill (120 notes, 10 a page, 0.3 s a page) is **killed with SIGKILL** mid-walk: the stored cursor is a real second inside the walk; the restarted relay's first backfill REQ asks **until = that cursor** (not the fresh top), later pages ask older, the store ends with all 120, `lo = 0`. Verified non-vacuous: with the cursor write disabled four checks fail.
 - 25 notes in one second plus 5 older, 10 a page: until runs now, that second, one below it, and the walk ends with the 5 older notes and a full page of the crowded second.
 - History 3 days, then 0 on the same database: the first REQ asks until = the old floor with since 0; the 5- and 9-day notes arrive; a note posted while the relay was down arrives by the forward catch-up.
-- Storage: §marks_put§ (t raises, a new row has lo = t), §marks_back§ (lo lowers, a new row gets t = t0), restart, the v3 to v4 migration.
+- Storage: `marks_put` (t raises, a new row has lo = t), `marks_back` (lo lowers, a new row gets t = t0), restart, the v3 to v4 migration.
 
 ### 10.5 Constants
 
-None added. The page size is the existing limit (the upstream's max_limit, else §acquire_backfill_limit§ 500); the pacing is the existing tick and, when polled in turn, haven's 1 s (9.1).
+None added. The page size is the existing limit (the upstream's max_limit, else `acquire_backfill_limit` 500); the pacing is the existing tick and, when polled in turn, haven's 1 s (9.1).
 
 ### 10.6 Trade-offs and open questions (t96u)
 
-1. More than §limit§ events by one chunk's authors in one second cannot be paged (the upstream answers the same first §limit§ each time, strfry too); the walk steps past that second. This is inherent to NIP-01; NIP-77 repair (§acquire_repair_secs§) is the tool for exactness.
-2. The forward gap (between §t§ and now after a long downtime) is walked newest to oldest and restarts if interrupted; it is bounded by the downtime, and §t§ advances when it ends. Making it resumable too would need a second interval per author; not done.
+1. More than `limit` events by one chunk's authors in one second cannot be paged (the upstream answers the same first `limit` each time, strfry too); the walk steps past that second. This is inherent to NIP-01; NIP-77 repair (`acquire_repair_secs`) is the tool for exactness.
+2. (removed: the forward gap is resumable too, section 11)
 3. A chunk's live stream starts after its own backfill (as before). During an all-time walk the chunk's newest events wait for it; the gap is then closed by the forward catch-up. Other chunks are unaffected.
 4. A chunk's backfill starts from the newest cursor among its authors who still need one, so an author with a lower cursor re-reads the part above it (deduplicated); sorting by cursor keeps this to chunk boundaries.
 5. The marks table still grows with authors x upstreams; stale rows are never deleted.
+
+## 11. The forward gap resumes too (XΞS t96u, follow-up)
+
+The rule of t96u is that an interrupted fetch never restarts from the top. It also covers the forward gap: after downtime the events between an author's mark `t` and now are walked newest to oldest, and before this change an interruption of that walk started it again from the newest events.
+
+### 11.1 Design
+
+The same per-page cursor as the backfill, kept in a second interval per (upstream, author): `author_mark` gains `ghi` (the gap's top) and `glo` (its cursor, the next `until`). `ghi = 0` means no gap is under way. Schema 5; a version 4 or 3 database gets the two columns with 0.
+
+- A forward REQ (since = `t` less the overlap) whose first page is full begins a gap: its top is the time the REQ was sent.
+- Each gap page ends at EOSE; **only after everything it delivered is stored** is the cursor saved (`ghi`, `glo` = where the next page starts) through the single writer, and the next page asked with `until = glo`. Equal timestamps are handled as in the backfill: the oldest second is asked again, and a full page of one second steps to `until - 1`.
+- When the walk reaches `t` (short page, or the next `until` below since), `t` is raised to the gap's top and the gap is cleared. `t` never moves while a gap is under way, so nothing above the cursor is claimed early.
+- On start, after the backfill, a chunk with a gap under way resumes it: `until =` the newest `glo` of its authors, top = the oldest `ghi` (so `t` rises only to a top every author reached). Then the forward REQ from the top less the overlap covers what came after the gap's top.
+- Rotating chunks take one gap page per poll, as for the backfill.
+- Events newer than the REQ's send time can carry a later `created_at` than the gap's top; they are in the first page (no `until`), and the next forward REQ starts at the top less the overlap, so they are re-read, never lost.
+
+### 11.2 Trade-off 4 (re-reading above a lower cursor in a chunk)
+
+Not trivial: giving each author his own walk means one REQ per author or per distinct cursor, which multiplies REQs against the upstream's subscription limit. Left as is: the re-read is deduplicated, and sorting by cursor keeps it to chunk boundaries.
+
+### 11.3 Test (tests/test_acquire_resume.py, part 4)
+
+An author is caught up (3 notes), the relay stops, 120 notes appear upstream in the gap, the relay starts and is **killed with SIGKILL** mid-walk once the gap cursor is stored. The stored `t` is still the mark from before the downtime. The restarted relay's first REQ asks **until = the stored gap cursor** with since = the old mark less the overlap, and no later REQ asks above that cursor. The store ends with all 123 notes and the gap is closed (`ghi = 0`, `t` at the top). Non-vacuous: with the gap cursor write disabled, three checks fail. Storage: `marks_gap`, `marks_gap_done` and the v4 to v5 migration in tests/test_storage_acquire.c.

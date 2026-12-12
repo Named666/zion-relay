@@ -70,11 +70,13 @@ static const char *const ps_sql[PS_COUNT] = {
                        " ON CONFLICT(event_id, relay_id) DO UPDATE SET"
                        " first_seen_at = min(first_seen_at, excluded.first_seen_at),"
                        " last_seen_at = max(last_seen_at, excluded.last_seen_at)",
-    [PS_MARK_GET] = "SELECT t, lo FROM author_mark WHERE relay_id = ? AND pubkey = ?",
+    [PS_MARK_GET] = "SELECT t, lo, ghi, glo FROM author_mark WHERE relay_id = ? AND pubkey = ?",
     [PS_MARK_PUT] = "INSERT INTO author_mark (relay_id, pubkey, t, lo) VALUES (?1, ?2, ?3, ?3)"
                     " ON CONFLICT(relay_id, pubkey) DO UPDATE SET t = max(t, ?3)",
     [PS_MARK_BACK] = "INSERT INTO author_mark (relay_id, pubkey, t, lo) VALUES (?1, ?2, ?3, ?4)"
                      " ON CONFLICT(relay_id, pubkey) DO UPDATE SET lo = min(lo, ?4)",
+    [PS_MARK_GAP] = "UPDATE author_mark SET ghi = ?3, glo = ?4 WHERE relay_id = ?1 AND pubkey = ?2",
+    [PS_MARK_GAP_DONE] = "UPDATE author_mark SET t = max(t, ?3), ghi = 0, glo = 0 WHERE relay_id = ?1 AND pubkey = ?2",
     [PS_CURSOR_GET] = "SELECT query_fingerprint, since_checkpoint, last_eose_at, last_success_at, last_error, reconcile_state,"
                       " until_checkpoint"
                       " FROM fetch_cursor WHERE relay_id = ? AND stream_id = ?",
@@ -1172,6 +1174,8 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->marks_get = ngdb_marks_get;
     ctx->marks_put = ngdb_marks_put;
     ctx->marks_back = ngdb_marks_back;
+    ctx->marks_gap = ngdb_marks_gap;
+    ctx->marks_gap_done = ngdb_marks_gap_done;
     ctx->relay_status = ngdb_relay_status;
     ctx->project_step = ngdb_project_step;
     ctx->interest = ngdb_interest;

@@ -101,7 +101,7 @@ check("migrated layout: search table and (pubkey, kind, created_at) index, old i
       "event_fts" in after and "pubkindtimeidx" in after and "pubkindidx" not in after)
 verify("after migration", r2)
 cols, ver, rs, es, fc = acq_state()
-check("source schema 1 -> 4: backoff column added, version recorded", "retry_at" in cols and ver == "4", (cols, ver))
+check("source schema 1 -> 5: backoff column added, version recorded", "retry_at" in cols and ver == "5", (cols, ver))
 if has_acq:
     check("source migration kept relays, provenance and cursors", rs == [("wss://a.example", 2)] and es == 1 and fc == [(1234,)], (rs, es, fc))
 w = WS(r2.port); m = w.publish(keys[1].ev("after migration", 1, [])); w.close()

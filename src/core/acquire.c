@@ -126,7 +126,7 @@ typedef struct {
      * open at once; more than that are polled in turn (t_rot). */
     int t_per, t_chunks, t_next, t_log;
     bool t_rot, t_relimit;
-    struct tslot { int chunk, n; bool done, back, pend, fin; long long since, until, t0, min, mark_ms, pend_lo; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
+    struct tslot { int chunk, n, pk; bool done, back, pend, fin; long long since, until, t0, min, mark_ms, pend_lo; } t_slot[T_MAX_SUBS];   /* chunk -1: idle; pk: PK_BACK / PK_GAP / PK_TOP */
     /* what the upstream takes (NIP-11 limitation, read at connect; 0 = not stated) */
     int lim_subs, lim_msg, lim_limit;
     bool lim_tried, hs_info, info_done;          /* asked / the handshake in flight is the NIP-11 GET / it finished */
@@ -848,15 +848,22 @@ static void tslot_req(sess_t *s, int k) {
 
 static long long hist_floor(void);
 static bool chunk_back(const sess_t *s, int c, long long now, long long *until);
-/* Start chunk c: its backfill walk when one is owed (back_ok), else the forward REQ from since. */
+enum { PK_BACK, PK_GAP, PK_TOP };
+static bool chunk_gap(const sess_t *s, int c, long long *until, long long *top);
+/* Start chunk c: its backfill walk when one is owed (back_ok), else a forward gap walk left unfinished (resume
+ * from its cursor, its top kept), else the forward REQ from since. */
 static void tslot_start(sess_t *s, int k, int chunk, long long since, bool back_ok) {
     struct tslot *ts = &s->t_slot[k];
-    long long u = 0;
+    long long u = 0, top = 0;
     ts->chunk = chunk; ts->t0 = wall_s(); ts->n = 0; ts->min = 0; ts->mark_ms = 0;
     ts->done = ts->pend = ts->fin = false;
     ts->back = back_ok && chunk_back(s, chunk, ts->t0, &u);
+    ts->pk = PK_BACK;
     ts->since = ts->back ? hist_floor() : since < 0 ? 0 : since;
     ts->until = ts->back ? u : 0;
+    if (!ts->back && chunk_gap(s, chunk, &u, &top) && u >= ts->since) {
+        ts->pk = PK_GAP; ts->until = u; ts->t0 = top;
+    }
     tslot_req(s, k);
 }
 
@@ -903,29 +910,54 @@ static bool chunk_back(const sess_t *s, int c, long long now, long long *until) 
     return u > 0;
 }
 
-typedef struct { int64_t relay_id, t, lo; bool back; int n; uint8_t pk[]; } mark_job_t;
+/* Forward gap: an author of chunk c has a gap walk under way (ghi > 0). Resume from the newest such cursor
+ * (the part above it is stored for every author of the chunk that needs it; a lower one re-reads, deduplicated),
+ * and the top is the oldest such ghi (t is raised only to a top every author reached). */
+static bool chunk_gap(const sess_t *s, int c, long long *until, long long *top) {
+    if (!s->t_mark) return false;
+    long long u = 0, tp = LLONG_MAX;
+    int from, to;
+    chunk_range(s, c, &from, &to);
+    for (int i = from; i < to; i++) {
+        if (s->t_mark[i].ghi <= 0) continue;
+        if (s->t_mark[i].glo > u) u = s->t_mark[i].glo;
+        if (s->t_mark[i].ghi < tp) tp = s->t_mark[i].ghi;
+    }
+    *until = u; *top = tp;
+    return u > 0;
+}
+
+enum { MJ_FWD, MJ_BACK, MJ_GAP, MJ_TOP };
+typedef struct { int64_t relay_id, t, lo; int kind; int n; uint8_t pk[]; } mark_job_t;
 static void mark_run(struct storage_context *st, void *arg, bool in_tx) {
     mark_job_t *j = (mark_job_t *) arg;
-    if (in_tx && !j->back && st->marks_put) (void) st->marks_put(j->relay_id, j->pk, j->n, j->t);
-    if (in_tx && j->back && st->marks_back) (void) st->marks_back(j->relay_id, j->pk, j->n, j->t, j->lo);
+    if (in_tx && j->kind == MJ_FWD && st->marks_put) (void) st->marks_put(j->relay_id, j->pk, j->n, j->t);
+    if (in_tx && j->kind == MJ_BACK && st->marks_back) (void) st->marks_back(j->relay_id, j->pk, j->n, j->t, j->lo);
+    if (in_tx && j->kind == MJ_GAP && st->marks_gap) (void) st->marks_gap(j->relay_id, j->pk, j->n, j->t, j->lo);
+    if (in_tx && j->kind == MJ_TOP && st->marks_gap_done) (void) st->marks_gap_done(j->relay_id, j->pk, j->n, j->t);
     free(j);
 }
 
 /* The authors of chunk c: fetched forward up to t (back == false), or backfilled down to lo, the walk having
  * begun at t (back). Here at once, in the store through the writer; call it only once what came is stored. */
-static void chunk_job(sess_t *s, int c, long long t, long long lo, bool back) {
+static void chunk_job_k(sess_t *s, int c, long long t, long long lo, int kind);
+static void chunk_job(sess_t *s, int c, long long t, long long lo, bool back) { chunk_job_k(s, c, t, lo, back ? MJ_BACK : MJ_FWD); }
+static void chunk_job_k(sess_t *s, int c, long long t, long long lo, int kind) {
+    bool back = kind == MJ_BACK;
     int from, to;
     chunk_range(s, c, &from, &to);
     if (to <= from) return;
     if (s->t_mark) for (int i = from; i < to; i++) {
         storage_mark_t *m = &s->t_mark[i];
+        if (kind == MJ_GAP) { m->ghi = t; m->glo = lo; continue; }
+        if (kind == MJ_TOP) { if (t > m->t) m->t = t; m->ghi = m->glo = 0; continue; }
         if (!m->t) { m->t = t; m->lo = back ? lo : t; }
         else if (back) { if (lo < m->lo) m->lo = lo; }
         else if (t > m->t) m->t = t;
     }
     mark_job_t *j = (mark_job_t *) malloc(sizeof(*j) + 32 * (size_t) (to - from));
     if (!j) return;                              /* the next refresh writes it */
-    j->relay_id = s->relay_id; j->t = t; j->lo = lo; j->back = back; j->n = to - from;
+    j->relay_id = s->relay_id; j->t = t; j->lo = lo; j->kind = kind; j->n = to - from;
     for (int i = from; i < to; i++)
         if (!hex_decode(s->t_list + (size_t) i * 67 + 1, 32, j->pk + 32 * (size_t) (i - from))) { free(j); return; }
     if (!ngb_writer_meta(mark_run, j)) free(j);
@@ -1001,21 +1033,22 @@ static void targeted_eose(sess_t *s, int k) {
         ts->pend_lo = ts->fin ? ts->since : nu;
         return;
     }
+    bool more = false;
+    long long nu = 0;
     if (ts->n >= eff_limit(s) && ts->min > 0) {
-        long long nu = !ts->until || ts->min < ts->until ? ts->min : ts->until - 1;
-        if (nu >= ts->since) {
-            tslot_close(s, k);
-            ts->until = nu; ts->n = 0; ts->min = 0;
-            tslot_req(s, k);
-            return;
-        }
+        nu = !ts->until || ts->min < ts->until ? ts->min : ts->until - 1;
+        more = nu >= ts->since;
+    }
+    if (more || ts->pk == PK_GAP) {              /* a forward gap page: its cursor is saved once it is stored (targeted_marks) */
+        tslot_close(s, k);
+        TB_CLR(s->t_open, k);
+        if (ts->pk != PK_GAP) ts->pk = PK_GAP;   /* the first full page begins the gap; its top is t0 */
+        ts->pend = true;
+        ts->fin = !more;
+        ts->pend_lo = more ? nu : 0;
+        return;
     }
     if (!s->t_rot) {
-        if (ts->until) {                         /* paged: the live REQ again, from before the first page */
-            tslot_close(s, k);
-            tslot_start(s, k, ts->chunk, ts->t0 - A.cursor_overlap_secs, false);
-            return;
-        }
         TB_SET(s->t_eose, k);
         return;
     }
@@ -1040,9 +1073,16 @@ static void targeted_marks(sess_t *s, long long now) {
     for (int k = 0; k < s->t_nsubs; k++) {
         struct tslot *ts = &s->t_slot[k];
         if (ts->chunk < 0) continue;
-        if (ts->pend) {                          /* the page is stored: lower the cursor, then go on from it */
-            chunk_job(s, ts->chunk, ts->t0, ts->pend_lo, true);
+        if (ts->pend) {                          /* the page is stored: move the cursor, then go on from it */
             ts->pend = false;
+            if (ts->pk == PK_GAP && ts->fin) {   /* the gap is walked: t rises to its top, then the gap above it (if any) */
+                chunk_job_k(s, ts->chunk, ts->t0, 0, MJ_TOP);
+                if (s->t_rot) ts->chunk = -1;
+                else tslot_start(s, k, ts->chunk, ts->t0 - A.cursor_overlap_secs, false);
+                continue;
+            }
+            if (ts->pk == PK_GAP) chunk_job_k(s, ts->chunk, ts->t0, ts->pend_lo, MJ_GAP);
+            else chunk_job(s, ts->chunk, ts->t0, ts->pend_lo, true);
             if (s->t_rot) ts->chunk = -1;        /* one page a poll: the slot goes on to the next chunk, this one resumes from the cursor */
             else if (ts->fin) tslot_start(s, k, ts->chunk, chunk_since(s, ts->chunk), false);
             else { ts->until = ts->pend_lo; ts->n = 0; ts->min = 0; tslot_req(s, k); }

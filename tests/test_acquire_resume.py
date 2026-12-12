@@ -4,7 +4,8 @@ first and only then is lo lowered and the next page asked (until = lo, inclusive
 1. an all-time backfill killed (SIGKILL) in the middle: the restarted relay asks until = the stored cursor, never a fresh
    top, and the store ends complete; 2. pages full of one created_at still progress (until steps past the second);
 3. history widened later: the new floor is walked from the old floor on, no DELETE FROM author_mark;
-and a note posted upstream while the relay was down comes with the forward catch-up."""
+and a note posted upstream while the relay was down comes with the forward catch-up.
+4. a forward gap after downtime, killed in the middle: the restarted relay resumes from the gap cursor, and the store ends complete."""
 import os, signal, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, Relay, check, summary, until
@@ -86,5 +87,32 @@ check("the note posted while down comes with the forward catch-up (t - overlap, 
       any("until" not in m[2] and m[2].get("since", 0) > now - 3600 for m in tgt(u3, n3)), ([(m[2].get("since"), m[2].get("until")) for m in tgt(u3, n3)], count(c5.db, Z)))
 check("the cursor reached the beginning (lo = 0)", until(lambda: marks(c5.db, Z) and marks(c5.db, Z)[0][1] == 0), marks(c5.db, Z))
 c5.stop()
+# ---- 4. killed in the middle of a forward gap walk (downtime) --------------------------------------------------------
+G = Key()
+base = [G.ev(f"g before {i}", 1, [], now - 3000 - 10 * i) for i in range(3)]
+u4 = Upstream(base)
+c6 = Relay(cfg(u4, G, "acquire_history_secs = 0\nacquire_backfill_limit = 10\n"))
+check("caught up before the downtime", until(lambda: count(c6.db, G) == 3 and marks(c6.db, G) and marks(c6.db, G)[0][0] >= now - 5), (count(c6.db, G), marks(c6.db, G)))
+c6.stop()
+t_before = marks(c6.db, G)[0][0]
+gap = [G.ev(f"g during downtime {i}", 1, [], t_before - 30 + i) for i in range(120)]     # 120 notes, 10 a page
+u4.events += gap
+u4.delay["ngt0"] = 0.3
+c7 = Relay(cfg(u4, G, "acquire_history_secs = 0\nacquire_backfill_limit = 10\n"), db=c6.db)
+def gmk(): return q(c7.db, "SELECT t, ghi, glo FROM author_mark WHERE pubkey = ?", bytes.fromhex(G.pk))
+check("the forward gap is walked newest to oldest and its cursor is kept (ghi, glo)",
+      until(lambda: gmk() and gmk()[0][1] > 0 and 0 < gmk()[0][2] < t_before + 70), gmk())
+c7.stop(signal.SIGKILL)
+t_, ghi, glo = gmk()[0]
+check("killed mid-gap: t is still the mark from before the downtime, the gap cursor is inside the gap", t_ == t_before and ghi > 0 and t_before - 30 < glo < t_before + 89, (t_, t_before, ghi, glo))
+n4 = len(u4.reqs())
+c8 = Relay(cfg(u4, G, "acquire_history_secs = 0\nacquire_backfill_limit = 10\n"), db=c7.db)
+check("restart: the first REQ resumes the gap with until = the stored gap cursor, since = the old mark - overlap",
+      until(lambda: len(tgt(u4, n4)) > 0) and tgt(u4, n4)[0][2].get("until") == glo and tgt(u4, n4)[0][2].get("since", 0) >= t_before - 120
+      and tgt(u4, n4)[0][2].get("since", 0) <= t_before, (glo, t_before, [ (m[2].get("since"), m[2].get("until")) for m in tgt(u4, n4)][:3]))
+check("... and no REQ asks from the top of the gap again (no until above the cursor)", all(m[2].get("until", 0) <= glo for m in tgt(u4, n4) if "until" in m[2]))
+check("the store ends complete: 3 + 120 notes, no gap", until(lambda: count(c8.db, G) == 123, 60), count(c8.db, G))
+check("the gap is closed: t reaches the gap's top, ghi = 0", until(lambda: gmk() and gmk()[0][1] == 0 and gmk()[0][0] >= ghi), gmk())
+c8.stop(); u4.stop()
 u.stop(); u2.stop(); u3.stop()
 sys.exit(summary())

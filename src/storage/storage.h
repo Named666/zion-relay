@@ -96,7 +96,7 @@ typedef struct {
 } storage_cursor_t;
 
 /* One author's progress at one upstream (author_mark): the times (lo, t] are fetched; t == 0: never. */
-typedef struct { int64_t t, lo; } storage_mark_t;
+typedef struct { int64_t t, lo, ghi, glo; } storage_mark_t;   /* ghi > 0: a forward gap walk under way, from ghi down to glo */
 
 /* storage_context_t - Abstract storage backend interface
  * 
@@ -389,10 +389,14 @@ typedef struct storage_context {
      * reached so far, the backfill cursor: the next page asks until = lo (inclusive, the second is asked
      * again). The author's history is complete back to the floor F when lo <= F. t == 0: never fetched.
      * marks_get fills out[i]; marks_put raises t of n authors (a new row starts with lo = t);
-     * marks_back lowers lo (a new row gets t = t0). Writer thread. */
+     * marks_back lowers lo (a new row gets t = t0). A forward gap (downtime, a full first page) is walked newest
+     * to oldest too: marks_gap records its top ghi and its cursor glo (the next until) after each stored page,
+     * marks_gap_done ends it: t = max(t, the gap's top), the gap cleared. Writer thread. (XΞS t96u) */
     ng_status_t (*marks_get)(int64_t relay_id, const uint8_t *pks, int n, storage_mark_t *out);
     ng_status_t (*marks_put)(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
     ng_status_t (*marks_back)(int64_t relay_id, const uint8_t *pks, int n, int64_t t0, int64_t lo);
+    ng_status_t (*marks_gap)(int64_t relay_id, const uint8_t *pks, int n, int64_t ghi, int64_t glo);
+    ng_status_t (*marks_gap_done)(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
 
     /* Social projections (Phase C; writer thread, inside its batch).
      * project_step: apply up to max queued changes, advancing the

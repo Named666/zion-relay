@@ -65,7 +65,7 @@ int main(void) {
 
     /* fresh database: tables + version */
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 4);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('relay_source','author_relay',"
              "'event_source','fetch_cursor','acquisition_job','projection_outbox','projection_checkpoint')") == 7);
 
@@ -152,10 +152,32 @@ int main(void) {
     }
     s.deinit();
 
-    /* v3 -> v4: a version 3 row asks for its window once more (lo = t) */
-    exec_rw("ALTER TABLE author_mark DROP COLUMN lo; UPDATE meta SET v = '3' WHERE k = 'acq_schema';");
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 4);
+    /* the forward gap (t96u follow-up): top and cursor kept, ended by raising t to the top and clearing */
+    {
+        uint8_t pk[32]; memset(pk, 0, sizeof pk); pk[0] = 3;
+        storage_mark_t m;
+        CHECK(s.begin_batch());
+        CHECK(s.marks_get(r[0], pk, 1, &m) == NG_OK && m.ghi == 0 && m.glo == 0);
+        CHECK(s.marks_gap(r[0], pk, 1, 5000, 4000) == NG_OK);
+        CHECK(s.marks_get(r[0], pk, 1, &m) == NG_OK && m.ghi == 5000 && m.glo == 4000 && m.t == 2000);
+        CHECK(s.marks_gap_done(r[0], pk, 1, 5000) == NG_OK);
+        CHECK(s.marks_get(r[0], pk, 1, &m) == NG_OK && m.t == 5000 && m.ghi == 0 && m.glo == 0 && m.lo == 1100);
+        CHECK(s.commit_batch());
+    }
+    s.deinit();
+
+    /* v4 -> v5: the gap columns, none under way */
+    exec_rw("ALTER TABLE author_mark DROP COLUMN ghi; ALTER TABLE author_mark DROP COLUMN glo; UPDATE meta SET v = '4' WHERE k = 'acq_schema';");
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT count(*) FROM author_mark WHERE ghi = 0 AND glo = 0") == 4);
+    s.deinit();
+
+    /* v3 -> v4: a version 3 row asks for its window once more (lo = t) */
+    exec_rw("ALTER TABLE author_mark DROP COLUMN ghi; ALTER TABLE author_mark DROP COLUMN glo; ALTER TABLE author_mark DROP COLUMN lo; UPDATE meta SET v = '3' WHERE k = 'acq_schema';");
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
     CHECK(q1("SELECT count(*) FROM author_mark WHERE lo = t") == 4);
     s.deinit();
 
@@ -193,7 +215,7 @@ int main(void) {
             "DELETE FROM meta WHERE k = 'acq_schema';");
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'event_source'") == 0);
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 4);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
     CHECK(q1("SELECT count(*) FROM event_source") == 0 && q1("SELECT count(*) FROM event") == 2);
     s.deinit();
 
@@ -201,7 +223,7 @@ int main(void) {
     exec_rw("INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES ('wss://v1.example', 1, 1);"
             "ALTER TABLE relay_source DROP COLUMN retry_at; UPDATE meta SET v = '1' WHERE k = 'acq_schema';");
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 4);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
     CHECK(q1("SELECT retry_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
     s.deinit();
 

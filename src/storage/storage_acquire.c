@@ -17,7 +17,7 @@
 #include "storage.h"
 #include "storage_internal.h"
 
-#define ACQ_SCHEMA_VERSION 4      /* 2: relay_source.retry_at; 3: author_mark; 4: author_mark.lo */
+#define ACQ_SCHEMA_VERSION 5      /* 2: relay_source.retry_at; 3: author_mark; 4: author_mark.lo; 5: author_mark.ghi, glo */
 
 static const char *const acq_schema_sql =
     /* An upstream relay by canonical URL; relay_id is local and opaque.
@@ -79,6 +79,8 @@ static const char *const acq_schema_sql =
     "    pubkey BLOB NOT NULL CHECK (length(pubkey) = 32),"
     "    t INTEGER NOT NULL,"
     "    lo INTEGER NOT NULL,"
+    "    ghi INTEGER NOT NULL DEFAULT 0,"
+    "    glo INTEGER NOT NULL DEFAULT 0,"
     "    PRIMARY KEY (relay_id, pubkey)"
     ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS acquisition_job ("
@@ -140,6 +142,19 @@ bool ngdb_acq_schema(void) {
                          "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '4');COMMIT;",
                          NULL, NULL, &err) != SQLITE_OK) {
             fprintf(stderr, "storage: acquisition schema migration 3->4: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
+            sqlite3_free(err);
+            sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+            return false;
+        }
+        have = 4;
+    }
+    if (have == 4) {                         /* v4 -> v5: the forward gap's top and cursor (0: no gap under way) */
+        if (sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE;"
+                         "ALTER TABLE author_mark ADD COLUMN ghi INTEGER NOT NULL DEFAULT 0;"
+                         "ALTER TABLE author_mark ADD COLUMN glo INTEGER NOT NULL DEFAULT 0;"
+                         "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '5');COMMIT;",
+                         NULL, NULL, &err) != SQLITE_OK) {
+            fprintf(stderr, "storage: acquisition schema migration 4->5: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
             sqlite3_free(err);
             sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
             return false;
@@ -296,6 +311,8 @@ ng_status_t ngdb_marks_get(int64_t relay_id, const uint8_t *pks, int n, storage_
         int rc = sqlite3_step(st);
         out[i].t = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
         out[i].lo = rc == SQLITE_ROW ? sqlite3_column_int64(st, 1) : 0;
+        out[i].ghi = rc == SQLITE_ROW ? sqlite3_column_int64(st, 2) : 0;
+        out[i].glo = rc == SQLITE_ROW ? sqlite3_column_int64(st, 3) : 0;
         sqlite3_reset(st);
         if (rc != SQLITE_ROW && rc != SQLITE_DONE) return NG_E_IO;
     }
@@ -327,6 +344,28 @@ ng_status_t ngdb_marks_back(int64_t relay_id, const uint8_t *pks, int n, int64_t
         if (r != NG_OK) return r;
     }
     return NG_OK;
+}
+
+static ng_status_t marks_upd(int ps, int64_t relay_id, const uint8_t *pks, int n, int64_t a, int64_t b, bool two) {
+    sqlite3_stmt *st = ngdb_ps(ps);
+    if (!st) return NG_E_IO;
+    for (int i = 0; i < n; i++) {
+        sqlite3_bind_int64(st, 1, relay_id);
+        sqlite3_bind_blob(st, 2, pks + 32 * (size_t) i, 32, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, a);
+        if (two) sqlite3_bind_int64(st, 4, b);
+        ng_status_t r = step_done(st);
+        if (r != NG_OK) return r;
+    }
+    return NG_OK;
+}
+
+ng_status_t ngdb_marks_gap(int64_t relay_id, const uint8_t *pks, int n, int64_t ghi, int64_t glo) {
+    return marks_upd(PS_MARK_GAP, relay_id, pks, n, ghi, glo, true);
+}
+
+ng_status_t ngdb_marks_gap_done(int64_t relay_id, const uint8_t *pks, int n, int64_t t) {
+    return marks_upd(PS_MARK_GAP_DONE, relay_id, pks, n, t, 0, false);
 }
 
 ng_status_t ngdb_relay_status(int64_t relay_id, int64_t now, bool connected, const char *error) {
