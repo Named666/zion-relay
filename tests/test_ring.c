@@ -1,7 +1,8 @@
 /* ring.c (Phase E keyspace): interval math with wraparound, Chord successor
  * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), token and
  * tag-key derivations against fixed SHA-256 vectors, virtual shard ranges,
- * split consistency and a brute-force cross-check. */
+ * split consistency and a brute-force cross-check; the acquisition ring (t98u):
+ * latency tiers, NIP-11 key parsing, successor lists, churn, nearest-ring-first lookups. */
 #include "../src/util/ring.c"
 #include <stdio.h>
 
@@ -98,6 +99,80 @@ int main(void) {
     }
     CHECK(bad == 0, "20000 random keys: binary-search successor == brute force (%d bad)", bad);
     CHECK(bad2 == 0, "shards without an inner token: one owner for all keys, kept by a split (%d bad)", bad2);
+
+    /* ---- the acquisition ring (XΞS t98u) ---- */
+    {
+        CHECK(ring_tier(0) == 0 && ring_tier(35) == 0 && ring_tier(36) == 1 && ring_tier(71) == 1 && ring_tier(72) == 2 &&
+              ring_tier(215) == 2 && ring_tier(216) == 3 && ring_tier(5000) == 3 && ring_tier(-1) == 3,
+              "latency rings: < 36, < 72, < 216 ms, else (and unknown) global (CHORD-DSHT.html vectors)");
+        uint8_t npk[32], got[32];
+        for (int i = 0; i < 32; i++) npk[i] = (uint8_t) (0xa0 + i);
+        char nhex[65], up[65], np[64];
+        hex_encode(npk, 32, nhex);
+        for (int i = 0; i < 65; i++) up[i] = (char) (nhex[i] >= 'a' && nhex[i] <= 'f' ? nhex[i] - 32 : nhex[i]);
+        CHECK(ring_key_parse(nhex, 64, got) && !memcmp(got, npk, 32), "NIP-11 self: 64 lowercase nhex");
+        CHECK(ring_key_parse(up, 64, got) && !memcmp(got, npk, 32), "NIP-11 self: 64 uppercase nhex");
+        CHECK(ng_config_encode_npub(nhex, np) && ring_key_parse(np, strlen(np), got) && !memcmp(got, npk, 32), "NIP-11 self: npub");
+        np[10] = np[10] == 'q' ? 'p' : 'q';
+        CHECK(!ring_key_parse(np, strlen(np), got), "npub with a badk checksum refused");
+        CHECK(!ring_key_parse(nhex, 63, got) && !ring_key_parse("zz", 2, got) && !ring_key_parse("", 0, got), "short / non-nhex keys refused");
+        char badk[65]; memcpy(badk, nhex, 65); badk[5] = 'g';
+        CHECK(!ring_key_parse(badk, 64, got), "64 chars with a non-nhex digit refused");
+        uint8_t zero[32] = { 0 }, t1[32], t2[32];
+        ring_public_token(npk, t1); ring_node_token(zero, npk, t2);
+        CHECK(!memcmp(t1, t2, 32), "public token = node token with database_id 0");
+
+        /* replication: 6 members at 0x10 .. 0x60, all tier 0 */
+        uint8_t mt[6][32]; int mo[6] = { 0, 1, 2, 3, 4, 5 }, tier[6] = { 0, 0, 0, 0, 0, 0 }, out[8];
+        for (int i = 0; i < 6; i++) key(mt[i], (uint8_t) (0x10 * (i + 1)), 0);
+        ring_t m;
+        CHECK(ring_build(&m, (const uint8_t (*)[32]) mt, mo, 6), "build 6-member ring");
+        key(k, 0x25, 0);
+        int n = ring_lookup(&m, k, tier, 3, out);
+        CHECK(n == 3 && out[0] == 2 && out[1] == 3 && out[2] == 4, "successor list of 3: 0x30, 0x40, 0x50");
+        key(k, 0x55, 0);
+        n = ring_lookup(&m, k, tier, 3, out);
+        CHECK(n == 3 && out[0] == 5 && out[1] == 0 && out[2] == 1, "successor list wraps: 0x60, 0x10, 0x20");
+        CHECK(ring_lookup(&m, k, tier, 8, out) == 6, "want > members: every member once");
+        /* churn: member 0x30 down (ineligible) -> its keys go to the next successor */
+        tier[2] = -1; key(k, 0x25, 0);
+        n = ring_lookup(&m, k, tier, 3, out);
+        CHECK(n == 3 && out[0] == 3 && out[1] == 4 && out[2] == 5, "a member down: its arc moves to the successors");
+        tier[2] = 0;
+        /* latency: 0x30 global, 0x40 < 216, 0x50 < 36, the rest < 72 */
+        tier[2] = 3; tier[3] = 2; tier[4] = 0; tier[0] = tier[1] = tier[5] = 1;
+        n = ring_lookup(&m, k, tier, 3, out);
+        CHECK(n == 3 && out[0] == 4 && out[1] == 5 && out[2] == 0, "nearest ring first: <36 (0x50), then <72 clockwise (0x60, 0x10)");
+        for (int i = 0; i < 6; i++) tier[i] = 3;
+        n = ring_lookup(&m, k, tier, 2, out);
+        CHECK(n == 2 && out[0] == 2 && out[1] == 3, "only global members: the plain successor list");
+        for (int i = 0; i < 6; i++) tier[i] = -1;
+        CHECK(ring_lookup(&m, k, tier, 3, out) == 0, "no eligible member: no candidate");
+        ring_t e; memset(&e, 0, sizeof e);
+        CHECK(ring_lookup(&e, k, tier, 3, out) == 0, "empty ring: no candidate");
+        ring_free(&m);
+
+        /* brute force: lookup == sort by (tier, clockwise distance from the successor) */
+        enum { MN = 40 };
+        uint8_t bt[MN][32]; int bo[MN], bti[MN], bad3 = 0;
+        for (int i = 0; i < MN; i++) { rnd(bt[i]); bo[i] = i; }
+        ring_t br;
+        CHECK(ring_build(&br, (const uint8_t (*)[32]) bt, bo, MN), "build 40-member ring");
+        for (int iter = 0; iter < 5000; iter++) {
+            for (int i = 0; i < MN; i++) bti[i] = (int) (xr() % 5) - 1;          /* -1 .. 3 */
+            rnd(k);
+            int want = 1 + (int) (xr() % 5), res[8];
+            int nn = ring_lookup(&br, k, bti, want, res);
+            size_t st0 = ring_successor(&br, k);
+            int ref[MN], nr = 0;
+            for (int tt = 0; tt < RING_TIERS; tt++)
+                for (size_t cc = 0; cc < br.n; cc++) { int o = br.owner[(st0 + cc) % br.n]; if (bti[o] == tt) ref[nr++] = o; }
+            if (nn != (nr < want ? nr : want)) bad3++;
+            for (int i = 0; i < nn && i < nr; i++) if (res[i] != ref[i]) { bad3++; break; }
+        }
+        CHECK(bad3 == 0, "5000 random lookups == (tier, clockwise distance) order (%d badk)", bad3);
+        ring_free(&br);
+    }
     ring_free(&r3); ring_free(&r4); ring_free(&rv); ring_free(&rr);
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

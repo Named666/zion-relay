@@ -6,6 +6,7 @@
 
 #include "crypto.h"
 #include "hex.h"
+#include "ng_config.h"
 
 int ring_cmp(const uint8_t a[32], const uint8_t b[32]) { return memcmp(a, b, 32); }
 
@@ -111,4 +112,44 @@ int vshard_owner(const ring_t *r, uint32_t shard, int bits) {
 
 bool ring_from_hex(const char *hex, uint8_t out[32]) {
     return strnlen(hex, 65) == 64 && hex_decode(hex, 32, out);
+}
+
+/* ---- the acquisition ring (see ring.h) ---------------------------------- */
+int ring_tier(int rtt_ms) {
+    static const int max_ms[RING_TIERS - 1] = { 36, 72, 216 };   /* strictly below (CHORD-DSHT.html vectors) */
+    if (rtt_ms < 0) return RING_TIERS - 1;
+    for (int t = 0; t < RING_TIERS - 1; t++) if (rtt_ms < max_ms[t]) return t;
+    return RING_TIERS - 1;
+}
+
+bool ring_key_parse(const char *s, size_t len, uint8_t out[32]) {
+    char buf[80], hex[65];
+    if (!s || len >= sizeof buf) return false;
+    memcpy(buf, s, len); buf[len] = '\0';
+    if (len == 64) {
+        for (size_t i = 0; i < 64; i++) hex[i] = (char) (buf[i] >= 'A' && buf[i] <= 'F' ? buf[i] + 32 : buf[i]);
+        hex[64] = '\0';
+        return hex_decode(hex, 32, out);
+    }
+    return len == 63 && ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, out);
+}
+
+void ring_public_token(const uint8_t node_pubkey[32], uint8_t out[32]) {
+    static const uint8_t public_view[32];                      /* database_id 0: the public Nostr network */
+    ring_node_token(public_view, node_pubkey, out);
+}
+
+int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int want, int *out) {
+    int got = 0;
+    if (!r->n || want <= 0) return 0;
+    size_t start = ring_successor(r, k);
+    for (int t = 0; t < RING_TIERS && got < want; t++)
+        for (size_t c = 0; c < r->n && got < want; c++) {
+            int o = r->owner[(start + c) % r->n], ot = tier_of[o];
+            if (ot < 0 || ot > t) continue;
+            bool seen = false;
+            for (int i = 0; i < got && !seen; i++) seen = out[i] == o;
+            if (!seen) out[got++] = o;
+        }
+    return got;
 }

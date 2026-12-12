@@ -156,6 +156,9 @@ typedef struct {
     char tls_ca_file[256];      /* acquire_tls_ca_file: PEM CA bundle for wss:// ("" = the system bundle) */
     int tls_insecure;           /* acquire_tls_insecure: 1 = do not verify upstream certificates (tests only) */
     int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams discovered in NIP-65 lists (default 8, 0 = off) */
+    int ring_replicas;          /* acquire_ring_replicas: relays of the ring asked for each author of interest
+                                 * (its successor list, nearest latency ring first; default 3; 0 = off: every
+                                 * configured upstream asks for the authors without NIP-65 relays), XΞS t98u */
     int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
     int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
     int fetch_misses;           /* acquire_fetch_misses: ask the upstreams for ids / profiles a REQ missed locally (1, default) */

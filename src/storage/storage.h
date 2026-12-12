@@ -97,6 +97,10 @@ typedef struct {
 
 /* One author's progress at one upstream (author_mark): the times (lo, t] are fetched; t == 0: never. */
 typedef struct { int64_t t, lo, ghi, glo; } storage_mark_t;   /* ghi > 0: a forward gap walk under way, from ghi down to glo */
+/* A ring member (XΞS t98u): a known relay whose NIP-11 names a relay key. */
+typedef struct { int64_t relay_id; uint8_t key[32]; int rtt_ms; bool up; char url[256]; } storage_ring_member_t;
+/* The acquirer's ring placement of one author (raw pubkey): relay indexes written to out (at most max). */
+typedef int (*storage_place_fn)(const uint8_t pk[32], void *arg, int *out, int max);
 
 /* storage_context_t - Abstract storage backend interface
  * 
@@ -404,6 +408,8 @@ typedef struct storage_context {
      * error (rolled back to before the step). interest: per relay, the
      * authors of interest (roots + their follows) whose relay evidence
      * names it, or relays [0, n_all) when none does; lists[i] malloc'd.
+     * place (may be NULL): the ring's extra relays for an author (indexes into relay_ids, at most max);
+     * the author goes to his NIP-65 relays and these; only when neither names one, to [0, n_all).
      * hinted: relays (not in exclude) where authors say they write (NIP-65),
      * all known authors when roots_csv is empty; wss:// only, not backing off after failures
      * (relay_source.retry_at <= now); up to max, most authors first. */
@@ -411,9 +417,19 @@ typedef struct storage_context {
     /* expand: the roots and whom they follow (acquire_interest); false: exactly
      * the roots (the web of trust's accepted keys, already capped). */
     ng_status_t (*interest)(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
-                            char **lists, int *counts);
+                            storage_place_fn place, void *place_arg, char **lists, int *counts);
     int (*hinted)(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                   int max, int64_t *ids, char (*urls)[256], int *authors);
+    /* The ring (XΞS t98u; writer thread, inside its batch). relay_rtt: the TCP connect time just measured.
+     * relay_key: the relay key its NIP-11 names (NULL: it names none; no longer a ring member).
+     * ring_members: up to max relays with a key; up = not backing off (retry_at <= now); rtt_ms -1 when
+     * never measured or older than stale_s. probe_candidates: wss:// relays not backing off whose RTT was
+     * last measured before measured_before (0 = never), longest-unmeasured first; their NIP-11 is asked
+     * (a polite GET) to learn key and RTT. Both return the number written, -1 on error. */
+    ng_status_t (*relay_rtt)(int64_t relay_id, int64_t now, int rtt_ms);
+    ng_status_t (*relay_key)(int64_t relay_id, const uint8_t *key);
+    int (*ring_members)(int64_t now, int64_t stale_s, int max, storage_ring_member_t *out);
+    int (*probe_candidates)(int64_t now, int64_t measured_before, int max, int64_t *ids, char (*urls)[256]);
 } storage_context_t;
 
 /* ============================================================================

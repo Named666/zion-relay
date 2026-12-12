@@ -77,6 +77,8 @@ static const char *const ps_sql[PS_COUNT] = {
                      " ON CONFLICT(relay_id, pubkey) DO UPDATE SET lo = min(lo, ?4)",
     [PS_MARK_GAP] = "UPDATE author_mark SET ghi = ?3, glo = ?4 WHERE relay_id = ?1 AND pubkey = ?2",
     [PS_MARK_GAP_DONE] = "UPDATE author_mark SET t = max(t, ?3), ghi = 0, glo = 0 WHERE relay_id = ?1 AND pubkey = ?2",
+    [PS_RELAY_RTT] = "UPDATE relay_source SET rtt_ms = ?2, rtt_at = ?3 WHERE relay_id = ?1",
+    [PS_RELAY_KEY] = "UPDATE relay_source SET node_key = ?2 WHERE relay_id = ?1",
     [PS_CURSOR_GET] = "SELECT query_fingerprint, since_checkpoint, last_eose_at, last_success_at, last_error, reconcile_state,"
                       " until_checkpoint"
                       " FROM fetch_cursor WHERE relay_id = ? AND stream_id = ?",
@@ -1180,6 +1182,10 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->project_step = ngdb_project_step;
     ctx->interest = ngdb_interest;
     ctx->hinted = ngdb_hinted;
+    ctx->relay_rtt = ngdb_relay_rtt;
+    ctx->relay_key = ngdb_relay_key;
+    ctx->ring_members = ngdb_ring_members;
+    ctx->probe_candidates = ngdb_probe_candidates;
 }
 
 /* ---- backup / check (offline tools, main.c --backup / --check-db) ---- */

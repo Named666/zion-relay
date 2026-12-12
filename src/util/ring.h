@@ -18,8 +18,8 @@
  * split (bits + 1) keeps both halves' owners consistent with the parent
  * whenever no token falls inside it.
  *
- * Pure functions, no state, no allocation except ring_build: nothing here
- * runs unless a caller asks (zero cost when distribution is off). */
+ * Pure functions, no state, no allocation except ring_build. The acquirer
+ * uses the ring to choose which upstreams to ask for each author (below). */
 #ifndef RING_H_
 #define RING_H_
 
@@ -59,5 +59,29 @@ int vshard_owner(const ring_t *r, uint32_t shard, int bits);
 
 /* Exactly 64 lowercase hex -> 32 bytes (false otherwise). Encode: hex_encode. */
 bool ring_from_hex(const char *hex, uint8_t out[32]);
+
+/* ---- the acquisition ring (XΞS t98u, docs/ARCHITECTURE.md 9.1) ----------
+ * Nostr relays do not run Chord. Our ring is a consistent-hash view computed
+ * locally over the relays we know whose NIP-11 names a relay key ("self",
+ * else "pubkey"; 64 hex or npub). Each sits at ring_node_token(public view,
+ * key): database_id = 32 zero bytes names the public Nostr network. A key k
+ * (an author's raw pubkey) is looked up as in Chord (Stoica et al. 2001):
+ * its successor and the next members clockwise, "want" distinct ones (the
+ * successor list, our replication factor). Latency rings (CHORD-DSHT.html 4):
+ * tier 0 RTT < 36 ms, 1 < 72 ms, 2 < 216 ms, 3 global (also unknown / stale).
+ * The views are nested; a lookup walks the tier-0 view clockwise from k's
+ * successor, then widens to tier 1, 2 and global until it has "want". */
+#define RING_TIERS 4
+#define RING_RTT_STALE_S (2 * 86400)     /* an RTT older than this counts as unknown (global) */
+/* Tier of a measured RTT in ms (< 0: unknown -> global). */
+int ring_tier(int rtt_ms);
+/* A relay key as NIP-11 may give it: 64 hex (either case) or npub1...; false otherwise. */
+bool ring_key_parse(const char *s, size_t len, uint8_t out[32]);
+/* The ring position of a relay key in the public view (database_id = 0). */
+void ring_public_token(const uint8_t node_pubkey[32], uint8_t out[32]);
+/* Up to want distinct owners responsible for k, nearest latency ring first:
+ * tier_of[owner] is that owner's tier, or -1 when it may not be chosen. The
+ * owners are written to out in choice order; returns how many. */
+int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int want, int *out);
 
 #endif

@@ -1,6 +1,7 @@
 """A tiny in-process upstream relay for acquisition tests: answers REQ from
 a fixed event list by authors / kinds / since / until / limit, then EOSE;
 records every client message. Unmasked server frames, thread per socket.
+info: a NIP-11 document served to a GET with Accept: application/nostr+json.
 For push mirroring it also takes EVENTs: verdict(event) -> (ok, message)
 answers them (None: no answer at all), got lists the ones answered OK true
 or duplicate; auth_required sends a NIP-42 challenge on connect and refuses
@@ -53,6 +54,8 @@ class Upstream:
         self.auth_required = False; self.authed = []             # NIP-42: pubkeys that authenticated
         self.lock = threading.Lock()
         self.delay = {}            # sub id -> seconds to wait before answering (a slow source)
+        self.info = None           # NIP-11: a dict served to a GET with Accept: application/nostr+json (None: 101 to anything)
+        self.info_gets = 0
         if tls:
             self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.ls.bind(("::1", 0))
@@ -87,7 +90,16 @@ class Upstream:
         self.live.append(c)
         try:
             h = b""
-            while b"\r\n\r\n" not in h: h += c.recv(4096)
+            while b"\r\n\r\n" not in h:
+                d = c.recv(4096)
+                if not d: return
+                h += d
+            hl = h.lower()
+            if self.info is not None and b"application/nostr+json" in hl and b"upgrade: websocket" not in hl:
+                body = json.dumps(self.info).encode(); self.info_gets += 1
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: " +
+                          str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                return
             key = [l.split(b":", 1)[1].strip() for l in h.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key:")][0]
             acc = base64.b64encode(hashlib.sha1(key + GUID.encode()).digest())
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"

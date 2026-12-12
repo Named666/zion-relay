@@ -137,6 +137,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     snprintf(cfg->policy.ban_file, sizeof(cfg->policy.ban_file), "%s", "bans.txt");     /* NIP-86 banpubkey writes it; missing = no bans */
     cfg->acquire.max_connections = 8;
     cfg->acquire.max_subs_per_relay = 0;     /* XΞS t95u: no cap of ours; the upstream's NIP-11 max_subscriptions, else strfry's 200 */
+    cfg->acquire.ring_replicas = 3;          /* the Chord ring's successor list (ARCHITECTURE-1.md 7.2 pilot R = 3) */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
@@ -572,6 +573,7 @@ static const cfg_key_t keys[] = {
     { "acquire_tls_insecure", K_INT,   0, 1,                             F(acquire.tls_insecure) },
     { "acquire_hinted_relays", K_INT,  0, NG_ACQ_MAX_RELAYS,             F(acquire.hinted_relays) },
     { "acquire_hinted_private", K_INT, 0, 1,                             F(acquire.hinted_private) },
+    { "acquire_ring_replicas", K_INT,  0, 16,                            F(acquire.ring_replicas) },
     { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
     { "acquire_fetch_misses", K_INT,   0, 1,                             F(acquire.fetch_misses) },
     { "acquire_repair_secs", K_INT,    0, 604800,                        F(acquire.repair_secs) },

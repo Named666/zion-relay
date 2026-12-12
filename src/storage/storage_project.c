@@ -375,7 +375,7 @@ static bool sb_add(sbuf_t *s, const char *hex) {
         "  (SELECT group_concat(DISTINCT ar.relay_id) FROM author_relay ar WHERE ar.pubkey = i.pk AND ar.direction IN (2, 3))" \
         " FROM i ORDER BY i.o"
 ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
-                          char **lists, int *counts) {
+                          storage_place_fn place, void *place_arg, char **lists, int *counts) {
     static const char sql_expand[] = INTEREST_CTE INTEREST_SELECT;
     static const char sql_exact[] = INTEREST_EXACT INTEREST_SELECT;
     const char *sql = expand ? sql_expand : sql_exact;
@@ -395,14 +395,18 @@ ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, c
         const char *hex = (const char *) sqlite3_column_text(st, 0);
         const char *rel = (const char *) sqlite3_column_text(st, 1);
         if (!hex || strlen(hex) != 64) continue;
-        bool placed = false;
+        bool placed = false, got[NG_ACQ_MAX_RELAYS] = { false };
         for (const char *p = rel; p && *p; ) {
             long long id = 0;
             while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
             for (int i = 0; i < n_rel; i++)
-                if (relay_ids[i] == id) { ok = ok && sb_add(&sb[i], hex); placed = true; }
+                if (relay_ids[i] == id && !got[i]) { ok = ok && sb_add(&sb[i], hex); placed = got[i] = true; }
             if (*p == ',') p++; else break;
         }
+        uint8_t pk[32];
+        int pl[NG_ACQ_MAX_RELAYS], np = place && hex_decode(hex, 32, pk) ? place(pk, place_arg, pl, n_rel) : 0;
+        for (int k = 0; k < np; k++)              /* the ring: his responsible relays as well (XΞS t98u) */
+            if (pl[k] >= 0 && pl[k] < n_rel && !got[pl[k]]) { ok = ok && sb_add(&sb[pl[k]], hex); placed = got[pl[k]] = true; }
         if (!placed) for (int i = 0; i < n_all && i < n_rel; i++) ok = ok && sb_add(&sb[i], hex);
     }
     sqlite3_finalize(st);

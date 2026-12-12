@@ -25,6 +25,7 @@
 #include "platform/ng_atomic.h"
 #include "relay_conn_internal.h"
 #include "relay_core.h"
+#include "ring.h"
 #include "storage.h"
 #include "ws_proto.h"
 #include "negentropy.h"
@@ -84,6 +85,7 @@ typedef struct {
      * upstreams; a hinted slot is (re)initialised on the acquisition thread
      * under int_mu (int_run reads relay_id / retired under it) */
     bool dyn, retired;                           /* hinted session; retired (slot reusable) */
+    bool probe;                                  /* the ring probe: one NIP-11 GET, then retired (XΞS t98u) */
     int fails;                                   /* consecutive connect / handshake failures */
     char url[256], host[256], path[256];
     bool v6;                                     /* host is an IPv6 literal (bracketed in Host:) */
@@ -101,6 +103,7 @@ typedef struct {
     unsigned char *msg; size_t mlen, mcap;       /* fragmented message */
     bool in_msg;
     char *obuf; size_t olen, ocap;               /* output the kernel did not take */
+    long long conn_t0_ms;                        /* the connect call returned (DNS done): RTT = on_open - this */
     long long next_connect_ms, last_rx_ms, last_ping_ms, last_persist_ms, sec_start_ms;
     int backoff_ms;
     bool paused, paused_rate;
@@ -145,6 +148,7 @@ typedef struct {
     const char *fbody; uint8_t ffp[32]; bool fbody_owned; /* filter body; owned for mirror filters */
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
+    ng_atomic_bool down;                         /* the last connect failed (the ring skips it; int_run reads it) */
 } sess_t;
 
 static ng_acquire_t A;
@@ -157,7 +161,7 @@ static long long next_interest_ms;
 static unsigned long interest_gen_seen;         /* nip_plugin_interest_gen when the lists were last asked for */
 static bool wot_targeted;                        /* the authors of interest are the web of trust (wot = on, no acquire_interest) */
 #define N_SESS (NG_ACQ_MAX_RELAYS + NG_MIRROR_MAX)
-static sess_t sess[N_SESS];
+static sess_t sess[N_SESS + 1];                  /* + the ring probe slot (PROBE) */
 static int n_sess;                               /* slots in use (written under int_mu) */
 static int n_static;                             /* the configured upstreams: sess[0, n_static) */
 static int n_mirror_sess;                        /* of them, mirror lines (after the acquire ones) */
@@ -165,7 +169,7 @@ static int n_mirror_sess;                        /* of them, mirror lines (after
 /* hinted relays proposed by int_run, taken by the acquisition thread (int_mu) */
 typedef struct {
     int64_t relay_id; char url[256]; char *list; int count; storage_mark_t *marks; uint8_t fp[32];
-    storage_cursor_t live, bf; bool have_live; int authors;
+    storage_cursor_t live, bf; bool have_live; int authors; bool ring;
 } hint_t;
 static hint_t hints[NG_ACQ_MAX_RELAYS];
 static int n_hints;
@@ -469,6 +473,24 @@ static void persist_status(sess_t *s, bool ok, const char *err) {
     if (!ngb_writer_meta(stat_run, j)) free(j);
 }
 
+/* The ring (XΞS t98u): an upstream's RTT (rtt >= 0) and / or the relay key its NIP-11 names (set_key; key
+ * NULL: it names none). */
+typedef struct { int64_t relay_id, now; int rtt; bool set_key, has_key; uint8_t key[32]; } node_job_t;
+static void node_run(struct storage_context *st, void *arg, bool in_tx) {
+    node_job_t *j = (node_job_t *) arg;
+    if (in_tx && j->rtt >= 0 && st->relay_rtt) (void) st->relay_rtt(j->relay_id, j->now, j->rtt);
+    if (in_tx && j->set_key && st->relay_key) (void) st->relay_key(j->relay_id, j->has_key ? j->key : NULL);
+    free(j);
+}
+
+static void persist_node(sess_t *s, int rtt, bool set_key, const uint8_t *key) {
+    node_job_t *j = (node_job_t *) calloc(1, sizeof(*j));
+    if (!j) return;
+    j->relay_id = s->relay_id; j->now = wall_s(); j->rtt = rtt; j->set_key = set_key;
+    if (key) { j->has_key = true; memcpy(j->key, key, 32); }
+    if (!ngb_writer_meta(node_run, j)) free(j);
+}
+
 /* -------------------------------------------- the producer connection --- */
 /* The core's answers to one upstream EVENT (worker or writer thread). */
 static void vc_send(relay_conn_t *rc, const char *json, size_t len) {
@@ -692,6 +714,178 @@ static void attach_marks(struct storage_context *st, int64_t relay_id, char **li
     free(pk); free(mv); free(o); free(nl); free(nm);
 }
 
+/* ---- the ring (XΞS t98u, docs/ARCHITECTURE.md 9.1) ------------------------------------------------------
+ * Writer thread. Members: the relays we know whose NIP-11 names a relay key (relay_source.node_key, from the
+ * NIP-11 read at connect or a probe). One member per key. Each author of interest is asked of the
+ * acquire_ring_replicas members responsible for his pubkey (ring.c: the successor list, nearest latency ring
+ * first), among the relays we hold a session with (or propose this round), as well as of his NIP-65 relays.
+ * Members that would serve him but are not connected are the demand that ranks the hinted proposals. */
+#define RING_MAX_MEMBERS 4096
+typedef struct {
+    ring_t rg;
+    storage_ring_member_t *m; int n_m;
+    int *tier_all;                               /* per member: latency tier when usable, else -1 (demand) */
+    int *tier_sess;                              /* per member: tier when it is one of ids[] and not down, else -1 */
+    int *sess_of;                                /* per member: index into ids[], -1 none */
+    int *demand;                                 /* per member not a session: authors it would serve */
+    int unkeyed[NG_ACQ_MAX_RELAYS], n_unkeyed;   /* configured upstreams (ids index) that are not members */
+    int want;
+} ring_plan_t;
+
+static void ring_plan_free(ring_plan_t *P) {
+    ring_free(&P->rg);
+    free(P->m); free(P->tier_all); free(P->tier_sess); free(P->sess_of); free(P->demand);
+    memset(P, 0, sizeof *P);
+}
+
+static const storage_ring_member_t *dup_m;      /* writer thread: the members dup_cmp orders */
+static const int *dup_live;
+static int dup_cmp(const void *a, const void *b) {
+    int x = *(const int *) a, y = *(const int *) b;
+    int c = memcmp(dup_m[x].key, dup_m[y].key, 32);
+    if (c) return c;
+    if (dup_live[x] != dup_live[y]) return dup_live[y] - dup_live[x];       /* a live session first */
+    if (dup_m[x].up != dup_m[y].up) return dup_m[y].up - dup_m[x].up;       /* then one not backing off */
+    int rx = dup_m[x].rtt_ms < 0 ? INT_MAX : dup_m[x].rtt_ms, ry = dup_m[y].rtt_ms < 0 ? INT_MAX : dup_m[y].rtt_ms;
+    if (rx != ry) return rx < ry ? -1 : 1;                                   /* then the nearest */
+    return dup_m[x].relay_id < dup_m[y].relay_id ? -1 : dup_m[x].relay_id > dup_m[y].relay_id;
+}
+
+/* Load the members and build the ring; live[j]: session j of ids[0, n) is usable (not down). false: no ring. */
+static bool ring_plan_build(struct storage_context *st, ring_plan_t *P, const int64_t *ids, const bool *live, int n, int n_all) {
+    memset(P, 0, sizeof *P);
+    P->want = A.ring_replicas < 16 ? A.ring_replicas : 16;
+    if (P->want <= 0 || !st->ring_members) return false;
+    P->m = (storage_ring_member_t *) malloc(sizeof *P->m * RING_MAX_MEMBERS);
+    if (!P->m) return false;
+    int got = st->ring_members((int64_t) wall_s(), RING_RTT_STALE_S, RING_MAX_MEMBERS, P->m);
+    if (got <= 0) { ring_plan_free(P); return false; }
+    int *ix = (int *) malloc(sizeof(int) * (size_t) got), *lv = (int *) calloc((size_t) got, sizeof(int));
+    uint8_t (*tok)[32] = (uint8_t (*)[32]) malloc(32 * (size_t) got);
+    int *own = (int *) malloc(sizeof(int) * (size_t) got);
+    P->tier_all = (int *) malloc(sizeof(int) * (size_t) got);
+    P->tier_sess = (int *) malloc(sizeof(int) * (size_t) got);
+    P->sess_of = (int *) malloc(sizeof(int) * (size_t) got);
+    P->demand = (int *) calloc((size_t) got, sizeof(int));
+    bool ok = ix && lv && tok && own && P->tier_all && P->tier_sess && P->sess_of && P->demand;
+    for (int i = 0; ok && i < got; i++) {
+        ix[i] = i; P->sess_of[i] = -1;
+        for (int j = 0; j < n; j++) if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; lv[i] = live[j]; }
+    }
+    int u = 0;
+    if (ok) {                                    /* one member per key */
+        dup_m = P->m; dup_live = lv;
+        qsort(ix, (size_t) got, sizeof(int), dup_cmp);
+        for (int i = 0; i < got; i++) {
+            int a = ix[i];
+            bool first = !u || memcmp(P->m[own[u - 1]].key, P->m[a].key, 32);
+            int t = ring_tier(P->m[a].rtt_ms);
+            P->tier_all[a] = P->tier_sess[a] = -1;
+            if (!first) { P->sess_of[a] = -1; continue; }
+            bool usable = P->sess_of[a] >= 0 ? lv[a] != 0 : P->m[a].up;
+            if (usable) P->tier_all[a] = t;
+            if (usable && P->sess_of[a] >= 0) P->tier_sess[a] = t;
+            ring_public_token(P->m[a].key, tok[u]);
+            own[u++] = a;
+        }
+    }
+    ok = ok && u > 0 && ring_build(&P->rg, (const uint8_t (*)[32]) tok, own, (size_t) u);
+    P->n_m = got;
+    for (int j = 0; ok && j < n_all; j++) {      /* configured upstreams that are not ring members */
+        bool mem = false;
+        for (int i = 0; i < got && !mem; i++) mem = P->sess_of[i] == j;
+        if (!mem && live[j]) P->unkeyed[P->n_unkeyed++] = j;
+    }
+    free(ix); free(lv); free(tok); free(own);
+    if (!ok) { ring_plan_free(P); return false; }
+    return true;
+}
+
+/* The members of ids[n, n + nc) (this round's proposals) take authors too. */
+static void ring_plan_sessions(ring_plan_t *P, const int64_t *ids, int from, int to) {
+    for (int i = 0; i < P->n_m; i++) {
+        if (P->sess_of[i] >= 0 || P->tier_all[i] < 0) continue;
+        for (int j = from; j < to; j++)
+            if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; P->tier_sess[i] = P->tier_all[i]; break; }
+    }
+}
+
+/* Demand: for each root (64-hex runs in roots), the members a lookup over every usable member picks that
+ * are not sessions. */
+static void ring_plan_demand(ring_plan_t *P, const char *roots) {
+    int picks[16];
+    for (const char *p = roots; p && *p; ) {
+        size_t h = 0;
+        while (p[h] && ((p[h] >= '0' && p[h] <= '9') || (p[h] >= 'a' && p[h] <= 'f'))) h++;
+        uint8_t pk[32];
+        if (h == 64 && hex_decode(p, 32, pk)) {
+            int g = ring_lookup(&P->rg, pk, P->tier_all, P->want, picks);
+            for (int i = 0; i < g; i++) if (P->sess_of[picks[i]] < 0) P->demand[picks[i]]++;
+        }
+        p += h ? h : 1;
+    }
+}
+
+/* storage_place_fn: the author's responsible members among the sessions, nearest latency ring first; short of
+ * acquire_ring_replicas, configured upstreams without a ring key make up the rest (spread by the pubkey).
+ * 0 when no session is a usable member: the author then goes where he went without the ring. */
+static int ring_place(const uint8_t pk[32], void *arg, int *out, int max) {
+    ring_plan_t *P = (ring_plan_t *) arg;
+    int want = P->want < max ? P->want : max, picks[16];
+    int g = ring_lookup(&P->rg, pk, P->tier_sess, want, picks), k = 0;
+    for (int i = 0; i < g; i++) out[k++] = P->sess_of[picks[i]];
+    if (!k) return 0;
+    unsigned start = ((unsigned) pk[30] << 8 | pk[31]);
+    for (int i = 0; i < P->n_unkeyed && k < want; i++) out[k++] = P->unkeyed[(start + (unsigned) i) % (unsigned) P->n_unkeyed];
+    return k;
+}
+
+static void ring_plan_log(const ring_plan_t *P) {
+    static int last[7] = { -1 };                 /* writer thread */
+    int c[7] = { (int) P->rg.n, 0, 0, 0, 0, 0, P->want };
+    for (size_t i = 0; i < P->rg.n; i++) {
+        int o = P->rg.owner[i];
+        if (P->tier_all[o] >= 0) c[1 + P->tier_all[o]]++;
+        if (P->tier_sess[o] >= 0) c[5]++;
+    }
+    if (!memcmp(c, last, sizeof c)) return;
+    memcpy(last, c, sizeof c);
+    fprintf(stderr, "acquire: ring: %d members (usable: <36 ms %d, <72 ms %d, <216 ms %d, global %d), %d of them sessions, %d per author\n",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+}
+
+/* Probes (XΞS t98u): one NIP-11 GET at a time to a wss:// relay whose key / RTT is unknown or older than a day
+ * (polite: nothing is sent but that GET). int_run queues the candidates; the acquisition thread runs them. */
+#define PROBE_QUEUE    16
+#define PROBE_GAP_MS   2000
+#define PROBE_STALE_S  86400
+static struct { int64_t relay_id; char url[256]; } probe_q[PROBE_QUEUE];   /* int_mu */
+static int n_probe_q;
+static long long next_probe_ms;
+#define PROBE (&sess[N_SESS])                    /* the probe's own slot, outside n_sess */
+
+static void ring_probe_queue(struct storage_context *st, const int64_t *ids, int n) {
+    enum { CAND = 64 };
+    if (!st->probe_candidates || !acq_tls_ready) return;
+    char (*urls)[256] = (char (*)[256]) malloc(CAND * 256);
+    int64_t pid[CAND];
+    if (!urls) return;
+    long long now = wall_s();
+    int got = st->probe_candidates(now, now - PROBE_STALE_S, CAND, pid, urls), q = 0;
+    pthread_mutex_lock(&int_mu);
+    for (int k = 0; k < got && q < PROBE_QUEUE; k++) {
+        bool skip = !hint_url_ok(urls[k]);
+        for (int j = 0; j < n && !skip; j++) skip = ids[j] == pid[k];
+        if (skip) continue;
+        probe_q[q].relay_id = pid[k];
+        memcpy(probe_q[q].url, urls[k], 256);
+        q++;
+    }
+    n_probe_q = q;
+    pthread_mutex_unlock(&int_mu);
+    free(urls);
+}
+
 /* Writer thread: recompute author lists when configured and propose NIP-65
  * write relays for free connection slots. Without author interest, rank all
  * discovered write relays. */
@@ -701,10 +895,11 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     int counts[NG_ACQ_MAX_RELAYS] = { 0 };
     int64_t ids[NG_ACQ_MAX_RELAYS];
     int idx[NG_ACQ_MAX_RELAYS], n = 0, n_all = 0, dyn_live = 0;
+    bool slive[NG_ACQ_MAX_RELAYS];
     pthread_mutex_lock(&int_mu);
     for (int i = 0; i < n_sess; i++) {
         if (sess[i].retired || !sess[i].acq) continue;          /* mirror lines take no author lists */
-        idx[n] = i; ids[n++] = sess[i].relay_id;
+        idx[n] = i; slive[n] = !ng_atomic_load(&sess[i].down); ids[n++] = sess[i].relay_id;
         if (i < n_static) n_all = n; else dyn_live++;
     }
     pthread_mutex_unlock(&int_mu);
@@ -724,20 +919,42 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     int slots = A.hinted_relays - dyn_live;
     if (wot_targeted && !roots[0]) slots = 0;             /* no one trusted yet: no hinted relay (not "all discovered") */
     if (slots > A.max_connections - n_acq - dyn_live) slots = A.max_connections - n_acq - dyn_live;
+    /* the ring (XΞS t98u): members that would serve the roots but are not connected come first */
+    ring_plan_t P;
+    bool ring = targeted_on && roots[0] && ring_plan_build(st, &P, ids, slive, n, n_all);
+    if (ring) ring_plan_demand(&P, roots);
     int nc = 0;
     char (*curls)[256] = NULL;
     int cauth[NG_ACQ_MAX_RELAYS];
-    if (slots > 0 && st->hinted && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
+    bool cring[NG_ACQ_MAX_RELAYS];
+    if (slots > 0 && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
+        while (ring && nc < slots) {
+            int best = -1;
+            for (int i = 0; i < P.n_m; i++)
+                if (P.demand[i] > 0 && P.sess_of[i] < 0 && (best < 0 || P.demand[i] > P.demand[best])) best = i;
+            if (best < 0) break;
+            int d = P.demand[best];
+            P.demand[best] = 0;
+            if (!hint_url_ok(P.m[best].url)) continue;
+            ids[n + nc] = P.m[best].relay_id;
+            memcpy(curls[nc], P.m[best].url, 256);
+            cauth[nc] = d; cring[nc++] = true;
+        }
         int64_t cids[NG_ACQ_MAX_RELAYS];
-        int got = st->hinted(roots, expand, interest_cap(),
-                             (int64_t) wall_s(), ids, n, slots, cids, curls, cauth);
+        int base = nc, got = st->hinted ? st->hinted(roots, expand, interest_cap(), (int64_t) wall_s(), ids, n + nc,
+                                                     slots - nc, cids, curls + base, cauth + base) : 0;
         for (int k = 0; k < got; k++) {
-            if (!hint_url_ok(curls[k])) continue;
-            if (nc != k) { memcpy(curls[nc], curls[k], 256); cauth[nc] = cauth[k]; }
+            if (!hint_url_ok(curls[base + k])) continue;
+            if (nc != base + k) { memcpy(curls[nc], curls[base + k], 256); cauth[nc] = cauth[base + k]; }
+            cring[nc] = false;
             ids[n + nc++] = cids[k];
         }
     }
-    bool ok = !targeted_on || (st->interest && st->interest(roots, expand, interest_cap(), ids, n + nc, n_all, lists, counts) == NG_OK);
+    if (ring) { ring_plan_sessions(&P, ids, n, n + nc); ring_plan_log(&P); }
+    bool ok = !targeted_on || (st->interest && st->interest(roots, expand, interest_cap(), ids, n + nc, n_all,
+                                                            ring ? ring_place : NULL, &P, lists, counts) == NG_OK);
+    if (ring) ring_plan_free(&P);
+    if (targeted_on && A.ring_replicas > 0 && A.hinted_relays > 0 && A.nip11) ring_probe_queue(st, ids, n + nc);
     free(wroots);
     /* a changed list is sorted by the authors' progress marks (a list the session already has is left alone) */
     storage_mark_t *marks[NG_ACQ_MAX_RELAYS] = { 0 };
@@ -777,7 +994,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
         h->relay_id = ids[n + k];
         memcpy(h->url, curls[k], sizeof h->url);
         h->list = lists[n + k]; h->count = counts[n + k];
-        h->marks = marks[n + k]; memcpy(h->fp, fps[n + k], 32); h->authors = cauth[k];
+        h->marks = marks[n + k]; memcpy(h->fp, fps[n + k], 32); h->authors = cauth[k]; h->ring = cring[k];
         h->live = live[k]; h->bf = bf[k]; h->have_live = have_live[k];
     }
     int_pending = false;
@@ -1131,6 +1348,7 @@ static void take_hints(long long now) {
         if (s->fbody_owned) free((void *) s->fbody);
         memset(s, 0, offsetof(sess_t, refused));  /* refused: atomic, a late OK may still touch it */
         ng_atomic_store(&s->refused, false);
+        ng_atomic_store(&s->down, false);
         snprintf(s->url, sizeof s->url, "%s", h->url);
         s->dyn = true; s->acq = true; s->mi = -1;
         s->fbody = filter_body; memcpy(s->ffp, filter_fp, 32);
@@ -1141,7 +1359,9 @@ static void take_hints(long long now) {
         memcpy(s->t_fp, h->fp, 32); s->t_mark = h->marks;
         s->live = h->live; s->bf = h->bf; s->have_live = h->have_live;
         s->next_connect_ms = now; s->sec_start_ms = now;
-        if (targeted_on)
+        if (h->ring)
+            fprintf(stderr, "acquire: hinted relay %s (ring member responsible for %d authors of interest)\n", s->url, h->authors);
+        else if (targeted_on)
             fprintf(stderr, "acquire: hinted relay %s (NIP-65 write relay of %d authors of interest)\n", s->url, h->authors);
         else fprintf(stderr, "acquire: discovered relay %s (NIP-65 write relay of %d authors)\n", s->url, h->authors);
     }
@@ -1776,6 +1996,7 @@ static bool handshake_feed(sess_t *s) {
     s->vc = vc_open((int) (s - sess));
     if (!s->vc) return false;
     ng_atomic_store(&s->refused, false);
+    ng_atomic_store(&s->down, false);
     ng_atomic_fetch_add(&st_connects, 1);
     persist_status(s, true, NULL);
     fprintf(stderr, "%s: connected to %s\n", WHO(s), s->url);
@@ -1800,6 +2021,7 @@ static bool addr_local(const unsigned char *a, int il) {
 }
 
 static sess_t *S(struct us_socket_t *so) { return &sess[*(int *) us_socket_ext(0, so)]; }
+static void probe_end(sess_t *s, bool ok);
 
 static void schedule_reconnect(sess_t *s, const char *why) {
     s->backoff_ms = s->backoff_ms ? s->backoff_ms * 2 : A.reconnect_min_ms;
@@ -1849,6 +2071,10 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     (void) is_client; (void) ip; (void) ipl;
     sess_t *s = S(so);
     s->s = so; s->state = S_HANDSHAKE;
+    if (s->acq || s->probe) {                    /* TCP connect time, DNS excluded: the latency ring (XΞS t98u) */
+        long long rtt = mono_ms() - s->conn_t0_ms;
+        persist_node(s, rtt < 0 ? 0 : rtt > 60000 ? 60000 : (int) rtt, false, NULL);
+    }
     if (s->dyn && !A.hinted_private) {           /* a hinted name must not lead to a local service */
         char ra[16]; int rl = (int) sizeof ra;
         us_socket_remote_address(0, so, ra, &rl);
@@ -1864,7 +2090,7 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     sha256((const uint8_t *) seed, strlen(seed), rnd);
     ws_base64(rnd, 16, s->key);
     /* an acquire upstream's limits first (NIP-11), then the WebSocket on a second connection */
-    s->hs_info = s->acq && A.nip11 && !s->lim_tried;
+    s->hs_info = (s->probe || (s->acq && A.nip11)) && !s->lim_tried;
     s->info_done = false;
     send_handshake(s, s->hs_info);
     s->last_rx_ms = mono_ms();
@@ -1946,8 +2172,23 @@ static bool info_feed(sess_t *s) {
             s->lim_msg = info_num(j, "$.max_message_length");
             s->lim_limit = info_num(j, "$.max_limit");
         }
+        /* the ring (XΞS t98u): the relay key, "self" (NIP-11) else "pubkey" (its operator's); 64 hex or npub */
+        uint8_t nk[32];
+        bool has_key = false;
+        for (int f = 0; f < 2 && !has_key; f++) {
+            char *v = jl_get_str(jl_str_n(doc, dl), f ? "$.pubkey" : "$.self");
+            has_key = v && ring_key_parse(v, strlen(v), nk);
+            free(v);
+        }
+        persist_node(s, -1, true, has_key ? nk : NULL);
+        if (s->probe || has_key) {
+            char kh[65] = "none";
+            if (has_key) hex_encode(nk, 32, kh);
+            fprintf(stderr, "acquire: %s ring key %s\n", s->url, kh);
+        }
         free(doc);
     }
+    if (s->probe) { s->info_done = true; return false; }
     fprintf(stderr, "acquire: %s NIP-11 limits: max_subscriptions %d, max_message_length %d, max_limit %d (0 = not stated%s)\n", s->url,
             s->lim_subs, s->lim_msg, s->lim_limit, had ? "" : "; no document: defaults");
     s->info_done = true;
@@ -2071,6 +2312,7 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
     bool was_open = s->state == S_OPEN;
     bool info_phase = s->state == S_HANDSHAKE && s->hs_info;
     sess_reset(s);
+    if (s->probe) { probe_end(s, info_phase && s->info_done); return so; }
     push_closed(s, was_open);
     if (info_phase && s->info_done) {            /* the NIP-11 answer is in: the WebSocket next, no backoff */
         s->hs_info = s->info_done = false;
@@ -2083,7 +2325,7 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
         return so;
     }
     if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "%s: disconnected from %s\n", WHO(s), s->url); }
-    else s->fails++;
+    else { s->fails++; ng_atomic_store(&s->down, true); }
     if (!ng_atomic_load(&stopping) && !s->retired) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
     return so;
 }
@@ -2094,7 +2336,9 @@ static struct us_socket_t *on_connect_error(struct us_socket_t *so, int code) {
     (void) code;
     sess_t *s = S(so);
     sess_reset(s);
+    if (s->probe) { probe_end(s, false); return so; }
     s->fails++;
+    ng_atomic_store(&s->down, true);
     if (!ng_atomic_load(&stopping)) schedule_reconnect(s, "connect failed");
     return so;
 }
@@ -2102,8 +2346,54 @@ static struct us_socket_t *on_connect_error(struct us_socket_t *so, int code) {
 static void sess_connect(sess_t *s) {
     s->state = S_CONNECTING;
     struct us_socket_t *so = us_socket_context_connect(0, ctx, s->host, s->port, NULL, 0, sizeof(int));
-    if (!so) { s->state = S_IDLE; schedule_reconnect(s, "connect failed"); return; }
+    s->conn_t0_ms = mono_ms();                   /* after the (blocking) name lookup: RTT is the TCP connect */
+    if (!so) {
+        s->state = S_IDLE;
+        if (s->probe) { probe_end(s, false); return; }
+        ng_atomic_store(&s->down, true);
+        schedule_reconnect(s, "connect failed");
+        return;
+    }
     *(int *) us_socket_ext(0, so) = (int) (s - sess);
+    if (s->probe) us_socket_timeout(0, so, 10);  /* a probe does not wait for a silent address */
+}
+
+/* The ring probe finished (XΞS t98u): reachable (an HTTP answer came) or not (backoff, like a failed connect). */
+static void probe_end(sess_t *s, bool ok) {
+    if (ok) persist_status(s, true, NULL);
+    else {
+        persist_status(s, false, "ring probe: no NIP-11 answer");
+        fprintf(stderr, "acquire: ring probe %s: no answer\n", s->url);
+    }
+    s->retired = true;
+}
+
+/* Acquisition thread: start the next queued probe when the slot is free (one at a time, PROBE_GAP_MS apart). */
+static void probe_tick(long long now) {
+    sess_t *s = PROBE;
+    if (s->probe && !s->retired) {
+        if (s->tl_dead && s->s) us_socket_close(0, s->s, 0, NULL);
+        return;
+    }
+    if (!acq_tls_ready || now < next_probe_ms) return;
+    int64_t id = 0; char url[256] = "";
+    pthread_mutex_lock(&int_mu);
+    while (n_probe_q > 0 && !id) {
+        n_probe_q--;
+        bool busy = false;
+        for (int i = 0; i < n_sess && !busy; i++) busy = !sess[i].retired && sess[i].relay_id == probe_q[n_probe_q].relay_id;
+        if (!busy) { id = probe_q[n_probe_q].relay_id; memcpy(url, probe_q[n_probe_q].url, sizeof url); }
+    }
+    pthread_mutex_unlock(&int_mu);
+    if (!id) return;
+    next_probe_ms = now + PROBE_GAP_MS;
+    free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new); free(s->t_mark); free(s->t_new_marks);
+    memset(s, 0, offsetof(sess_t, refused));
+    snprintf(s->url, sizeof s->url, "%s", url);
+    s->probe = true; s->dyn = true; s->mi = -1; s->relay_id = id;
+    if (!parse_url(s) || !s->tls) { s->retired = true; return; }
+    fprintf(stderr, "acquire: ring probe %s (NIP-11)\n", s->url);
+    sess_connect(s);
 }
 
 /* -------------------------------------------------------------- tick ---- */
@@ -2193,6 +2483,7 @@ static void on_tick(struct us_timer_t *t) {
                 if (sess[i].s) us_socket_close(0, sess[i].s, 0, NULL);
                 else sess_reset(&sess[i]);
             }
+            if (PROBE->s) us_socket_close(0, PROBE->s, 0, NULL);
             us_timer_close(timer); timer = NULL;
         }
         return;
@@ -2214,6 +2505,7 @@ static void on_tick(struct us_timer_t *t) {
         }
     }
     if (A.hinted_relays > 0) take_hints(now);
+    probe_tick(now);
     if (ng_atomic_load(&fetch_on)) take_fetch(now);
     if (n_mir) { int64_t r = storage_seq_reused_take(); if (r) for (int i = 0; i < n_mir; i++) pushq_reused(&mir[i].q, r); }
     for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
@@ -2637,6 +2929,9 @@ void acquire_stop(void) {
     pthread_mutex_lock(&int_mu);
     for (int k = 0; k < n_hints; k++) { free(hints[k].list); free(hints[k].marks); }
     n_hints = 0;
+    n_probe_q = 0;
+    free(PROBE->rbuf); free(PROBE->msg); free(PROBE->obuf);
+    PROBE->rbuf = PROBE->msg = NULL; PROBE->obuf = NULL; PROBE->probe = false;
     for (int i = 0; i < n_sess; i++) {
         free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
         sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;
@@ -2666,6 +2961,7 @@ void acquire_stop(void) {
     ng_atomic_store(&stopping, false);
     stopped_sockets = false;
     next_interest_ms = 0;
+    next_probe_ms = 0;
     free(filter_body); filter_body = NULL;
     pthread_mutex_unlock(&session_mu);
 }

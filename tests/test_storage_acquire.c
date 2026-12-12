@@ -3,7 +3,8 @@
  * idempotent; an old database gains them with its events intact; a newer
  * schema is refused; one event seen from three relays (twice each) is one
  * event row and three provenance rows; cursors round-trip; committed
- * metadata survives a crash (child _exit mid-batch) and uncommitted does not. */
+ * metadata survives a crash (child _exit mid-batch) and uncommitted does not;
+ * the ring's key / RTT columns, members and probe candidates (t98u); v1 and v5 migrations. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,9 +66,10 @@ int main(void) {
 
     /* fresh database: tables + version */
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('relay_source','author_relay',"
-             "'event_source','fetch_cursor','acquisition_job','projection_outbox','projection_checkpoint')") == 7);
+             "'event_source','fetch_cursor','author_mark','projection_outbox','projection_checkpoint')") == 7);
+    CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'acquisition_job'") == 0);   /* never used: gone (t98u) */
 
     /* one event, three relays, each seen twice */
     int64_t r[3], again = 0;
@@ -118,6 +120,33 @@ int main(void) {
     /* backoff: second failure at 401 -> 401 + 60 << 2; a connection clears it */
     CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 2") == 401 + 240);
     CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 1") == 0);
+
+    /* the ring (t98u): RTT and NIP-11 key per relay; members = keyed rows (up: not backing off); probe candidates */
+    {
+        uint8_t k1[32], k2[32]; memset(k1, 0x11, 32); memset(k2, 0x22, 32);
+        storage_ring_member_t m[4];
+        int64_t pid[4]; char pu[4][256];
+        CHECK(s.begin_batch());
+        CHECK(s.relay_rtt(r[0], 500, 20) == NG_OK && s.relay_key(r[0], k1) == NG_OK);
+        CHECK(s.relay_key(r[1], k2) == NG_OK);
+        CHECK(s.relay_rtt(r[2], 500, 100) == NG_OK);
+        CHECK(s.commit_batch());
+        CHECK(s.begin_batch());
+        int n = s.ring_members(600, 1000, 4, m);
+        CHECK(n == 2 && m[0].relay_id == r[0] && m[0].up && m[0].rtt_ms == 20 && !memcmp(m[0].key, k1, 32) &&
+              !strcmp(m[0].url, urls[0]));
+        CHECK(n == 2 && m[1].relay_id == r[1] && !m[1].up && m[1].rtt_ms == -1 && !memcmp(m[1].key, k2, 32));
+        n = s.ring_members(600, 50, 4, m);                              /* measured at 500, stale after 550 */
+        CHECK(n == 2 && m[0].rtt_ms == -1);
+        CHECK(s.ring_members(600, 1000, 1, m) == 1);
+        n = s.probe_candidates(600, 501, 4, pid, pu);                   /* wss:// only, measured before 501 */
+        CHECK(n == 1 && pid[0] == r[2] && !strcmp(pu[0], "wss://r3.example"));
+        CHECK(s.probe_candidates(600, 400, 4, pid, pu) == 0);
+        CHECK(s.relay_key(r[0], NULL) == NG_OK);
+        CHECK(s.ring_members(600, 1000, 4, m) == 1);
+        CHECK(s.commit_batch());
+        CHECK(q1("SELECT count(*) FROM relay_source WHERE node_key IS NOT NULL") == 1);
+    }
 
     /* per-author progress (t95u, t96u): (lo, t], never = t 0, t raise-only, lo lower-only, per relay, kept over a restart */
     {
@@ -170,14 +199,14 @@ int main(void) {
     /* v4 -> v5: the gap columns, none under way */
     exec_rw("ALTER TABLE author_mark DROP COLUMN ghi; ALTER TABLE author_mark DROP COLUMN glo; UPDATE meta SET v = '4' WHERE k = 'acq_schema';");
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
     CHECK(q1("SELECT count(*) FROM author_mark WHERE ghi = 0 AND glo = 0") == 4);
     s.deinit();
 
     /* v3 -> v4: a version 3 row asks for its window once more (lo = t) */
     exec_rw("ALTER TABLE author_mark DROP COLUMN ghi; ALTER TABLE author_mark DROP COLUMN glo; ALTER TABLE author_mark DROP COLUMN lo; UPDATE meta SET v = '3' WHERE k = 'acq_schema';");
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
     CHECK(q1("SELECT count(*) FROM author_mark WHERE lo = t") == 4);
     s.deinit();
 
@@ -210,21 +239,37 @@ int main(void) {
     s.deinit();
 
     /* migration of a database from before these tables */
-    exec_rw("DROP TABLE author_mark; DROP TABLE event_source; DROP TABLE fetch_cursor; DROP TABLE author_relay; DROP TABLE acquisition_job;"
+    exec_rw("DROP TABLE author_mark; DROP TABLE event_source; DROP TABLE fetch_cursor; DROP TABLE author_relay;"
             "DROP TABLE projection_outbox; DROP TABLE projection_checkpoint; DROP TABLE relay_source;"
             "DELETE FROM meta WHERE k = 'acq_schema';");
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'event_source'") == 0);
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
     CHECK(q1("SELECT count(*) FROM event_source") == 0 && q1("SELECT count(*) FROM event") == 2);
     s.deinit();
 
     /* v1 -> v2: retry_at added, rows kept */
     exec_rw("INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES ('wss://v1.example', 1, 1);"
-            "ALTER TABLE relay_source DROP COLUMN retry_at; UPDATE meta SET v = '1' WHERE k = 'acq_schema';");
+            "ALTER TABLE relay_source DROP COLUMN retry_at; ALTER TABLE relay_source DROP COLUMN node_key;"
+            "ALTER TABLE relay_source DROP COLUMN rtt_ms; ALTER TABLE relay_source DROP COLUMN rtt_at;"
+            "UPDATE meta SET v = '1' WHERE k = 'acq_schema';");
+    CHECK(q1("SELECT count(*) FROM pragma_table_info('relay_source') WHERE name IN ('retry_at', 'node_key')") == 0);
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 5);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
     CHECK(q1("SELECT retry_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
+    CHECK(q1("SELECT count(*) FROM pragma_table_info('relay_source') WHERE name IN ('node_key', 'rtt_ms', 'rtt_at')") == 3);
+    s.deinit();
+
+    /* v5 -> v6 (t98u): the ring columns added, rows kept, the unused acquisition_job dropped */
+    exec_rw("ALTER TABLE relay_source DROP COLUMN node_key; ALTER TABLE relay_source DROP COLUMN rtt_ms;"
+            "ALTER TABLE relay_source DROP COLUMN rtt_at;"
+            "CREATE TABLE acquisition_job (job_id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, selector TEXT NOT NULL);"
+            "UPDATE meta SET v = '5' WHERE k = 'acq_schema';");
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 6);
+    CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'acquisition_job'") == 0);
+    CHECK(q1("SELECT rtt_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
+    CHECK(q1("SELECT count(*) FROM relay_source WHERE node_key IS NULL AND rtt_ms IS NULL") >= 1);
     s.deinit();
 
     /* a newer schema is refused, nothing changed */

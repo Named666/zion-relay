@@ -28,7 +28,7 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */
 enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_FTS_HI, PS_FTS_DONE_GET, PS_FTS_DONE_SET, PS_TAG_OVERFLOW, PS_ADDR_DEL_SEL,
-       PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS, PS_MARK_GET, PS_MARK_PUT, PS_MARK_BACK, PS_MARK_GAP, PS_MARK_GAP_DONE,
+       PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS, PS_MARK_GET, PS_MARK_PUT, PS_MARK_BACK, PS_MARK_GAP, PS_MARK_GAP_DONE, PS_RELAY_RTT, PS_RELAY_KEY,
        PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
        PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR,
        PS_PJ_OUTBOX_MAX, PS_PJ_PENDING3, PS_PJ_FOLLOWERS_N, PS_PJ_FOLLOWERS, PS_EXPIRY_PUT, PS_EXPIRY_DUE,
@@ -81,6 +81,10 @@ ng_status_t ngdb_marks_put(int64_t relay_id, const uint8_t *pks, int n, int64_t 
 ng_status_t ngdb_marks_back(int64_t relay_id, const uint8_t *pks, int n, int64_t t0, int64_t lo);
 ng_status_t ngdb_marks_gap(int64_t relay_id, const uint8_t *pks, int n, int64_t ghi, int64_t glo);
 ng_status_t ngdb_marks_gap_done(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
+ng_status_t ngdb_relay_rtt(int64_t relay_id, int64_t now, int rtt_ms);
+ng_status_t ngdb_relay_key(int64_t relay_id, const uint8_t *key);
+int ngdb_ring_members(int64_t now, int64_t stale_s, int max, storage_ring_member_t *out);
+int ngdb_probe_candidates(int64_t now, int64_t measured_before, int max, int64_t *ids, char (*urls)[256]);
 /* Create / check the acquisition tables (storage_sqlite.c init). */
 bool ngdb_acq_schema(void);
 /* Social projections (storage_project.c): tables always; change-capture
@@ -92,7 +96,7 @@ extern ng_atomic_bool ngdb_proj_on;
 int ngdb_project_step(int max, int64_t *applied_seq);
 ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
 ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
-                          char **lists, int *counts);
+                          storage_place_fn place, void *place_arg, char **lists, int *counts);
 int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors);
 

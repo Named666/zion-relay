@@ -1,6 +1,6 @@
 /* storage_acquire - acquisition metadata (docs/ARCHITECTURE-1.md 4.2):
- * upstream relays, event provenance, per-stream resume cursors, backfill
- * jobs and the projection outbox. Kept apart from the signed event rows:
+ * upstream relays (and their ring keys and RTT), event provenance, per-stream
+ * and per-author resume cursors and the projection outbox. Kept apart from the signed event rows:
  * these tables never decide whether an event exists, only where it came
  * from and how far each upstream has been read.
  *
@@ -17,7 +17,8 @@
 #include "storage.h"
 #include "storage_internal.h"
 
-#define ACQ_SCHEMA_VERSION 5      /* 2: relay_source.retry_at; 3: author_mark; 4: author_mark.lo; 5: author_mark.ghi, glo */
+#define ACQ_SCHEMA_VERSION 6      /* 2: relay_source.retry_at; 3: author_mark; 4: author_mark.lo; 5: author_mark.ghi, glo;
+                                   * 6: relay_source.node_key, rtt_ms, rtt_at (the ring, XΞS t98u), acquisition_job dropped */
 
 static const char *const acq_schema_sql =
     /* An upstream relay by canonical URL; relay_id is local and opaque.
@@ -33,7 +34,12 @@ static const char *const acq_schema_sql =
     "    first_seen_at INTEGER NOT NULL,"
     "    last_seen_at INTEGER NOT NULL,"
     "    cost_class INTEGER NOT NULL DEFAULT 0,"
-    "    source_policy TEXT"
+    "    source_policy TEXT,"
+    /* the ring (XΞS t98u): the relay key its NIP-11 names ("self", else "pubkey"; NULL: none, not a ring
+     * member) and the TCP connect time last measured (ms) and when (0: never; the probe order) */
+    "    node_key BLOB CHECK (node_key IS NULL OR length(node_key) = 32),"
+    "    rtt_ms INTEGER,"
+    "    rtt_at INTEGER NOT NULL DEFAULT 0"
     ");"
     /* Where an author says (or was seen) to read/write. direction: 1 read,
      * 2 write, 3 both. evidence_kind: 1 NIP-65, 2 kind-3 hint, 3 NIP-66,
@@ -84,17 +90,6 @@ static const char *const acq_schema_sql =
     "    glo INTEGER NOT NULL DEFAULT 0,"
     "    PRIMARY KEY (relay_id, pubkey)"
     ") WITHOUT ROWID;"
-    "CREATE TABLE IF NOT EXISTS acquisition_job ("
-    "    job_id INTEGER PRIMARY KEY,"
-    "    kind INTEGER NOT NULL,"
-    "    selector TEXT NOT NULL,"
-    "    priority INTEGER NOT NULL DEFAULT 0,"
-    "    state INTEGER NOT NULL DEFAULT 0,"
-    "    retry_at INTEGER NOT NULL DEFAULT 0,"
-    "    attempt_count INTEGER NOT NULL DEFAULT 0,"
-    "    checkpoint TEXT"
-    ");"
-    "CREATE INDEX IF NOT EXISTS acquisition_job_ready ON acquisition_job(state, retry_at, priority);"
     /* Projection change log and per-projection progress (Phase C uses them). */
     "CREATE TABLE IF NOT EXISTS projection_outbox ("
     "    seq INTEGER PRIMARY KEY,"
@@ -108,6 +103,17 @@ static const char *const acq_schema_sql =
     "    applied_seq INTEGER NOT NULL DEFAULT 0,"
     "    PRIMARY KEY (projection, partition_id)"
     ") WITHOUT ROWID;";
+
+static bool acq_has_col(const char *table, const char *col) {
+    sqlite3_stmt *st = NULL;
+    bool has = false;
+    if (sqlite3_prepare_v2(ngdb_conn, "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, col, -1, SQLITE_STATIC);
+    has = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return has;
+}
 
 bool ngdb_acq_schema(void) {
     sqlite3_stmt *st = NULL;
@@ -135,6 +141,18 @@ bool ngdb_acq_schema(void) {
             sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
             return false;
         }
+        have = 2;
+    }
+    if (have == 2) {                         /* v2 -> v5: author_mark (created at its v5 shape) */
+        if (sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE", NULL, NULL, &err) != SQLITE_OK ||
+            sqlite3_exec(ngdb_conn, acq_schema_sql, NULL, NULL, &err) != SQLITE_OK ||
+            sqlite3_exec(ngdb_conn, "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '5');COMMIT;", NULL, NULL, &err) != SQLITE_OK) {
+            fprintf(stderr, "storage: acquisition schema migration 2->5: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
+            sqlite3_free(err);
+            sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+            return false;
+        }
+        have = 5;
     }
     if (have == 3) {                         /* v3 -> v4: the backfill cursor; a v3 row asks for its window once more */
         if (sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE;"
@@ -156,6 +174,23 @@ bool ngdb_acq_schema(void) {
                          "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '5');COMMIT;",
                          NULL, NULL, &err) != SQLITE_OK) {
             fprintf(stderr, "storage: acquisition schema migration 4->5: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
+            sqlite3_free(err);
+            sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+            return false;
+        }
+        have = 5;
+    }
+    if (have == 5) {                         /* v5 -> v6: ring key and RTT (each added unless present); the never-used job table goes */
+        static const char *const add[3][2] = {
+            { "node_key", "ALTER TABLE relay_source ADD COLUMN node_key BLOB CHECK (node_key IS NULL OR length(node_key) = 32);" },
+            { "rtt_ms", "ALTER TABLE relay_source ADD COLUMN rtt_ms INTEGER;" },
+            { "rtt_at", "ALTER TABLE relay_source ADD COLUMN rtt_at INTEGER NOT NULL DEFAULT 0;" } };
+        char sql[640] = "BEGIN IMMEDIATE;";
+        for (int i = 0; i < 3; i++) if (!acq_has_col("relay_source", add[i][0])) strcat(sql, add[i][1]);
+        strcat(sql, "DROP INDEX IF EXISTS acquisition_job_ready; DROP TABLE IF EXISTS acquisition_job;"
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '6');COMMIT;");
+        if (sqlite3_exec(ngdb_conn, sql, NULL, NULL, &err) != SQLITE_OK) {
+            fprintf(stderr, "storage: acquisition schema migration 5->6: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
             sqlite3_free(err);
             sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
             return false;
@@ -378,4 +413,79 @@ ng_status_t ngdb_relay_status(int64_t relay_id, int64_t now, bool connected, con
     if (error && *error) sqlite3_bind_text(st, 4, error, -1, SQLITE_STATIC);
     else sqlite3_bind_null(st, 4);
     return step_done(st);
+}
+
+/* ---- the ring (XΞS t98u) ---- */
+ng_status_t ngdb_relay_rtt(int64_t relay_id, int64_t now, int rtt_ms) {
+    sqlite3_stmt *st = ngdb_ps(PS_RELAY_RTT);
+    if (!st) return NG_E_IO;
+    sqlite3_bind_int64(st, 1, relay_id);
+    sqlite3_bind_int(st, 2, rtt_ms);
+    sqlite3_bind_int64(st, 3, now);
+    return step_done(st);
+}
+
+ng_status_t ngdb_relay_key(int64_t relay_id, const uint8_t *key) {
+    sqlite3_stmt *st = ngdb_ps(PS_RELAY_KEY);
+    if (!st) return NG_E_IO;
+    sqlite3_bind_int64(st, 1, relay_id);
+    if (key) sqlite3_bind_blob(st, 2, key, 32, SQLITE_STATIC);
+    else sqlite3_bind_null(st, 2);
+    return step_done(st);
+}
+
+int ngdb_ring_members(int64_t now, int64_t stale_s, int max, storage_ring_member_t *out) {
+    static const char sql[] =
+        "SELECT relay_id, node_key, CASE WHEN rtt_ms IS NOT NULL AND rtt_at >= ?2 THEN rtt_ms ELSE -1 END,"
+        " retry_at <= ?1, canonical_url FROM relay_source WHERE node_key IS NOT NULL"
+        " ORDER BY retry_at <= ?1 DESC, relay_id LIMIT ?3";
+    sqlite3_stmt *st = NULL;
+    if (max <= 0) return 0;
+    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_bind_int64(st, 2, now - stale_s);
+    sqlite3_bind_int(st, 3, max);
+    int n = 0;
+    while (n < max && sqlite3_step(st) == SQLITE_ROW) {
+        const void *k = sqlite3_column_blob(st, 1);
+        const char *url = (const char *) sqlite3_column_text(st, 4);
+        if (!k || sqlite3_column_bytes(st, 1) != 32 || !url || strlen(url) >= sizeof out[n].url) continue;
+        out[n].relay_id = sqlite3_column_int64(st, 0);
+        memcpy(out[n].key, k, 32);
+        out[n].rtt_ms = sqlite3_column_int(st, 2);
+        out[n].up = sqlite3_column_int(st, 3) != 0;
+        memcpy(out[n].url, url, strlen(url) + 1);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+int ngdb_probe_candidates(int64_t now, int64_t measured_before, int max, int64_t *ids, char (*urls)[256]) {
+    static const char sql[] =
+        "SELECT relay_id, canonical_url FROM relay_source"
+        " WHERE canonical_url LIKE 'wss://%' AND retry_at <= ?1 AND rtt_at < ?2"
+        " ORDER BY rtt_at, relay_id LIMIT ?3";
+    sqlite3_stmt *st = NULL;
+    if (max <= 0) return 0;
+    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_bind_int64(st, 2, measured_before);
+    sqlite3_bind_int(st, 3, max);
+    int n = 0;
+    while (n < max && sqlite3_step(st) == SQLITE_ROW) {
+        const char *url = (const char *) sqlite3_column_text(st, 1);
+        if (!url || strlen(url) >= sizeof urls[0]) continue;
+        ids[n] = sqlite3_column_int64(st, 0);
+        memcpy(urls[n], url, strlen(url) + 1);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
 }
