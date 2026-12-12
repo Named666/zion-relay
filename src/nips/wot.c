@@ -1,6 +1,6 @@
 /* wot - web of trust: who may publish, from the owner's follow graph as the
  * relay stores it (kind 3). docs/WOT.md is the spec (decisions: XΞS, t82u,
- * t85u).
+ * t85u, t87u).
  *
  * Rings, built outward: ring 0 the owner (owner = relay_pubkey) and the
  * NIP-86 admins; ring 1 whom ring 0 follows (newest kind 3), accepted
@@ -9,11 +9,13 @@
  * accepted keys follow them (0 = no check). A key is judged once, at its
  * shortest hop: rejected keys never vouch, never come back at a later
  * ring, and their lists extend nothing. One pass per ring over the lists of
- * the previous ring's accepted keys. Admission by wot_depth (0..3):
+ * the previous ring's accepted keys; it stops early when a ring adds no
+ * one. wot_depth caps the rounds, wot_vouches filters each one. Admission
+ * by wot_depth (0..6):
  *   0  ring 0, and DMs to the owner: kind 4 from ring 1, and NIP-17 gift
  *      wraps (kind 1059) addressed to the owner from anyone (their author is
  *      a throwaway key: the only way NIP-17 can reach the owner)
- *   1  + ring 1;  2 (default)  + ring 2;  3  + ring 3
+ *   N  rings 0..N (default 3)
  * Gift wraps and DMs to the owner are accepted at every depth. Exempt at
  * every depth: the owner, the relay's own key, NIP-86 admins and allowed
  * authors, NIP-43 members. Bans (ban_file, banned_pubkeys, NIP-86) are
@@ -55,13 +57,14 @@
 #define FETCH_MAX    256                /* missing lists asked for per full build */
 #define POLL_MS      250
 #define HOP_MASK     0x7f
+#define RINGS        7                  /* rings 0..6: wot_depth max (XΞS t87u) */
 #define HAS_LIST     0x80
 
 /* ---- the snapshot: open addressing on the first 8 key bytes ------------ */
 typedef struct { uint8_t k[32]; uint8_t hop; } slot_t;      /* hop = level + 1 (0 = empty), | HAS_LIST */
 typedef struct {
     slot_t *s;
-    size_t cap, n, n_hop[5], lists, missing;
+    size_t cap, n, n_hop[RINGS + 1], lists, missing;
     long long built_at;
     unsigned build_ms;
 } snap_t;
@@ -91,7 +94,7 @@ static bool snap_grow(snap_t *t) {
     return true;
 }
 
-/* Insert at hop (1..4 = level 0..3) or lower an existing entry's hop. NULL on OOM. */
+/* Insert at hop (1..7 = ring 0..6) or lower an existing entry's hop. NULL on OOM. */
 static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
     slot_t *e = snap_find(t, k);
     if (e) {
@@ -160,7 +163,7 @@ static ng_atomic_ullong c_builds, c_refused;
 static int depth(void) { return ng_cfg()->wot.depth; }
 bool wot_enforced(void) { return ng_cfg()->wot.enabled != 0; }
 
-/* Level (ring) of a key in the current snapshot: 0..3, -1 not in the graph, -2 no snapshot. */
+/* Level (ring) of a key in the current snapshot: 0..6, -1 not in the graph, -2 no snapshot. */
 static int level_of(const uint8_t k[32]) {
     pthread_rwlock_rdlock(&lock);
     int l = -2;
@@ -186,7 +189,7 @@ void wot_stats(wot_stats_t *out) {
     pthread_rwlock_rdlock(&lock);
     if (cur) {
         out->in_graph = cur->n;
-        for (int l = 0; l < 4; l++) out->level[l] = cur->n_hop[l + 1];
+        for (int l = 0; l < RINGS; l++) out->level[l] = cur->n_hop[l + 1];
         out->lists = cur->lists; out->missing = cur->missing; out->built_at = cur->built_at; out->build_ms = cur->build_ms;
         out->bytes = cur->cap * sizeof(slot_t);
     }
@@ -203,6 +206,7 @@ typedef struct {
     uint32_t need, list_no;
     bool oom;
     size_t peak_votes;
+    int last_ring;                      /* the outermost ring computed (the log stops there) */
 } build_t;
 
 static build_t *bcur;                   /* the build in progress (the scan callback has no argument) */
@@ -297,13 +301,14 @@ static snap_t *build(void) {
     bool ok = put_level0(b.t);
     bcur = &b;
     for (int lvl = 1; ok && !b.oom && lvl <= (depth() > 1 ? depth() : 1); lvl++) {   /* ring 1 always: the DM rule */
-        b.level = lvl;
+        b.level = lvl; b.last_ring = lvl;
         b.need = lvl >= 2 && vouches > 1 ? (uint32_t) vouches : 1;
         size_t n = 0;
         char **authors = keys_at(b.t, lvl, &n);         /* ring lvl - 1 (hop lvl): the vouchers */
         ok = authors && scan_lists(authors, n);
         if (authors) keys_free(authors, n);
         if (b.votes.cap * sizeof(vote_t) > b.peak_votes) b.peak_votes = b.votes.cap * sizeof(vote_t);
+        if (!b.t->n_hop[lvl + 1]) break;              /* this ring added no one: nothing further out */
     }
     free(b.votes.v);                                 /* kept across rings: who was judged where */
     bcur = NULL;
@@ -317,9 +322,12 @@ static snap_t *build(void) {
     b.t->missing = asked > b.t->lists ? asked - b.t->lists : 0;
     b.t->built_at = (long long) time(NULL);
     b.t->build_ms = (unsigned) (now_ms() - t0);
-    fprintf(stderr, "wot: depth %d, %zu in graph (ring 0: %zu, ring 1: %zu, ring 2: %zu, ring 3: %zu) from %zu lists, %zu missing; "
+    char rings[RINGS * 12] = "";
+    for (int l = 0, at = 0; l <= b.last_ring && l < RINGS && at < (int) sizeof rings; l++)
+        at += snprintf(rings + at, sizeof rings - (size_t) at, "%s%zu", l ? " " : "", b.t->n_hop[l + 1]);
+    fprintf(stderr, "wot: depth %d, %zu in graph (rings %s) from %zu lists, %zu missing; "
             "built in %u ms, snapshot %zu KiB, vote table %zu KiB\n",
-            depth(), b.t->n, b.t->n_hop[1], b.t->n_hop[2], b.t->n_hop[3], b.t->n_hop[4], b.t->lists, b.t->missing, b.t->build_ms,
+            depth(), b.t->n, rings, b.t->lists, b.t->missing, b.t->build_ms,
             b.t->cap * sizeof(slot_t) / 1024, b.peak_votes / 1024);
     return b.t;
 }

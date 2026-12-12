@@ -387,14 +387,18 @@ returns at most 500 entries. `reason` is `reported: <report type>` (the third el
 ### Write policy: precedence
 
 1. **Blocked IP** (`banned_ips` / `ban_file` / `blockip`): the WebSocket is refused, and closed by the sweep.
-2. **Banned pubkey** (`banned_pubkeys` / `ban_file` / `banpubkey`, or a public `p` tag on the latest kind 10084 of the operator or a NIP-86 admin): `blocked:`. Kind 10084 is a haven-compatible convention, not a NIP; see [docs/NIP-86.md](docs/NIP-86.md).
+2. **Banned pubkey** (`banned_pubkeys` / `ban_file`, which `banpubkey` edits, or a public `p` tag on the latest kind 10084 of the operator or a NIP-86 admin): `blocked:`. Kind 10084 is a haven-compatible convention, not a NIP; see [docs/NIP-86.md](docs/NIP-86.md).
 3. **Banned event id** (`banevent`): `blocked:`.
 4. **Disallowed kind** (`disallowkind`): `blocked:`.
 5. An **allowed event id**, a **NIP-86 admin** or the **operator** (`relay_pubkey`) skips 6 and 7.
 6. **Kind allow list**, when it is not empty: the kind must be on it (`blocked:`).
 7. **Write allow list**: active when the NIP-86 pubkey allow list is not empty, or when NIP-43
    `members_only = 1`. Writers allowed: NIP-86-allowed pubkeys, NIP-43 members, admins and the
-   operator. Join and leave requests are exempt. The error is `restricted:`.
+   operator, and (with `wot = on`) the web of trust. Join and leave requests are exempt. The error is `restricted:`.
+8. **Web of trust** (`wot = on`, the default; docs/WOT.md): the author must be within
+   `wot_depth` rings of the owner, or the event a DM / gift wrap to the owner. The owner, the
+   relay key, admins, NIP-86-allowed pubkeys and NIP-43 members are exempt. The error is
+   `restricted: this relay only accepts events from its web of trust`.
 
 Steps 2 and 3 run again on the writer just before an event is stored. This closes the race with
 an event that was admitted but still queued when the ban committed. Every check is an O(1) hash
@@ -443,7 +447,7 @@ lookup, and none takes a lock while its list is empty.
   list). Removing the last allowed kind empties the allow list and every kind is accepted again
   except explicit denials. `disallowkind` of a kind that is not on the allow list still adds it
   to the deny list.
-- **Config bans and codes** (`banned_pubkeys`, `banned_ips`, `ban_file`, `invite_codes`) are
+- **Config bans and codes** (`banned_pubkeys`, `banned_ips`, `invite_codes`, and `ip` lines of `ban_file`) are
   listed, but a method cannot remove them. The error names the file, because a restart would
   bring them back. List objects include a `source` field (`api`, `config`, or `list`) so a
   panel can tell them apart; `listclaims` stays a string array.

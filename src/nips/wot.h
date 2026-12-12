@@ -8,13 +8,13 @@
 /* wot = on (the default): only the web of trust (and the exemptions) may publish. */
 bool wot_enforced(void);
 /* The ring of a 64-hex key in the current graph: 0 the owner and NIP-86
- * admins, 1 their follows, 2..3 vouched, -1 not in it, -2 no snapshot yet. Any thread. */
+ * admins, 1 their follows, 2..6 vouched, -1 not in it, -2 no snapshot yet. Any thread. */
 int wot_level(const char *pk);
 /* wot = on and the key's level is within wot_depth. */
 bool wot_trusted(const char *pk);
 
 typedef struct {
-    size_t in_graph, level[4], lists, missing, bytes;
+    size_t in_graph, level[7], lists, missing, bytes;
     long long built_at;
     unsigned build_ms;
     unsigned long long builds, refused;

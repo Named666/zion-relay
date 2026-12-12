@@ -326,13 +326,14 @@ static void test_duration_and_verified(void) {
     {
         ng_config_t d;
         ng_config_defaults(&d);
-        CHECK(d.wot.enabled == 1 && d.wot.depth == 2 && d.wot.vouches == 3 && d.wot.refresh_interval == 3600);
+        CHECK(d.wot.enabled == 1 && d.wot.depth == 3 && d.wot.vouches == 2 && d.wot.refresh_interval == 3600);
         CHECK(!strcmp(d.policy.ban_file, "bans.txt"));
         CHECK(ng_config_set(&d, "wot", "off") == NG_OK && d.wot.enabled == 0);
         CHECK(ng_config_set(&d, "wot", "maybe") == NG_E_INVALID && d.wot.enabled == 0);
         CHECK(ng_config_set(&d, "wot", "on") == NG_OK && d.wot.enabled == 1);
         CHECK(ng_config_set(&d, "wot_depth", "0") == NG_OK && d.wot.depth == 0);
-        CHECK(ng_config_set(&d, "wot_depth", "4") == NG_E_RANGE && d.wot.depth == 0);
+        CHECK(ng_config_set(&d, "wot_depth", "6") == NG_OK && d.wot.depth == 6);   /* 7..: main refuses (t87u) */
+        CHECK(ng_config_set(&d, "wot_depth", "0") == NG_OK && d.wot.depth == 0);
         CHECK(ng_config_set(&d, "wot_vouches", "0") == NG_OK && d.wot.vouches == 0);
         CHECK(ng_config_set(&d, "wot_minimum_followers", "5") == NG_OK && d.wot.vouches == 5);
         CHECK(ng_config_set(&d, "wot_refresh_interval", "24h") == NG_OK && d.wot.refresh_interval == 86400);

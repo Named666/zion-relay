@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Web of trust (src/nips/wot.c, docs/WOT.md; decisions XΞS t82u, t85u) and the
 ban file, against local relays only. Sections:
-A defaults (wot on, depth 2, 3 vouches): owner, follows, vouched level 2,
+A wot on, depth 2, 3 vouches (the defaults are 3 / 2, XΞS t87u, checked in D): owner, follows, vouched level 2,
   one vote per list, refresh after a follow-list change, DMs to the owner,
   NIP-11
 B bans: NIP-86 banpubkey/unbanpubkey edit ban_file (npub per line), a hand
@@ -12,7 +12,8 @@ C depth 0 (owner, admins, DMs), depth 1, vouches 0, depth 3 rings (judged once,
   live SIGUSR2 handover (the snapshot is rebuilt before serving)
 D configuration: owner as npub, wot on without an owner refuses to start
   (also --check-config), bad values
-E a large graph (NG_WOT_BIG=0 skips it): build time and memory"""
+E a large graph (NG_WOT_BIG=0 skips it): build time and memory
+F depth 6 (XΞS t87u): a chain of rings, hop 7 refused; the early stop"""
 import base64, hashlib, json, os, re, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import BIN, Key, WS, Relay, check, npub, summary, until
@@ -26,13 +27,20 @@ def rejected(m): return bool(m) and m[0] == "OK" and m[2] is False
 def follows(key, *pks, ca=None):
     return key.ev("", 3, [["p", p] for p in pks], ca=ca)
 
-BUILD_RE = (r"wot: depth (\d+), (\d+) in graph \(ring 0: \d+, ring 1: (\d+), ring 2: (\d+), ring 3: (\d+)\) from (\d+) lists, (\d+) missing; "
+BUILD_RE = (r"wot: depth (\d+), (\d+) in graph \(rings ([\d ]+)\) from (\d+) lists, (\d+) missing; "
             r"built in (\d+) ms, snapshot (\d+) KiB, vote table (\d+) KiB")
 def builds(r): return len(re.findall(BUILD_RE, r.logtext()))
+def rings(r):
+    """Ring sizes of the newest build line, up to the outermost ring computed (it stops at an empty one)."""
+    m = re.findall(BUILD_RE, r.logtext())
+    return [int(x) for x in m[-1][2].split()] if m else None
 def last_build(r):
     """(depth, in_graph, l1, l2, l3, lists, missing, ms, snap_kib, vote_kib) of the newest build line."""
     m = re.findall(BUILD_RE, r.logtext())
-    return tuple(int(x) for x in m[-1]) if m else None
+    if not m: return None
+    d, n, rs, *rest = m[-1]
+    rs = [int(x) for x in rs.split()] + [0] * 4
+    return (int(d), int(n), rs[1], rs[2], rs[3]) + tuple(int(x) for x in rest)
 
 def wait_build(r, pred, secs=20):
     until(lambda: (lambda b: b is not None and pred(*b))(last_build(r)), secs)
@@ -60,7 +68,7 @@ X, Y, Z, W2 = Key(), Key(), Key(), Key()
 
 def wot(extra=""):
     """A relay with the web of trust on and its defaults; owner O."""
-    return Relay("wot = on\nowner = %s\n%s" % (npub(O.pk), extra))
+    return Relay("wot = on\nowner = %s\nwot_depth = 2\nwot_vouches = 3\n%s" % (npub(O.pk), extra))   # sections A-C: depth 2, 3 vouches
 
 def bans_text(r):
     try: return open(os.path.join(r.dir, "bans.txt")).read()
@@ -70,7 +78,7 @@ def main():
     # ---- A: defaults -----------------------------------------------------
     r = wot("nip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     lt = r.logtext()
-    check("A defaults: depth 2, ring 0 = owner + admin; the first build precedes serving", "wot: depth 2, 2 in graph (ring 0: 2," in lt and lt.find("wot: depth 2") < lt.find("listening on :"))
+    check("A defaults: depth 2, ring 0 = owner + admin; the first build precedes serving", "wot: depth 2, 2 in graph (rings 2 0)" in lt and lt.find("wot: depth 2") < lt.find("listening on :"))
     w = WS(r.port)
     check("A unknown author refused (restricted:)", refused(w.publish(Z.ev("hi"))))
     check("A the owner publishes", ok(w.publish(O.ev("owner note"))))
@@ -214,7 +222,21 @@ def main():
     open(conf, "w").write("relay_name = x\n")
     p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
     check("D --check-config fails without an owner (the default wot = on)", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
-    for bad in ("wot_depth = 4", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
+    r = Relay("wot = on\nowner = %s\n" % npub(O.pk))
+    check("D defaults (XΞS t87u): depth 3", "wot: depth 3," in r.logtext(), r.logtext()[-300:])
+    w = WS(r.port)
+    w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok); w.publish(follows(B, X.pk))
+    check("D defaults: 2 vouches admit ring 2", ok(pub_until(w, lambda: X.ev("2 vouches"), ok)))
+    w.close(); r.stop()
+    try:
+        Relay("wot = on\nowner = %s\nwot_depth = 7\n" % O.pk)
+        check("D wot_depth = 7 refused with the maximum named", False)
+    except RuntimeError as e:
+        check("D wot_depth = 7 refused with the maximum named", "the maximum is 6" in str(e), str(e)[-300:])
+    open(conf, "w").write("wot = off\nwot_depth = 9\n")
+    p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
+    check("D --check-config refuses wot_depth = 9", p.returncode != 0 and "the maximum is 6" in p.stderr, p.stderr[-300:])
+    for bad in ("wot_depth = -1", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
         try:
             Relay("wot = on\nowner = %s\n%s\n" % (O.pk, bad))
             check("D rejects " + bad, False)
@@ -226,6 +248,27 @@ def main():
     head, body = r.http("/", {"Accept": "application/nostr+json"})
     check("D wot = off: NIP-11 restricted_writes false", json.loads(body).get("limitation", {}).get("restricted_writes") is False)
     check("D wot = off: no wot log line", "wot:" not in r.logtext())
+    w.close(); r.stop()
+
+    # ---- F: depth 6 (XΞS t87u) and the early stop -------------------------
+    # two keys per ring, each followed by both keys of the ring before: 2 vouches each
+    r = Relay("wot = on\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
+    w = WS(r.port)
+    ring = [[Key(), Key()] for _ in range(8)]                         # ring[1..7]; ring[0] unused
+    w.publish(follows(O, *(k.pk for k in ring[1])))
+    for n in range(1, 7):
+        for k in ring[n]:
+            pub_until(w, lambda k=k, n=n: follows(k, *(x.pk for x in ring[n + 1])), ok)
+    check("F ring 6 publishes at depth 6", ok(pub_until(w, lambda: ring[6][0].ev("ring 6"), ok)))
+    check("F hop 7 is refused at depth 6", refused(w.publish(ring[7][0].ev("hop 7"))))
+    until(lambda: rings(r) == [1, 2, 2, 2, 2, 2, 2], 20)
+    check("F rings 0..6 = 1 2 2 2 2 2 2", rings(r) == [1, 2, 2, 2, 2, 2, 2], str(rings(r)))
+    w.close(); r.stop()
+    r = Relay("wot = on\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
+    w = WS(r.port)
+    w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok)   # ring 2: X has 1 vouch, rejected
+    until(lambda: rings(r) == [1, 2, 0], 20)
+    check("F a ring that adds no one stops the build (log ends at ring 2, not 6)", rings(r) == [1, 2, 0], str(rings(r)))
     w.close(); r.stop()
 
     # ---- E: a large graph -------------------------------------------------

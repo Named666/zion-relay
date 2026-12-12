@@ -118,8 +118,8 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->verified.verify_update_frequency = 86400;
     cfg->verified.max_consecutive_failures = 20;
     cfg->wot.enabled = 1;                                   /* XΞS (t82u): never an open relay by accident */
-    cfg->wot.depth = 2;
-    cfg->wot.vouches = 3;                                   /* haven .env.example WOT_MINIMUM_FOLLOWERS */
+    cfg->wot.depth = 3;                                     /* XΞS t87u */
+    cfg->wot.vouches = 2;                                   /* XΞS t87u */
     cfg->wot.refresh_interval = 3600;
     limits_defaults(&cfg->limits);
     info_defaults(&cfg->info);
@@ -577,7 +577,7 @@ static const cfg_key_t keys[] = {
     { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
     { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
     { "wot",                K_ONOFF,   0, 0,                           F(wot.enabled) },
-    { "wot_depth",          K_INT,     0, 3,                           F(wot.depth) },
+    { "wot_depth",          K_INT,     0, 1000,                           F(wot.depth) },
     { "wot_vouches",        K_INT,     0, 1000000,                     F(wot.vouches) },
     { "wot_minimum_followers", K_INT,  0, 1000000,                     F(wot.vouches) },     /* haven's name */
     { "wot_refresh_interval", K_DUR,   60, 30 * 86400,                 F(wot.refresh_interval) },

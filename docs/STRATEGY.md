@@ -10,7 +10,10 @@ estimate, with how it was made; **[S]** speculation or judgement.
 
 **Owner decisions of 2026-12-05 (t74u), applied below; the analysis is kept:**
 - **Web of trust is now in scope** and no longer just "not a wedge": see
-  docs/WOT.md (a specification, nothing built yet).
+  docs/WOT.md. **Built (branch trust1, 2026-12-12, XΞS t82u-t87u):** on by
+  default, one owner key, rings 0..6 (default 3) with a vouch threshold
+  (default 2), DMs and NIP-17 gift wraps to the owner always accepted, one
+  `ban_file` of npubs; haven / wot-relay keys map one to one (WOT.md 7).
 - **Push mirroring (strfry stream and router, haven blastr) is REQUIRED.**
 - **DEFERRED:** strfry-style write-policy plugins ("we may want to handle this
   differently") and the nostream migration work (a note to track).
@@ -133,7 +136,7 @@ already unhappy. In order:
 
 ### Not a wedge (now): the khatru family (~27%)
 
-- **Update 2026-12-05 (owner decision; docs/WOT.md):** web of trust is no longer just "not a wedge". [F] On 2026-12-05 the GitHub API shows both haven and wot-relay **archived** (last pushes 2026-11-14), yet they run on 215 and 26 relays; WoT-flavoured software (haven, pyramid, wot-relay, chronicle) is 336 of 1,676 relays (20.0%). A WoT mode is therefore a way to give 241 unmaintained relays a maintained home, and a spam answer for everyone else. The specification is docs/WOT.md; it is a proposal, nothing is built.
+- **Update 2026-12-05 (owner decision; docs/WOT.md):** web of trust is no longer just "not a wedge". [F] On 2026-12-05 the GitHub API shows both haven and wot-relay **archived** (last pushes 2026-11-14), yet they run on 215 and 26 relays; WoT-flavoured software (haven, pyramid, wot-relay, chronicle) is 336 of 1,676 relays (20.0%). A WoT mode is therefore a way to give 241 unmaintained relays a maintained home, and a spam answer for everyone else. The specification is docs/WOT.md; it is built (2026-12-12, see above).
 
 - [F] haven and wot-relay are applications with their own product: a personal outbox/inbox relay, WoT filtering and Blossom. Their operators chose the product, not the storage.
 - [S] Replacing khatru would mean rebuilding haven. The cheaper path is to be the best upstream for them:

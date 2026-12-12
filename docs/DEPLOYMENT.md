@@ -26,12 +26,13 @@ commented out at its default. For a public relay set at least:
 
 | key | why |
 |---|---|
+| `owner = npub1...` (or `wot = off`) | the web of trust is on by default and the relay refuses to start without an owner: "set owner = <npub> or wot = off" (docs/WOT.md) |
 | `relay_url = wss://relay.example.com` | the public URL; NIP-42 AUTH and NIP-62 vanish compare against it (the relay warns at startup when unset) |
 | `trusted_proxies = 127.0.0.1,::1` | take the client address from the proxy's X-Forwarded-For (rate limits, bans, logs) |
 | `db_max_mb` | optional cap on the database; when reached, publishes get `OK false "error: storage full"` and reads keep working |
 | `rate_*`, `banned_*`, `min_pow_difficulty` | abuse controls (off / permissive by default) |
 
-Defaults that matter: `db_sync = full` (a publish is OK'd only after its
+Defaults that matter: `wot = on` with `wot_depth = 3`, `wot_vouches = 2` (only the owner's follow graph, as stored here, may publish; the outer rings need kind 3 lists, so pull them with `acquire = 1` or a mirror line; banned keys live in `ban_file = bans.txt`, one npub per line, which NIP-86 `banpubkey` edits), `db_sync = full` (a publish is OK'd only after its
 commit is durable), `nip42 = 1` (lazy AUTH: challenged when a request needs
 it, as strfry / khatru do), `sync_enabled = 0` (NIP-77 off), `acquire = 0`
 and `acquire_repair_secs = 0` (no upstream connections), `projections = 0`.
@@ -495,7 +496,7 @@ podman exec relay nostrogotho --db /data/relay.sqlite --backup /data/copy.sqlite
 The image is built with `-march=x86-64-v2` so it runs on any recent
 x86-64 host; for a host-tuned binary pass
 `--build-arg NG_OPT="-O3 -march=native -flto=auto"`. Mount your own
-config over `/etc/nostrogotho.conf` (set `relay_url`). Not built by the
+config over `/etc/nostrogotho.conf` (set `relay_url`, and `owner` or `wot = off`: the shipped config leaves `owner` unset, so the container exits with "set owner = <npub> or wot = off" until you do). Not built by the
 gate.
 
 Plain `ws://` is refused to non-loopback peers, and inside a container a
