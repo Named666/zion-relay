@@ -1,6 +1,6 @@
 # Nostrogotho — Unified Nostr Relay, Cache, Discovery and Distributed Database
 
-**Status:** Proposed design; not implemented
+**Status:** Design proposal (2026-11-18). Phases A-D are built (as-built map: docs/ARCHITECTURE.md); Phase E, the NIP-666 Chord/DSHT federation (docs/CHORD-DSHT.html), is not: only the keyspace primitives in src/util/ring.c exist
 **Target:** `Named666/nostrogotho`, branch `usockets`
 **Protocol proposal:** NIP-666 (proposed, not an accepted NIP)
 **Implementation:** C99, uSockets, existing SQLite backend and NIP plugins

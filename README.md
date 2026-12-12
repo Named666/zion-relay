@@ -1,7 +1,7 @@
 # nostrogotho
 
 `nostrogotho` is a C99 Nostr relay with SQLite persistence. It uses its own
-in-tree multithreaded WebSocket server, ngws (`src/ngws`, pure C on vendored
+in-tree multithreaded WebSocket server, ngws (`src/net/ngws`, pure C on vendored
 uSockets, epoll, TLS 1.2 on vendored BearSSL; nginx is optional), and bundled libsecp256k1 for
 Schnorr signature verification. The build targets Linux with GCC. See
 [BENCHMARKS.md](BENCHMARKS.md).
@@ -12,7 +12,7 @@ Schnorr signature verification. The build targets Linux with GCC. See
 nostrogotho/
 ├── nob.c, nob.h, src_build/   Build driver (nob): nob_linux.c builds the relay,
 │                              nob_win.c builds only the portable TLS library
-├── nostrogotho.conf           Example runtime config (all keys, defaults)
+├── nostrogotho.conf           Example runtime config (every key, commented)
 ├── src/                       First-party C (gnu99), one directory per layer:
 │   ├── util/                  data model, JSON, crypto, config, platform adapters
 │   ├── net/                   WebSocket server ngws (on uSockets), RFC 6455, TLS client
@@ -23,8 +23,7 @@ nostrogotho/
 │   └── nips/                  one plugin per NIP (nip_plugin.h)
 ├── tests/                     C unit tests (test_*.c) and protocol suites (test_*.py)
 ├── tools/                     test tiers, work loop, benchmarks (tools/bench)
-├── docs/                      ARCHITECTURE.md (as built), DEPLOYMENT.md,
-│                              QUERY-RESEARCH.md, PERF-REFACTOR.md, ...
+├── docs/                      Markdown docs and the GitHub Pages site (index.html)
 └── thirdparty/                Vendored: SQLite, secp256k1, uSockets, BearSSL
                                (patches listed in thirdparty/VENDOR.md)
 ```
@@ -69,8 +68,8 @@ start and hot-reloaded when `config_reload = 1`; unknown keys fail at startup.
 
 NIP-11 `supported_nips` is generated from one table in the code
 (`src/nips/nip_registry.c`): with the default config it is 1, 2, 9, 11, 12,
-13, 16, 17, 20, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. NIP-29 is added with a
-relay key, NIP-43 with `nip43 = 1`, NIP-77 with `sync_enabled = 1`, NIP-86
+13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91 (29 because the relay
+key is always there: `nsec.key` is generated beside the config). NIP-43 with `nip43 = 1`, NIP-77 with `sync_enabled = 1`, NIP-86
 while its API is active; NIP-50 drops out with `search = 0` and 17 / 42 / 59
 with `nip42 = 0`. NIP-91 AND filters (`"&t": [...]`) follow open PR #2252.
 NIPs 03, 15, 22 and 28 are handled (their events are stored and
@@ -87,7 +86,7 @@ NIP-26 delegation is not supported (deprecated).
 ## Limits And Operations
 
 Defaults (all configurable in `nostrogotho.conf`): 5 MiB WebSocket message,
-512 KiB event, 256 KiB content, 5000 tags, 100 subscriptions per connection,
+512 KiB event, 256 KiB content, 5000 tags, 200 subscriptions per connection,
 20 filters per REQ, 500 events per filter (`max_limit` / `default_limit`).
 Storage is one SQLite database in WAL mode with one writer thread
 (`synchronous=FULL` by default; OK is sent only after the commit) and one
@@ -108,26 +107,57 @@ start from [docs/creating_nip_plugin.md](docs/creating_nip_plugin.md).
 Architecture, threads and the shortcuts with their tests:
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Trust, DMs and acquisition
+
+With the default `wot = on` the relay needs an `owner` (npub or hex) and accepts
+events only from the owner's web of trust: whom the owner follows, and keys
+followed by at least `wot_vouches` (2) trusted keys out to `wot_depth` (3)
+hops. Banned keys (`ban_file = bans.txt`, NIP-86) always lose. DMs are NIP-17
+gift wraps from a NIP-42 authenticated sender whom the recipient follows, served
+only to the participants; kind 4 is off (`allow_kind4 = 0`). With wot on, the
+relay also acquires: it fetches the missing follow lists, then the trusted
+authors' events from `acquire_relays`, `acquire_history_secs` back (7 days, 0 =
+all time), resuming per author after a restart. Details:
+[docs/WOT.md](docs/WOT.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+sections 9-10, decisions in
+[docs/RELEASE-NOTES-trust.md](docs/RELEASE-NOTES-trust.md).
+
 ## Roadmap
 
-Done since the first roadmap: NIP-50 full-text search (FTS5), rate limits and
+Done since the first roadmap: web of trust, DM rules and trust-first
+acquisition (above), NIP-50 full-text search (FTS5), rate limits and
 connection/backpressure quotas, metrics, backups, migrations, NIP-29, NIP-43,
 NIP-70, NIP-77 (opt-in), NIP-86 management API (all 32 methods; `nip86 =
 auto` by default when an admin and a URL are set, or `off`; see
 NOSTR_COMPATABILITY.md). Open: the Chord/DSHT federation phase (Phase E). See docs/ARCHITECTURE.md and
 docs/QUERY-RESEARCH.md for the measured design and future work.
 
-## Development
+## Documentation
+
+The docs site is [docs/index.html](docs/index.html) (GitHub Pages from `docs/`):
+walkthrough, specification, configuration reference, architecture and the
+Chord-DSHT proposal. The Markdown sources:
 
 | Guide | Use it for |
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
-| [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Proposed federation profile, routing walkthrough, runnable placement vectors and pilot release gates. Download and open in a browser. |
+| [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Proposed federation profile (Phase E, not built), routing walkthrough, placement vectors and pilot gates. |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
+| [docs/WOT.md](docs/WOT.md), [docs/RELEASE-NOTES-trust.md](docs/RELEASE-NOTES-trust.md) | Web of trust, DMs, acquisition: the rules and the decisions. |
+| [docs/TLS.md](docs/TLS.md) | The built-in TLS server and client. |
+| [NIPS.md](NIPS.md), [NOSTR_COMPATABILITY.md](NOSTR_COMPATABILITY.md) | NIP table (generated) and per-NIP notes. |
 | [docs/NIP-86.md](docs/NIP-86.md) | NIP-86 operator how-to: config, nginx, WatchTower, Norma. |
 | [PLATFORM.md](PLATFORM.md) | The C / OS contract the code is written against. |
 | [BENCHMARKS.md](BENCHMARKS.md), [SCALING.md](SCALING.md) | Measured performance. |
+
+Design records and measurements (dated, kept for their reasoning):
+docs/ARCHITECTURE-1.md (the original design proposal), docs/IMPLEMENTATION-SPEC.md,
+docs/PERF-REFACTOR.md, docs/FAIRNESS.md, docs/QUERY-RESEARCH.md,
+docs/NIP77-LIVE.md, docs/ACQUIRE-TLS-PROXY.md, docs/STRATEGY.md,
+docs/COMPETITIVE-GAPS.md.
+
+## Development
 
 Before a change: `tools/test_fast.sh`; before a push: `tools/test_full.sh`
 (adds clang strict, cppcheck, ASan/UBSan and TSan tiers). `tools/loop.sh`

@@ -1,7 +1,7 @@
 # Release notes: trust (branch trust1)
 
 This release adds the web of trust (WoT) write policy, a direct-message rule,
-and trust-first acquisition. It covers XΞS's instructions t74u through t92u.
+and trust-first acquisition. It covers XΞS's instructions t74u through t96u.
 Every choice below lists the decision, who made it, the reasoning, what the
 reference implementations do, the trade-offs, and the known limitations.
 
@@ -10,7 +10,8 @@ e96f967 and khatru 9f99b98 for the relay core, and bitvora haven 59ded4d and
 wot-relay 8d86e3e for WoT and the DM inbox (XΞS t89u: "Compare to the
 official reference implementation always."). The WoT design itself, with its
 rings, vouches, ban file and migration, is in docs/WOT.md. This file covers
-what t92u changed and why.
+what t92u-t96u changed and why; the as-built summary is docs/ARCHITECTURE.md
+sections 8-10.
 
 ## 0. Summary of defaults
 

@@ -38,10 +38,12 @@ output and posts it to the I/O loop that owns the socket.
 |---|---|
 | `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: 2 x workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
 | `projector` | follow graph and interest tables |
-| `acquire` | pulls from upstream relays; pushes to mirror upstreams (section 7) |
-| `segment` | bulk import |
+| `acquire` | pulls from upstream relays (section 9); pushes to mirror upstreams (section 7) |
+| `segment` | bulk import (`--segment-import`, JSONL `--import`) |
 | memidx snapshot | writes the memidx snapshot |
 | WAL checkpoint | checkpoints the WAL |
+| `wot` builder | rebuilds the web-of-trust snapshot (section 10) and asks acquire for missing follow lists |
+| nip05 verifier | NIP-05 checks for `verified_users_mode` (off by default) |
 | config watcher in `main` | hot config reload, and the SIGUSR2 restart handover (§5.1) |
 
 ## 2. Modules
@@ -82,7 +84,7 @@ build.
 | dedupe | in-flight event-id claim set (one EVENT id processed at a time) | global hash set + mutex | id → claimed? |
 | ratelimit | per-IP / per-pubkey token buckets, bans (config lists + `ban_file`, hash-indexed; atomic file edits for NIP-86), published state | `rl_state_t` (published), bucket tables | key → allow? |
 | keyset | hash set of 32-byte keys with string values (linear probing, backward-shift delete) | caller-owned table | key → value |
-| ring | binary event segment format (records, CRC) | – | events ↔ segment bytes |
+| ring | NIP-666 keyspace: 256-bit compare / intervals, node tokens, tag keys, Chord successor / predecessor, virtual shards. The relay uses only `vshard_range` (segment export, segment.c:134, 248); the rest is Phase E scaffolding tested by tests/test_ring.c | caller-owned `ring_t` | key → shard / owner |
 | pushq | the in-flight window of one push upstream: seq order, settled cursor, retries (pure bookkeeping) | caller-owned ring | sent / answers → cursor |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
 | **net** (`src/net`) | | | |
@@ -382,3 +384,113 @@ upstream: real-time, SIGKILL resume, upstream down/up, OK false variants,
 filters, protected, loops, AUTH, 20k backlog, seq reuse, pull, config errors),
 tests/test_pushq.c, tests/test_config_parse.c.
 
+
+## 8. Storage
+
+One SQLite file in WAL mode, `synchronous=FULL` by default (`db_sync`),
+page size 2048, foreign keys on (storage_sqlite.c:784-793). One writer
+connection (ngb_writer.c) and one read connection per worker / query thread.
+A `flock` on the database keeps it to one relay process (storage_sqlite.c:729-736).
+
+| table | file:line | holds |
+|---|---|---|
+| `event` (seq = rowid, binary id/pubkey/sig) + ididx, pubkindtimeidx, timeidx, kindtimeidx | storage_sqlite.c:806-826 | every stored event; seq is the commit order (push cursors, history/live watermark) |
+| `tag`, `tag_overflow` | storage_sqlite.c:441, 454 | single-letter tag index (`tag_index*` keys) |
+| `event_fts` (FTS5) | storage_sqlite.c:391 | NIP-50 search, fed after OK |
+| `event_expiry` | storage_sqlite.c:846 | NIP-40 due times |
+| `deleted_event`, `vanished` | storage_sqlite.c:830, 841 | NIP-09 tombstones, NIP-62 vanish horizon |
+| `mgmt` | storage_sqlite.c:838 | NIP-86 lists (bans, allows, roles, NIP-11 overrides) |
+| `meta` | storage_sqlite.c:828 | settings the indexes were built with, `acq_schema` |
+| `relay_source`, `author_relay`, `event_source` | storage_acquire.c:25, 41, 54 | upstreams (health, backoff), NIP-65 / hint evidence, provenance |
+| `fetch_cursor` | storage_acquire.c:61 | firehose stream cursors (live since, backfill window) |
+| `author_mark` (t, lo, ghi, glo) | storage_acquire.c:77 | per (upstream, author) fetch progress, section 9 |
+| `projection_outbox`, `projection_checkpoint` | storage_acquire.c:98, 104 | projector change log and progress |
+| `follow_edge`, `event_ref` + triggers | storage_project.c:44-65 | follow graph and references (`projections = 1`) |
+
+Acquisition schema version 5 (`meta.acq_schema`, storage_acquire.c:20): 2 added
+`relay_source.retry_at`, 3 `author_mark`, 4 `author_mark.lo`, 5 `ghi`/`glo`.
+Each step is one transaction and idempotent; a newer database than the binary
+is refused. `acquisition_job` (storage_acquire.c:86) is created but unused.
+
+## 9. Acquisition (acquire.c)
+
+One thread (acquire.c:2229) holds every outbound session: acquisition upstreams
+(`acquire_relays`, at most `acquire_max_connections`, default 8), relays
+hinted by authors' NIP-65 lists (`acquire_hinted_relays`) and mirror lines
+(section 7). It never blocks the writer: received events go through the normal
+pipeline (verify, plugins, WoT, writer) and its own bookkeeping is queued to the
+writer as jobs that run inside a batch (`int_run`, acquire.c:698).
+
+**On by default with wot.** `acquire` is 1 when `wot = on` and no `acquire` line
+is set (t91u). What is fetched, in order (docs/RELEASE-NOTES-trust.md 2):
+1. Trust first: after each WoT build, the missing kind 3 lists (owner, then ring 1,
+   ...) and kinds 0 / 10002, by author (wot.c `fetch_missing`, at most once per
+   author per 10 minutes).
+2. Interest: the accepted keys, nearest ring first, become the authors of
+   interest; their `acquire_filter` kinds are fetched by author, routed by NIP-65
+   where known.
+3. Firehose (`acquire_firehose = 1`, default 0): the broad filter, live and backfill.
+4. Fetch on miss (`acquire_fetch_misses = 1`): ids / authors a local REQ did
+   not find, 100 per REQ, 15 s timeout, each asked at most once per 10 minutes
+   (acquire.c:57-62).
+5. NIP-77 repair (`acquire_repair_secs > 0`): negentropy over a time window
+   against a NIP-77 upstream, then fetch of the missing ids (`r_start`, acquire.c:359).
+
+**Limits per upstream** (XΞS t95u, strfry's defaults when NIP-11 is silent,
+acquire.c:47-53):
+- REQs at once: its NIP-11 `max_subscriptions` or what a "too many" CLOSED
+  showed, else 200; `acquire_max_subs_per_relay` is an optional lower cap
+  (`sub_budget`, acquire.c:600).
+- Authors per REQ: `acquire_authors_per_req` (500), fitted to its
+  `max_message_length` (else 131072 bytes) at 67 bytes an author (`sess_per`, acquire.c:818).
+- Events per page: `acquire_backfill_limit` (500), clamped by its `max_limit`.
+- When the author chunks exceed the REQ slots, chunks rotate: one REQ start per
+  second (haven's pause), each chunk polled in turn.
+- Output: `acquire_max_bytes_per_sec`, `acquire_queue_max`; reconnect backoff
+  `acquire_reconnect_min_ms`..`acquire_reconnect_max_ms`.
+
+**History.** `acquire_history_secs` (default 7 days, 0 = all time) is the one
+acquisition window; `acquire_backfill_lookback_secs` and
+`acquire_targeted_lookback_secs` are deprecated aliases that warn.
+
+**Per-author progress** (`author_mark`, one row per upstream and author):
+everything that upstream had for the times `(lo, t]` is stored.
+- Forward: a chunk's live REQ asks `since = t` (minus `acquire_cursor_overlap_secs`).
+- Backfill: the next page asks `until = lo`; the history is complete once
+  `lo <= now - acquire_history_secs` (or 0). A history widened later walks on from
+  the old floor.
+- Gap after downtime: when `now - t` needs paging, `ghi`/`glo` hold the gap's
+  top and its own cursor; `t` rises to the top only when the gap is walked.
+- Each page's marks are written by the writer after that page's events are
+  committed (in-flight = 0), so a kill resumes at the last stored page and never
+  restarts from the newest events (XΞS t96u). Equal timestamps: after a full page the next page
+  asks `until` = the page's oldest second (`until - 1` when the whole page was
+  one second; acquire.c:1023-1036), so no second is skipped (events beyond `limit` in one second stay unreachable, as
+  with every NIP-01 pager).
+- A newly trusted author starts with no mark and is read back to the floor.
+
+Tests: tests/test_acquire_resume.py (kill mid-backfill, mid-gap, equal
+timestamps, widened history), tests/test_wot_fetch.py, tests/test_acquire_limits.py,
+tests/test_acquire_targeted.py, tests/test_acquire_repair.py, tests/test_storage_acquire.c.
+
+## 10. Trust, DMs and bans (summary)
+
+Specification: docs/WOT.md; decisions and references: docs/RELEASE-NOTES-trust.md.
+- **Rings** (wot.c:1-44): ring 0 = owner (`owner` / `relay_pubkey`) and NIP-86
+  admins; ring 1 = whom ring 0 follows (newest stored kind 3); ring N ≥ 2 = keys
+  first reached at hop N, accepted when at least `wot_vouches` (2) accepted keys
+  follow them. `wot_depth` 0..6 (default 3; > 6 refused at start, main.c:216).
+  A key is judged once, at its shortest hop.
+- **Snapshot**: an immutable hash table swapped under a read lock; admission is one
+  O(1) probe. Rebuilt on a relevant kind 3 / 5 / 62, at most every
+  max(1 s, 10 × last build), and every `wot_refresh_interval` (1 h). The relay
+  does not serve until the first build is done.
+- **Exempt**: owner, relay key, NIP-86 admins and allowed keys, NIP-43 members.
+- **Bans always win**: `ban_file` (bans.txt, one npub per line, NIP-86
+  `banpubkey` edits it), `banned_pubkeys`, NIP-86 lists.
+- **DMs** (nip17.c): kinds 1059 / 21059 are accepted only from a NIP-42
+  authenticated sender whom every `p` recipient follows (stored kind 3), more than
+  one recipient only from a WoT-trusted sender, at every depth and with wot off;
+  kinds 13 / 14 refused (they travel inside a wrap); kind 4 refused unless
+  `allow_kind4 = 1`. Reads of 4 / 1059 / 21059 are served only to an
+  authenticated participant (`nip17_can_deliver`, nip17.c:26).

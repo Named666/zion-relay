@@ -16,19 +16,28 @@ NG_SAN=address,undefined ./nob      # build/main_address,undefined (or NG_SAN=th
 
 ## Start Locally
 
+The default policy is the web of trust (`wot = on`), which needs the relay's
+owner; without one the relay refuses to start. Name yourself, or turn it off:
+
 ```sh
+echo 'owner = npub1...' >> nostrogotho.conf      # or: echo 'wot = off' >> nostrogotho.conf
 ./build/main --port 7447 --db ./relay.sqlite --config ./nostrogotho.conf
 curl -H "Accept: application/nostr+json" http://localhost:7447/   # NIP-11
 ```
 
 `--port 0` binds any free port and prints it in the startup line
 (`listening on :N`). Every runtime setting is a key in `nostrogotho.conf`
-(the shipped file lists them with their defaults).
+(the shipped file lists and explains them). The relay key is generated as
+`nsec.key` beside the config unless `relay_self` is set: the shipped file's last
+line sets `relay_self` to the maintainer's relay key, so delete that line on a
+new install or the start fails with `nsec.key: No such file or directory`. Plain `ws://` is
+served to loopback only; other clients get `426` until TLS is configured.
 
 ## Public Deployment
 
-Terminate TLS in nginx (or another proxy) and set `relay_url` to the public
-`wss://` URL (NIP-42 and NIP-62 check it). Keep the database on persistent
+Set `tls_cert_file` and `tls_key_file` (the relay serves `wss://` itself on
+BearSSL) or terminate TLS in nginx, and set `relay_url` to the public `wss://`
+URL (NIP-42 and NIP-62 check it). Keep the database on persistent
 storage and back it up online with `./build/main --db … --backup file`. The
 full guide (systemd, nginx, health, reload, upgrades, export/import) is
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).

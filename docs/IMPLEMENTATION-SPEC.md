@@ -6,6 +6,12 @@
 
 **Companion:** `ARCHITECTURE.md` (2026-11-21). This specification governs the standalone implementation preceding NIP-666 Chord/Coral DSHT. It is a proposed replacement or supplement to repository implementation guidance, not a claim that the changes exist. Repository files are not changed by this document.
 
+**Status (reviewed 2026-11-28, updated 2026-12-12):** M0-M6 done (M3 NIP-77 opt-in), M7 partial
+(docs/DEPLOYMENT.md verified; no full comparison against strfry / nostr-rs-relay / khatru run). Since then:
+NIP-86 (all 32 methods), the web of trust, DM rules and trust-first acquisition (docs/RELEASE-NOTES-trust.md).
+Phase E (NIP-666 Chord/DSHT) is deferred. The as-built map is docs/ARCHITECTURE.md. The per-item review
+(docs/SPEC-REVIEW.md, docs/SPEC-MAPPING.md) is in git history before 2026-12-12.
+
 ## 1. Objective and scope
 
 Deliver a production-grade standard Nostr relay that independently provides useful storage, search, policy, synchronization and optional demand-driven acquisition. Maintain one executable, one ingestion path, one local event model and ordinary NIP-01 client compatibility. Every feature must work without other Nostrogotho instances. Distribution is a subsequent extension, not a dependency.

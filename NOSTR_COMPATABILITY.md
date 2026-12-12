@@ -128,7 +128,7 @@ once. Empty string fields are omitted (11.md: "Any field may be omitted").
 | `version` | `relay_version` (startup only) | `0.01` |
 | `terms_of_service` | `terms_of_service` | omitted |
 | `limitation.max_message_length` | `max_message_length` | 5242880 |
-| `limitation.max_subscriptions` | `max_subscriptions` | 100 |
+| `limitation.max_subscriptions` | `max_subscriptions` | 200 |
 | `limitation.max_limit` | `max_limit` | 500 |
 | `limitation.max_subid_length` | `max_subid_length` | 100 |
 | `limitation.max_event_tags` | `max_event_tags` | 5000 |
@@ -136,7 +136,7 @@ once. Empty string fields are omitted (11.md: "Any field may be omitted").
 | `limitation.min_pow_difficulty` | `min_pow_difficulty` | 0 |
 | `limitation.auth_required` | always `false`: AUTH is never required before every action (only for DMs, gift wraps, protected events, private groups) | false |
 | `limitation.payment_required` | always `false` (no pay-to-relay) | false |
-| `limitation.restricted_writes` | `members_only` (NIP-43), a NIP-86 pubkey or kind allow list, `verified_users_mode = enabled` (NIP-05), or `min_pow_difficulty > 0` (11.md names PoW as such a condition) | false |
+| `limitation.restricted_writes` | `members_only` (NIP-43), a NIP-86 pubkey or kind allow list, `verified_users_mode = enabled` (NIP-05), `wot = on` (the default; nip11.c:120), or `min_pow_difficulty > 0` (11.md names PoW as such a condition) | true (wot on) |
 | `limitation.created_at_lower_limit` | `created_at_lower_limit` seconds; **omitted when 0** (off), since a 0 would read as "now only" | omitted |
 | `limitation.created_at_upper_limit` | `created_at_upper_limit` seconds; omitted when 0 | 900 |
 | `limitation.default_limit` | `default_limit` | 500 |
