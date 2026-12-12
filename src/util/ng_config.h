@@ -149,9 +149,11 @@ typedef struct {
     /* targeted subscriptions (Phase C): authors of interest = these roots
      * and whom they follow, asked of the relays their relay evidence names */
     char interest[NG_ACQ_MAX_RELAYS * 65]; /* acquire_interest (repeatable): hex pubkeys, comma-separated */
-    int interest_max;           /* acquire_interest_max: authors of interest kept */
+    int interest_max;           /* acquire_interest_max: cap on the authors of interest (0 = none, the default: all of them) */
     int interest_refresh_secs;  /* acquire_interest_refresh_secs: recompute the per-relay author lists */
-    int authors_per_req;        /* acquire_authors_per_req: authors in one targeted REQ */
+    int authors_per_req;        /* acquire_authors_per_req: authors in one targeted REQ (also bounded by the upstream's max_message_length) */
+    int nip11;                  /* acquire_nip11: 1 (default) = read an upstream's NIP-11 limits (one extra GET per connect, at most hourly) */
+    int targeted_poll_secs;     /* acquire_targeted_poll_secs: when targeted chunks outnumber the REQ slots, the least time between two polls of a chunk */
     int targeted_lookback_secs; /* acquire_targeted_lookback_secs: first since of a new author set */
     char tls_ca_file[256];      /* acquire_tls_ca_file: PEM CA bundle for wss:// ("" = the system bundle) */
     int tls_insecure;           /* acquire_tls_insecure: 1 = do not verify upstream certificates (tests only) */

@@ -42,7 +42,10 @@
 #define SUB_LIVE       "ngl"
 #define SUB_BACK       "ngb"
 #define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
-#define T_MAX_SUBS     16
+#define T_MAX_SUBS     32
+#define INFO_MAX       (128u * 1024)   /* NIP-11 document bytes read */
+#define INFO_TTL_MS    (3600LL * 1000) /* an upstream's limits are read again after this long */
+#define DEF_MSG_LEN    65536        /* max_message_length assumed when the upstream states none (the smallest seen: 65535) */
 #define SUB_FETCH      "ngf"        /* on-demand fetch of what a local REQ missed (Phase D) */
 #define F_MAX_PENDING  256          /* ids / authors waiting for the next fetch REQ (each list) */
 #define F_PER_REQ      100          /* ids and authors per fetch REQ (each) */
@@ -110,6 +113,16 @@ typedef struct {
     uint8_t t_fp[32];
     int t_nsubs; unsigned t_open, t_eose;        /* chunk bitmasks */
     long long t_req_wall, t_persist_ms;
+    /* chunks of t_list (XΞS t94u): authors [c * t_per, (c + 1) * t_per). Up to the REQ slots they are all
+     * open at once; more than that are polled in turn (t_rot). */
+    int t_per, t_chunks, t_next, t_log;
+    bool t_rot, t_relimit;
+    struct { int chunk, n; long long since, until, t0, min; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
+    long long *c_since, *c_due_ms;               /* rotation: per chunk, the next poll's since and its earliest time */
+    /* what the upstream takes (NIP-11 limitation, read at connect; 0 = not stated) */
+    int lim_subs, lim_msg, lim_limit;
+    bool lim_tried, hs_info, info_done;          /* asked / the handshake in flight is the NIP-11 GET / it finished */
+    long long lim_at_ms;
     storage_cursor_t tcur; bool have_t;
     /* handed over by the writer (int_run), under int_mu */
     char *t_new; int t_new_count; bool t_new_ready;
@@ -554,6 +567,10 @@ static void ws_send(sess_t *s, int op, const char *data, size_t len) {
 }
 
 /* ------------------------------------------------------ subscriptions --- */
+/* The "limit" we ask for, lowered to the upstream's max_limit: a page the upstream clamps is a full page. */
+static int eff_limit(const sess_t *s) {
+    return s->lim_limit > 0 && s->lim_limit < A.backfill_limit ? s->lim_limit : A.backfill_limit;
+}
 /* ["REQ",sub,{<filter>,"since":..,"until":..,"limit":..}] */
 static void send_req(sess_t *s, const char *sub, long long since, long long until, int limit) {
     size_t cap = strlen(s->fbody) + 128;
@@ -577,7 +594,7 @@ static void start_backfill_page(sess_t *s) {
     if (A.backfill_jobs <= 0 || A.max_subs_per_relay < 2 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
     s->bf_open = true; s->bf_page_n = 0; s->bf_page_min = 0;
     s->bf_req_until = s->bf.until;
-    send_req(s, SUB_BACK, s->bf.since, s->bf.until, A.backfill_limit);
+    send_req(s, SUB_BACK, s->bf.since, s->bf.until, eff_limit(s));
 }
 
 static long long start_live(sess_t *s) {
@@ -586,7 +603,7 @@ static long long start_live(sess_t *s) {
     s->live_open = true; s->live_eose = false; s->live_hist_n = 0; s->live_hist_min = 0;
     s->live_sent_max = s->have_live ? s->live.since : 0;
     s->live_req_wall = wall_s();
-    send_req(s, SUB_LIVE, since, 0, A.backfill_limit);
+    send_req(s, SUB_LIVE, since, 0, eff_limit(s));
     return since;
 }
 
@@ -598,6 +615,9 @@ static bool streams_on(const sess_t *s) { return s->acq ? A.firehose : s->pull; 
 /* Writer thread: recompute every session's author list from the
  * projections and hand the lists over. */
 static bool parse_url(sess_t *s);
+
+/* acquire_interest_max: 0 = no cap (the default) */
+static int interest_cap(void) { return A.interest_max > 0 ? A.interest_max : INT_MAX; }
 
 /* A hinted URL we may dial: wss:// with a host name (verified TLS), and
  * unless acquire_hinted_private no obviously local name (the address is
@@ -642,7 +662,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     if (wot_targeted) {
         nip_interest_authors_fn wf = nip_plugin_interest_authors();
         int wn = 0;
-        wroots = wf ? wf(A.interest_max, &wn) : NULL;
+        wroots = wf ? wf(interest_cap(), &wn) : NULL;
         roots = wroots ? wroots : "";
         expand = false;
     }
@@ -655,7 +675,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     int cauth[NG_ACQ_MAX_RELAYS];
     if (slots > 0 && st->hinted && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
         int64_t cids[NG_ACQ_MAX_RELAYS];
-        int got = st->hinted(roots, expand, A.interest_max,
+        int got = st->hinted(roots, expand, interest_cap(),
                              (int64_t) wall_s(), ids, n, slots, cids, curls, cauth);
         for (int k = 0; k < got; k++) {
             if (!hint_url_ok(curls[k])) continue;
@@ -663,7 +683,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
             ids[n + nc++] = cids[k];
         }
     }
-    bool ok = !targeted_on || (st->interest && st->interest(roots, expand, A.interest_max, ids, n + nc, n_all, lists, counts) == NG_OK);
+    bool ok = !targeted_on || (st->interest && st->interest(roots, expand, interest_cap(), ids, n + nc, n_all, lists, counts) == NG_OK);
     free(wroots);
     storage_cursor_t tc[NG_ACQ_MAX_RELAYS];
     storage_cursor_t live[NG_ACQ_MAX_RELAYS], bf[NG_ACQ_MAX_RELAYS];
@@ -710,25 +730,61 @@ static int targeted_idx(jstr_t sub) {            /* "ngtK" -> K, else -1 */
     return k < T_MAX_SUBS ? k : -1;
 }
 
-/* Chunk k of t_list: authors [k*per, (k+1)*per). Each entry is 66 bytes
- * plus a comma. */
-static void send_targeted(sess_t *s, int k, long long since) {
-    size_t per = (size_t) A.authors_per_req, ent = 67;
-    size_t from = (size_t) k * per;
+/* ---- what an upstream takes, and how the chunks use it (XΞS t94u) -------
+ * REQs at once: acquire_max_subs_per_relay (default 16, under the 20 that
+ * many relays allow), lowered to the upstream's NIP-11 max_subscriptions
+ * (or to what a "too many" CLOSED showed), less the live / backfill REQs of
+ * acquire_firehose and the on-demand fetch REQ; the rest are the slots of the
+ * targeted chunks. Authors per REQ: acquire_authors_per_req, lowered so the
+ * message fits max_message_length (65536 when not stated). */
+static int sess_budget(const sess_t *s) {
+    return s->lim_subs > 0 && s->lim_subs < A.max_subs_per_relay ? s->lim_subs : A.max_subs_per_relay;
+}
+static int sess_slots(const sess_t *s) {
+    int b = sess_budget(s);
+    int t = b - (A.firehose ? 1 + (A.backfill_jobs > 0 && b >= 2 ? 1 : 0) : 0) - (ng_atomic_load(&fetch_on) ? 1 : 0);
+    return t < 0 ? 0 : t > T_MAX_SUBS ? T_MAX_SUBS : t;
+}
+static int sess_per(const sess_t *s) {
+    long long msg = s->lim_msg > 0 ? s->lim_msg : DEF_MSG_LEN;
+    long long fit = (msg - (long long) strlen(s->fbody) - 256) / 67;      /* 66 bytes and a comma per author */
+    if (fit < 1) fit = 1;
+    return A.authors_per_req < fit ? A.authors_per_req : (int) fit;
+}
+
+/* The REQ of slot k: its chunk's authors since .. until (paging), limit. Each entry is 66 bytes plus a comma. */
+static void tslot_req(sess_t *s, int k) {
+    int c = s->t_slot[k].chunk;
+    if (c < 0) return;
+    size_t per = (size_t) s->t_per, ent = 67;
+    size_t from = (size_t) c * per;
     if (from >= (size_t) s->t_count) return;
     size_t cnt = (size_t) s->t_count - from < per ? (size_t) s->t_count - from : per;
     size_t alen = cnt * ent - 1;
-    size_t cap = strlen(s->fbody) + alen + 128;
+    size_t cap = strlen(s->fbody) + alen + 160;
     char *b = (char *) malloc(cap);
     if (!b) return;
     int n = snprintf(b, cap, "[\"REQ\",\"" SUB_TGT "%d\",{%s%s\"authors\":[", k, s->fbody, s->fbody[0] ? "," : "");
-    if (n < 0 || (size_t) n + alen + 64 > cap) { free(b); return; }
+    if (n < 0 || (size_t) n + alen + 96 > cap) { free(b); return; }
     memcpy(b + n, s->t_list + from * ent, alen); n += (int) alen;
-    n += snprintf(b + n, cap - (size_t) n, "],\"since\":%lld,\"limit\":%d}]", since, A.backfill_limit);
+    n += snprintf(b + n, cap - (size_t) n, "],\"since\":%lld,", s->t_slot[k].since);
+    if (s->t_slot[k].until > 0) n += snprintf(b + n, cap - (size_t) n, "\"until\":%lld,", s->t_slot[k].until);
+    n += snprintf(b + n, cap - (size_t) n, "\"limit\":%d}]", eff_limit(s));
     ws_send(s, WS_OP_TEXT, b, (size_t) n);
     free(b);
     s->t_open |= 1u << k; s->t_eose &= ~(1u << k);
     ng_atomic_fetch_add(&st_t_reqs, 1);
+}
+
+static void tslot_start(sess_t *s, int k, int chunk, long long since) {
+    s->t_slot[k].chunk = chunk; s->t_slot[k].since = since < 0 ? 0 : since; s->t_slot[k].until = 0;
+    s->t_slot[k].t0 = wall_s(); s->t_slot[k].n = 0; s->t_slot[k].min = 0;
+    tslot_req(s, k);
+}
+
+static void tslot_close(sess_t *s, int k) {
+    char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k);
+    send_close(s, sub);
 }
 
 static long long targeted_since(const sess_t *s) {
@@ -737,20 +793,106 @@ static long long targeted_since(const sess_t *s) {
     return since < 0 ? 0 : since;
 }
 
-static void start_targeted(sess_t *s) {
-    s->t_open = s->t_eose = 0; s->t_nsubs = 0;
-    if (!s->t_list || !s->t_count || t_max_subs <= 0) return;
-    int need = (s->t_count + A.authors_per_req - 1) / A.authors_per_req;
-    s->t_nsubs = need < t_max_subs ? need : t_max_subs;
-    if (need > s->t_nsubs) {
-        int dropped = s->t_count - s->t_nsubs * A.authors_per_req;
-        ng_atomic_fetch_add(&st_t_dropped, (unsigned long long) dropped);
-        fprintf(stderr, "acquire: %s: %d authors of interest over the REQ budget (%d x %d)\n", s->url, dropped,
-                s->t_nsubs, A.authors_per_req);
+/* Rotation: every idle slot takes the next chunk that is due (not asked for acquire_targeted_poll_secs). */
+static void targeted_assign(sess_t *s, long long now) {
+    if (!s->t_rot || !s->c_since) return;
+    for (int k = 0; k < s->t_nsubs; k++) {
+        if (s->t_slot[k].chunk >= 0) continue;
+        for (int tries = 0; tries < s->t_chunks; tries++) {
+            int c = s->t_next;
+            s->t_next = (s->t_next + 1) % s->t_chunks;
+            if (s->c_due_ms[c] > now) continue;
+            bool busy = false;
+            for (int j = 0; j < s->t_nsubs; j++) if (s->t_slot[j].chunk == c) busy = true;
+            if (busy) continue;
+            tslot_start(s, k, c, s->c_since[c] - A.cursor_overlap_secs);
+            break;
+        }
     }
+}
+
+static void start_targeted(sess_t *s) {
+    s->t_open = s->t_eose = 0; s->t_nsubs = 0; s->t_rot = false;
+    free(s->c_since); free(s->c_due_ms); s->c_since = s->c_due_ms = NULL;
+    for (int k = 0; k < T_MAX_SUBS; k++) s->t_slot[k].chunk = -1;
+    if (!s->t_list || !s->t_count) return;
+    int slots = sess_slots(s);
+    if (slots <= 0) {
+        ng_atomic_fetch_add(&st_t_dropped, (unsigned long long) s->t_count);
+        fprintf(stderr, "acquire: %s: no REQ left for %d authors of interest (acquire_max_subs_per_relay %d%s)\n", s->url,
+                s->t_count, A.max_subs_per_relay, s->lim_subs ? ", the upstream's max_subscriptions" : "");
+        return;
+    }
+    s->t_per = sess_per(s);
+    s->t_chunks = (s->t_count + s->t_per - 1) / s->t_per;
+    s->t_rot = s->t_chunks > slots;
+    s->t_nsubs = s->t_rot ? slots : s->t_chunks;
     long long since = targeted_since(s);
     s->t_req_wall = wall_s();
-    for (int k = 0; k < s->t_nsubs; k++) send_targeted(s, k, since);
+    int sig = s->t_count ^ (s->t_chunks << 20) ^ (slots << 12) ^ s->t_per;
+    if (sig != s->t_log) {
+        s->t_log = sig;
+        char lim[96];
+        snprintf(lim, sizeof lim, "NIP-11 max_subscriptions %d, max_message_length %d, max_limit %d", s->lim_subs, s->lim_msg, s->lim_limit);
+        fprintf(stderr, "acquire: %s: %d authors of interest, all asked: %d REQ(s) of up to %d, %s (%s; 0 = not stated)\n", s->url, s->t_count,
+                s->t_chunks, s->t_per,
+                s->t_rot ? "polled in turn through the slots, each chunk at least every acquire_targeted_poll_secs" : "all open at once",
+                lim);
+        if (s->t_rot) fprintf(stderr, "acquire: %s: %d chunks, %d REQ slot(s)\n", s->url, s->t_chunks, slots);
+    }
+    if (s->t_rot) {
+        s->c_since = (long long *) malloc((size_t) s->t_chunks * sizeof(long long));
+        s->c_due_ms = (long long *) calloc((size_t) s->t_chunks, sizeof(long long));
+        if (!s->c_since || !s->c_due_ms) { free(s->c_since); free(s->c_due_ms); s->c_since = s->c_due_ms = NULL; s->t_nsubs = 0; return; }
+        for (int c = 0; c < s->t_chunks; c++) s->c_since[c] = since;
+        s->t_next = 0;
+        targeted_assign(s, mono_ms());
+    } else {
+        for (int k = 0; k < s->t_nsubs; k++) tslot_start(s, k, k, since);
+    }
+}
+
+/* A page of a chunk ended (EOSE). A full page means older events wait: the next page ends where this
+ * one began (until is inclusive: the oldest second is asked again, deduplicated; a whole page in one
+ * second steps past it). A short page ends the history: a live chunk goes on as a plain REQ, a rotating
+ * one is done until its next poll. */
+static void targeted_eose(sess_t *s, int k) {
+    if (k >= s->t_nsubs || s->t_slot[k].chunk < 0) return;
+    typeof(s->t_slot[0]) *ts = &s->t_slot[k];
+    if (ts->n >= eff_limit(s) && ts->min > 0) {
+        long long nu = !ts->until || ts->min < ts->until ? ts->min : ts->until - 1;
+        if (nu >= ts->since) {
+            tslot_close(s, k);
+            ts->until = nu; ts->n = 0; ts->min = 0;
+            tslot_req(s, k);
+            return;
+        }
+    }
+    if (!s->t_rot) {
+        if (ts->until) {                         /* paged: the live REQ again, from before the first page */
+            tslot_close(s, k);
+            tslot_start(s, k, ts->chunk, ts->t0 - A.cursor_overlap_secs);
+            return;
+        }
+        s->t_eose |= 1u << k;
+        return;
+    }
+    s->c_since[ts->chunk] = ts->t0;
+    s->c_due_ms[ts->chunk] = mono_ms() + (long long) A.targeted_poll_secs * 1000;
+    tslot_close(s, k);
+    s->t_open &= ~(1u << k);
+    ts->chunk = -1;
+    targeted_assign(s, mono_ms());
+}
+
+/* After a CLOSED, or a new slot count: restart what is not open. */
+static void targeted_resume(sess_t *s, long long now) {
+    for (int k = 0; k < s->t_nsubs; k++) {
+        if ((s->t_open & (1u << k)) || s->t_slot[k].chunk < 0) continue;
+        int c = s->t_slot[k].chunk;
+        tslot_start(s, k, c, s->t_rot ? s->c_since[c] - A.cursor_overlap_secs : targeted_since(s));
+    }
+    targeted_assign(s, now);
 }
 
 /* A hinted session leaves: its socket closes and its slot can be reused
@@ -784,7 +926,7 @@ static void take_hints(long long now) {
         if (slot < 0 && n_sess - n_mirror_sess < A.max_connections && n_sess < N_SESS) slot = n_sess;
         if (dup || slot < 0 || dyn_live >= A.hinted_relays) { free(h->list); continue; }
         sess_t *s = &sess[slot];
-        free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new);
+        free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new); free(s->c_since); free(s->c_due_ms);
         if (s->fbody_owned) free((void *) s->fbody);
         memset(s, 0, offsetof(sess_t, refused));  /* refused: atomic, a late OK may still touch it */
         ng_atomic_store(&s->refused, false);
@@ -1231,6 +1373,9 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
     } else if (back) {
         s->bf_page_n++;
         if (!s->bf_page_min || c < s->bf_page_min) s->bf_page_min = c;
+    } else if (tk >= 0 && tk < T_MAX_SUBS) {
+        s->t_slot[tk].n++;
+        if (!s->t_slot[tk].min || c < s->t_slot[tk].min) s->t_slot[tk].min = c;
     }
     if (ng_atomic_load(&s->vc->inflight) >= A.queue_max && !s->paused && s->s) {
         s->paused = true;                       /* backpressure: stop reading this upstream */
@@ -1245,10 +1390,10 @@ static void on_eose(sess_t *s, jstr_t sub) {
     s->resub_backoff_ms = 0;
     if (jl_tok_eq(sub, SUB_FETCH)) { if (s->f_open) { send_close(s, SUB_FETCH); s->f_open = false; } return; }
     int tk = targeted_idx(sub);
-    if (tk >= 0) { s->t_eose |= 1u << tk; return; }
+    if (tk >= 0) { targeted_eose(s, tk); return; }
     if (jl_tok_eq(sub, SUB_LIVE)) {
         s->live_eose = true;
-        if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2) {
+        if (s->live_hist_n >= eff_limit(s) && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2) {
             /* the live window held more than one page: backfill the rest */
             long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs : 0;
             if (floor < 0) floor = 0;
@@ -1265,7 +1410,7 @@ static void on_eose(sess_t *s, jstr_t sub) {
     } else if (jl_tok_eq(sub, SUB_BACK) && s->bf_open) {
         s->bf_open = false;
         send_close(s, SUB_BACK);
-        if (s->bf_page_n < A.backfill_limit) { s->bf_pending_state = BF_DONE; s->bf_next_until = s->bf_req_until; }
+        if (s->bf_page_n < eff_limit(s)) { s->bf_pending_state = BF_DONE; s->bf_next_until = s->bf_req_until; }
         else {
             s->bf_pending_state = BF_ACTIVE;
             /* until is inclusive: the next page repeats the oldest second
@@ -1274,6 +1419,14 @@ static void on_eose(sess_t *s, jstr_t sub) {
         }
         s->bf_pending = true;                    /* persisted once this page's OKs are in */
     }
+}
+
+/* An upstream's "too many subscriptions" in its own words (strfry: "too many concurrent REQs"). */
+static bool sublimit_reason(const char *r) {
+    char l[96]; size_t n = 0;
+    for (; r[n] && n + 1 < sizeof l; n++) l[n] = (char) ((r[n] >= 'A' && r[n] <= 'Z') ? r[n] + 32 : r[n]);
+    l[n] = '\0';
+    return strstr(l, "too many") && (strstr(l, "req") || strstr(l, "subscri"));
 }
 
 static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
@@ -1286,6 +1439,16 @@ static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
     if (jl_tok_eq(sub, SUB_FETCH)) { s->f_open = false; ng_atomic_fetch_add(&st_closed, 1); return; }   /* no resubscribe */
     int tk = targeted_idx(sub);
     if (tk >= 0) s->t_open &= ~(1u << tk);
+    if (tk >= 0 && sublimit_reason(reason)) {
+        /* "too many subscriptions": the upstream takes no more than we have open (NIP-11 did not say, or said more) */
+        int open = (s->live_open ? 1 : 0) + (s->bf_open ? 1 : 0) + (s->f_open ? 1 : 0);
+        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) open++;
+        if (open >= 1 && (!s->lim_subs || open < s->lim_subs)) {
+            s->lim_subs = open < 2 ? 2 : open;
+            s->t_relimit = true;
+            fprintf(stderr, "acquire: %s takes %d subscriptions: the targeted REQs adapt\n", s->url, s->lim_subs);
+        }
+    }
     ng_atomic_fetch_add(&st_closed, 1);
     /* resubscribe after a backoff (rate limits, restarts, auth-required) */
     s->resub_backoff_ms = s->resub_backoff_ms ? s->resub_backoff_ms * 2 : A.reconnect_min_ms;
@@ -1464,6 +1627,25 @@ static void sess_reset(sess_t *s) {
     s->authed = false; s->auth_id[0] = '\0';
 }
 
+/* The first request of a connection: the WebSocket upgrade, or (info) the NIP-11 document of an acquire upstream. */
+static void send_handshake(sess_t *s, bool info) {
+    char req[1024], port[8] = "";
+    if (s->port != (s->tls ? 443 : 80)) snprintf(port, sizeof port, ":%d", s->port);
+    int n;
+    if (info)
+        n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: %s%s%s%s\r\nAccept: application/nostr+json\r\nConnection: close\r\n"
+                     "User-Agent: nostrogotho-acquire\r\n\r\n",
+                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", port);
+    else
+        n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: %s%s%s%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nostrogotho-acquire\r\n\r\n",
+                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", port, s->key);
+    if (n > 0 && (size_t) n < sizeof(req)) out_append(s, req, (size_t) n);
+    out_flush(s);
+}
+
 static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *ip, int ipl) {
     (void) is_client; (void) ip; (void) ipl;
     sess_t *s = S(so);
@@ -1482,23 +1664,101 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     snprintf(seed, sizeof(seed), "%lld/%p/%d", mono_ms(), (void *) s, (int) wall_s());
     sha256((const uint8_t *) seed, strlen(seed), rnd);
     ws_base64(rnd, 16, s->key);
-    char req[1024], port[8] = "";
-    if (s->port != (s->tls ? 443 : 80)) snprintf(port, sizeof port, ":%d", s->port);
-    int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.1\r\nHost: %s%s%s%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                     "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nostrogotho-acquire\r\n\r\n",
-                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", port, s->key);
-    if (n > 0 && (size_t) n < sizeof(req)) out_append(s, req, (size_t) n);
-    out_flush(s);
+    /* an acquire upstream's limits first (NIP-11), then the WebSocket on a second connection */
+    s->hs_info = s->acq && A.nip11 && (!s->lim_tried || mono_ms() - s->lim_at_ms > INFO_TTL_MS);
+    s->info_done = false;
+    send_handshake(s, s->hs_info);
     s->last_rx_ms = mono_ms();
-    us_socket_timeout(0, so, 30);
+    us_socket_timeout(0, so, s->hs_info ? 5 : 30);
     return so;
+}
+
+/* ---- NIP-11 (XΞS t94u): the limitation an upstream states --------------------
+ * One GET with Accept: application/nostr+json and Connection: close, then the
+ * socket is closed and the WebSocket opens on a new one. Content-Length or
+ * chunked bodies; anything else (a redirect, an HTML page, no JSON) leaves
+ * the limits unknown and the conservative defaults apply. Read again after an hour. */
+static bool hdr_name(const char *l, const char *e, const char *name) {
+    size_t n = strlen(name);
+    if ((size_t) (e - l) < n) return false;
+    for (size_t i = 0; i < n; i++) if ((l[i] | 0x20) != name[i]) return false;
+    return true;
+}
+
+/* chunked body in b[0, n): 1 complete (out malloc'd, *olen), 0 more needed, -1 invalid or too big */
+static int chunked_body(const unsigned char *b, size_t n, char **out, size_t *olen) {
+    char *o = (char *) malloc(n + 1);
+    if (!o) return -1;
+    size_t pos = 0, ol = 0;
+    for (;;) {
+        size_t e = pos;
+        while (e + 1 < n && !(b[e] == '\r' && b[e + 1] == '\n')) e++;
+        if (e + 1 >= n) { free(o); return 0; }
+        char hex[17]; size_t hl = e - pos < 16 ? e - pos : 16;
+        memcpy(hex, b + pos, hl); hex[hl] = '\0';
+        char *semi = strchr(hex, ';'); if (semi) *semi = '\0';
+        char *endp; unsigned long sz = strtoul(hex, &endp, 16);
+        if (endp == hex || sz > INFO_MAX) { free(o); return -1; }
+        pos = e + 2;
+        if (sz == 0) { o[ol] = '\0'; *out = o; *olen = ol; return 1; }
+        if (pos + sz + 2 > n) { free(o); return 0; }
+        memcpy(o + ol, b + pos, sz); ol += sz; pos += sz + 2;
+    }
+}
+
+static int info_num(jstr_t doc, const char *path) {
+    double v = 0;
+    return jl_get_num(doc, path, &v) && v >= 1 && v <= 1e9 ? (int) v : 0;
+}
+
+/* The handshake of an acquire upstream while its NIP-11 document is asked for. false: finished or bad
+ * (the caller closes the socket; info_done tells the close handler to reconnect at once). */
+static bool info_feed(sess_t *s) {
+    const char *b = (const char *) s->rbuf, *end = NULL;
+    for (size_t i = 3; i < s->rlen; i++) if (!memcmp(b + i - 3, "\r\n\r\n", 4)) { end = b + i + 1; break; }
+    if (!end) return s->rlen < HS_MAX;
+    size_t hl = (size_t) (end - b);
+    bool ok200 = hl >= 12 && !memcmp(b, "HTTP/1.", 7) && !memcmp(b + 8, " 200", 4);
+    long long clen = -1; bool chunked = false;
+    for (const char *l = b; l < end; ) {
+        const char *e = memchr(l, '\n', (size_t) (end - l));
+        if (!e) break;
+        if (hdr_name(l, e, "content-length:")) clen = atoll(l + 15);
+        else if (hdr_name(l, e, "transfer-encoding:")) for (const char *q = l + 18; q + 7 <= e; q++) if (!strncasecmp(q, "chunked", 7)) chunked = true;
+        l = e + 1;
+    }
+    char *doc = NULL; size_t dl = 0;
+    const unsigned char *body = s->rbuf + hl; size_t avail = s->rlen - hl;
+    if (ok200 && clen >= 0 && (size_t) clen <= INFO_MAX) {
+        if (avail < (size_t) clen) return true;
+        doc = (char *) malloc((size_t) clen + 1);
+        if (doc) { memcpy(doc, body, (size_t) clen); doc[clen] = '\0'; dl = (size_t) clen; }
+    } else if (ok200 && chunked) {
+        int r = chunked_body(body, avail, &doc, &dl);
+        if (r == 0) return s->rlen < INFO_MAX + HS_MAX;
+    }                                            /* else: no usable document */
+    s->lim_tried = true; s->lim_at_ms = mono_ms();
+    bool had = doc != NULL;
+    if (doc) {
+        int ll = 0, lo = jl_get(jl_str_n(doc, dl), "$.limitation", &ll);   /* paths are one level deep */
+        if (lo >= 0 && ll > 0) {
+            jstr_t j = jl_str_n(doc + lo, (size_t) ll);
+            s->lim_subs = info_num(j, "$.max_subscriptions");
+            s->lim_msg = info_num(j, "$.max_message_length");
+            s->lim_limit = info_num(j, "$.max_limit");
+        }
+        free(doc);
+    }
+    fprintf(stderr, "acquire: %s NIP-11 limits: max_subscriptions %d, max_message_length %d, max_limit %d (0 = not stated%s)\n", s->url,
+            s->lim_subs, s->lim_msg, s->lim_limit, had ? "" : "; no document: defaults");
+    s->info_done = true;
+    return false;
 }
 
 /* Plaintext from the upstream (the socket for ws://, the TLS engine for wss://). */
 static bool plain_in(sess_t *s, const char *data, size_t len) {
     if (!rbuf_append(s, data, len)) return false;
-    return s->state == S_HANDSHAKE ? handshake_feed(s) : frames_feed(s);
+    return s->state == S_HANDSHAKE ? (s->hs_info ? info_feed(s) : handshake_feed(s)) : frames_feed(s);
 }
 
 /* wss: move bytes through the engine until nothing progresses. in: the
@@ -1610,8 +1870,19 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
     (void) code; (void) reason;
     sess_t *s = S(so);
     bool was_open = s->state == S_OPEN;
+    bool info_phase = s->state == S_HANDSHAKE && s->hs_info;
     sess_reset(s);
     push_closed(s, was_open);
+    if (info_phase && s->info_done) {            /* the NIP-11 answer is in: the WebSocket next, no backoff */
+        s->hs_info = s->info_done = false;
+        s->next_connect_ms = mono_ms();
+        return so;
+    }
+    if (info_phase) {                            /* no answer (closed, silent): defaults, do not ask again soon, WebSocket next */
+        s->hs_info = false; s->lim_tried = true; s->lim_at_ms = mono_ms();
+        s->next_connect_ms = mono_ms();
+        return so;
+    }
     if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "%s: disconnected from %s\n", WHO(s), s->url); }
     else s->fails++;
     if (!ng_atomic_load(&stopping) && !s->retired) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
@@ -1680,17 +1951,25 @@ static void tick_sess(sess_t *s, long long now) {
     if (now >= s->resub_at_ms) {
         if (!s->live_open && streams_on(s)) start_live(s);
         start_backfill_page(s);                  /* no-op unless a window waits */
-        for (int k = 0; k < s->t_nsubs; k++)
-            if (!(s->t_open & (1u << k))) send_targeted(s, k, targeted_since(s));
+        targeted_resume(s, now);
+    }
+    if (s->t_relimit) {                          /* the slot count changed: start the chunks again */
+        s->t_relimit = false;
+        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) tslot_close(s, k);
+        start_targeted(s);
     }
     /* targeted: every chunk past its EOSE, nothing outstanding or refused
      * (own timer: a list change must not use up the live stream's turn) */
     unsigned all = s->t_nsubs ? (s->t_nsubs >= 32 ? ~0u : (1u << s->t_nsubs) - 1) : 0;
-    if (infl == 0 && all && (s->t_eose & all) == all && (s->t_open & all) == all &&
-        now - s->t_persist_ms >= PERSIST_MS && wall_s() > s->tcur.since) {
+    long long covered_t = 0;                     /* the time every chunk is covered up to, 0 = not yet */
+    if (s->t_rot && s->c_since) {                /* rotation: the oldest chunk's last poll */
+        covered_t = s->c_since[0];
+        for (int c = 1; c < s->t_chunks; c++) if (s->c_since[c] < covered_t) covered_t = s->c_since[c];
+    } else if (all && (s->t_eose & all) == all && (s->t_open & all) == all) covered_t = wall_s();
+    if (infl == 0 && covered_t > 0 && now - s->t_persist_ms >= PERSIST_MS && covered_t > s->tcur.since) {
         s->t_persist_ms = now;
         memcpy(s->tcur.fingerprint, s->t_fp, 32);
-        s->tcur.since = wall_s();
+        s->tcur.since = covered_t;
         s->tcur.last_eose_at = s->tcur.last_success_at = wall_s();
         s->have_t = true;
         persist_cursor(s, "targeted", &s->tcur);
@@ -1701,7 +1980,7 @@ static void tick_sess(sess_t *s, long long now) {
      * covers the rest) everything the upstream had up to the REQ is here,
      * and since then it streamed live: with no answer outstanding and
      * nothing refused, the stream is covered up to now. */
-    long long covered = s->live_eose && !(s->live_hist_n >= A.backfill_limit && s->bf.reconcile_state == BF_ACTIVE)
+    long long covered = s->live_eose && !(s->live_hist_n >= eff_limit(s) && s->bf.reconcile_state == BF_ACTIVE)
                       ? wall_s() : s->live_sent_max;
     if (s->live_eose && s->live_sent_max > covered) covered = s->live_sent_max;
     if (s->live_eose && covered > s->live.since) {
@@ -1962,6 +2241,12 @@ static bool acq_prepare(void) {
     if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
     if (targeted_on && t_max_subs <= 0)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
+    if (targeted_on)
+        fprintf(stderr, "acquire: authors of interest: %s; REQs of up to %d authors (fewer where an upstream's max_message_length asks), "
+                        "%d REQ(s) at once per upstream (lower where its NIP-11 max_subscriptions is lower); more chunks than REQs are polled in "
+                        "turn (a chunk at most every %d s), none dropped\n",
+                A.interest_max > 0 ? "capped by acquire_interest_max" : "all of them (acquire_interest_max = 0)", A.authors_per_req,
+                t_max_subs, A.targeted_poll_secs);
     fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s%s\n", n_sess, filter_body,
             wot_targeted ? ", by author for the web of trust (trust first)" : targeted_on ? ", targeted by author interest" : "",
             A.firehose ? ", firehose" : "");
@@ -2180,6 +2465,7 @@ void acquire_stop(void) {
         free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
         sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;
         free(sess[i].t_list); free(sess[i].t_new); sess[i].t_list = sess[i].t_new = NULL;
+        free(sess[i].c_since); free(sess[i].c_due_ms); sess[i].c_since = sess[i].c_due_ms = NULL;
         if (sess[i].fbody_owned) free((void *) sess[i].fbody);
         sess[i].fbody = NULL; sess[i].fbody_owned = false;
     }

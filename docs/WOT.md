@@ -178,7 +178,7 @@ NIP-86.
   `acquire = 1`, the default whenever `wot = on` and the config has no `acquire`
   line (XΞS t91u); `acquire = 0` turns it off, and the outer rings then see only
   lists published here. With `wot = off` the `acquire` default is unchanged (0).
-  The accepted keys (nearest rings first, up to `acquire_interest_max`) are also the
+  The accepted keys (nearest rings first; all of them unless the optional cap `acquire_interest_max` is set) are also the
   acquirer's authors of interest: their acquire_filter events are asked for by
   author, routed by NIP-65 where known, refreshed within 2 s of the graph
   growing (trust-first fetch, XΞS t92u, RELEASE-NOTES-trust.md 2). The broad

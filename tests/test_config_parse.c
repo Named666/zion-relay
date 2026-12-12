@@ -256,6 +256,15 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "acquire_firehose", "2") == NG_E_RANGE);
     CHECK(c.info.allow_kind4 == 0 && ng_config_set(&c, "allow_kind4", "1") == NG_OK && c.info.allow_kind4 == 1 && ng_config_set(&c, "allow_kind4", "2") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "acquire_authors_per_req", "0") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire_authors_per_req", "2001") == NG_E_RANGE);
+    {   /* no cap by default (XΞS t94u); 0 = none, a positive value is the optional cap */
+        ng_config_t d; ng_config_defaults(&d);
+        CHECK(d.acquire.interest_max == 0 && d.acquire.authors_per_req == 500 && d.acquire.max_subs_per_relay == 16);
+        CHECK(ng_config_set(&d, "acquire_interest_max", "0") == NG_OK && d.acquire.interest_max == 0);
+        CHECK(ng_config_set(&d, "acquire_interest_max", "250000") == NG_OK && d.acquire.interest_max == 250000);
+        CHECK(ng_config_set(&d, "acquire_interest_max", "-1") == NG_E_RANGE);
+        CHECK(ng_config_set(&d, "acquire_targeted_poll_secs", "0") == NG_E_RANGE);
+    }
     CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }
 

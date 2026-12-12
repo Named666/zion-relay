@@ -21,6 +21,9 @@ what t92u changed and why.
 | `acquire` | 1 with wot on and no acquire line; else 0 | t91u | an explicit `acquire = 0` wins |
 | `acquire_firehose` | **0** (was 1) | **t92u** | the broad acquire_filter live and backfill streams are off |
 | `nip42` | 1 (lazy) | — | DMs need it; with `nip42 = 0` no DM is accepted |
+| `allow_kind4` | **0** (was accepted) | **t94u** | kind 4 refused, pointing to NIP-17 |
+| `acquire_interest_max` | **0** = no cap (was 2000) | **t94u** | positive = optional cap |
+| `acquire_max_subs_per_relay` / `acquire_authors_per_req` | **16** / **500** (were 5 / 200) | **t94u** | clamped by the upstream's NIP-11 and by CLOSED |
 
 ## 1. Direct messages: only from people you follow, after AUTH (XΞS t92u)
 
@@ -580,3 +583,61 @@ ask for an empty interval.
 2. Kind 4: keep accepting (recommended) or add an operator switch to refuse it.
 3. acquire_interest_max: align defaults with the REQ budget (see 7.3).
 4. Re-check bans and WoT when pushing old events (7.4).
+
+## 8. t94u: multi-recipient DMs, kind 4 off, unbounded-by-default fetch, mirror checks (XΞS t94u)
+
+Owner decisions, verbatim: (1) "nonstandard event tags may be filtered in most cases except when the profile is highly trusted (is owner, admin, or is followed by owner/admin, or is vouched/followed by threshold requirement). So generally should closely match depth and vouch config"; (2) "Disable kind 4 by default since it's deprecated"; (3) "How do other relays bound fetching? Figure that out before proceeding. We don't like caps, but we do like the option, but by default there should be no caps (although relays generally only allow max 20 subscriptions)"; (4) "Mirror should respect bans and WoT I think."
+
+### 8.1 A DM with several recipients: trusted senders only (commit d79c98a)
+
+- A kind 4 / 14 / 15 style DM with more than one p tag other than the sender's own is refused with `restricted: a DM to several recipients in one event is accepted only from a trusted sender; send one gift wrap per recipient (NIP-17)` unless the authenticated sender is trusted (src/nips/nip17.c, `nip17_dm_admit`).
+- Trusted = `wot_sender_trusted` (src/nips/wot.c): the relay key, the owner, NIP-86 admins and allowed pubkeys, NIP-43 members, and with wot on anyone the snapshot accepts: ring 1 (followed by the owner) through `wot_depth` with `wot_vouches`. It is the same snapshot the publish admission reads (O(1), no new graph code).
+- A trusted sender still needs every recipient's follow (the base rule) and reads stay participants-only.
+- **wot = off:** there is no graph, so the closest equivalent is owner / admin / allowed / members. Documented in docs/WOT.md (R23).
+- Gift wraps (kind 1059) are unaffected: they have exactly one p tag by NIP-59.
+
+### 8.2 Kind 4 off by default (commit d79c98a)
+
+- New switch `allow_kind4` (default 0). Off: kind 4 is refused with `blocked: kind 4 (NIP-04) DMs are deprecated and disabled here; send a NIP-17 gift wrap (kind 1059) instead`, before the AUTH checks. On: the existing rule (AUTH as the author, every p user follows the sender).
+- Reference: haven's inbox refuses it ("only gift wrapped DMs are supported", policies.go OnlyGiftWrappedDMs, init.go:551) and wot-relay refuses it outright (main.go:216-218); strfry and khatru store it and only gate reads (strfry.conf:62-66, khatru policies/nip04.go). We now match haven by default and keep the switch for operators with NIP-04 clients. This reverses the recommendation in 7.2 on XΞS's decision (t94u).
+- The test harness sets `allow_kind4 = 1` because many tests use kind 4 as an ordinary kind; tests/test_dm.py covers both settings.
+- Unverified offline: which real clients still send only NIP-04 and will now see the blocked: message.
+
+### 8.3 How other relays bound fetching, and what we do now
+
+Findings (source files are in /workspace/wot-research2-refs):
+
+| software | what bounds a fetch | where |
+|---|---|---|
+| strfry (server) | `maxFilterLimit` = 500 events per filter, `maxSubsPerConnection` = 200, `maxTagsPerFilter` = 3; optional `maxFiltersPerReq` = 3 (off); the limit is clamped silently, not refused | strfry.conf:114-126, 186-191; filters.h:209 (limit clamped), RelayIngester.cpp:209-219 |
+| strfry router / sync | forwards the operator's filter verbatim; live-only streams use `limit: 0`; negentropy sync is capped by `maxSyncEvents` | cmd_router.cpp:176-179; RelayIngester.cpp:343 |
+| khatru (server) | NIP-11 `MaxMessageSize` 512000 bytes | relay.go:45 |
+| wot-relay (server side) | NIP-11 `max_limit` = `default_limit` = 500; per-IP filter rate limit 5 per minute, burst 30 | main.go:151-154, 228 |
+| wot-relay (crawler) | chunks of 500 authors, a few goroutines at a time, 30 s timeout per batch; no paging, no subscription accounting | main.go:515-551, 630-671 |
+| haven (importer) | by-author REQs, time windows of 240 hours walked forward, a 1 s sleep between requests "to avoid bombarding" | import.go:79-90, 153-156 |
+| NIP-11 | `limitation`: `max_message_length`, `max_subscriptions`, `max_limit`, `max_filters` (optional; a relay may omit them). Examples: 16384 / 300, 524288 / 50, 65535 / 200 | nips/11.md:99-123, 201-230 |
+| public relays | the common subscription limit is about 20 (XΞS) and some NIP-11 documents state 20 (probed in an earlier session, not re-run here) | |
+
+Nobody sends a hard author cap of their own: the bound is chunk size (500 is wot-relay's), a time window or limit with paging (haven), and politeness delays. Servers bound by subscriptions, message size and event limit, so the only correct client behaviour is to learn those limits and fit in.
+
+What we do (src/core/acquire.c, tests/test_acquire_limits.py):
+
+- **No cap by default.** `acquire_interest_max = 0` means every accepted author is asked for; a positive value is the optional cap (nearest rings first).
+- **Chunks fit the upstream.** Authors per REQ default to 500 (`acquire_authors_per_req`, 1..2000), reduced where the upstream's NIP-11 `max_message_length` asks (about 66 bytes per author). REQs at once default to 16 (`acquire_max_subs_per_relay`), below the common 20, lowered to the upstream's `max_subscriptions`. The event limit follows `max_limit`.
+- **Nothing is dropped.** If chunks outnumber the REQ slots the chunks are polled in turn (each from its own since, at most once per `acquire_targeted_poll_secs` = 60 s). A page that comes back full is continued with an `until` window (stepping past a single busy second); chunks that fit stay open live and reopen as a plain REQ after paging.
+- **Learning.** NIP-11 is read on a separate GET connection (5 s timeout, 128 KB, once an hour, switch `acquire_nip11`). If the upstream answers CLOSED "too many subscriptions", the number is learned and the targeted REQs restart within the new budget. An upstream that says nothing keeps the defaults.
+- **Startup log** shows the author scope, chunk size, REQ budget and poll interval; each session logs its effective coverage (authors asked, REQs, live or polled, the NIP-11 numbers).
+
+### 8.4 Mirror respects bans and the web of trust (commit d79c98a)
+
+- Pull already went through normal admission (bans, WoT); a new test proves a stranger's and a banned author's events are refused and a member's stored.
+- Push now rechecks at push time: a new plugin hook `can_export` (nip_plugin.h) is asked for each row; wot (same `admits` as publish) and nip86 (bans, allowed lists, via `nip86_commit_check`) answer. A row that fails is skipped for good (src/core/acquire.c `export_ok`, `push_row`). tests/test_mirror.py "WoT push" covers an owner drop and a ban with the upstream down; verified non-vacuous by disabling the hook.
+
+### 8.5 Trade-offs and open questions (t94u)
+
+1. A change in the author list restarts the by-author REQs from `acquire_targeted_lookback_secs` (7 days). With a large WoT that re-reads recent history of every author after each rebuild. Preserving per-author cursors across changes would avoid it at the price of state. Do you want it?
+2. Every configured upstream is asked for every author it is not named for (N times the load). Unchanged; NIP-65 routing narrows it where known.
+3. A skipped push is final: if an author becomes trusted later, older events are not back-pushed. Say if you want a re-scan.
+4. The NIP-11 probe costs one extra connection per upstream per hour (`acquire_nip11 = 0` disables it and CLOSED learning remains).
+5. Defaults 16 REQs and 500 authors are my choice from the table above; raise or lower to taste.
+6. Kind 4 off may surprise NIP-04-only clients (8.2).

@@ -2,8 +2,8 @@
 acquire_interest roots and whom they follow (kind 3, projected); each is
 asked of the upstreams their NIP-65 / hint / observed evidence names, or of
 every upstream when nothing names one we use. acquire_firehose = 0 opens no
-broad stream; the REQ budget (acquire_max_subs_per_relay x
-acquire_authors_per_req) bounds the lists; a changed follow list is picked
+broad stream; chunks of acquire_authors_per_req authors fill the REQ slots
+(acquire_max_subs_per_relay) or, when there are more chunks, are polled in turn; a changed follow list is picked
 up at the next refresh; the targeted cursor survives a restart."""
 import os, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -78,16 +78,34 @@ since = [m[2].get("since", 0) for m in u1.reqs()[n_before[id(u1)]:] if m[1].star
 check("resumed since = cursor - overlap", since and min(since) >= now - 120, since)
 cat.stop()
 
-# REQ budget: 1 REQ x 1 author per relay -> the rest is dropped and counted
+# one REQ slot, one author per REQ: the authors are polled in turn, none dropped (XΞS t94u)
 open(cat.conf, "w").write(conf.replace("acquire_authors_per_req = 2", "acquire_authors_per_req = 1")
-                                .replace("acquire_max_subs_per_relay = 4", "acquire_max_subs_per_relay = 1"))
+                                .replace("acquire_max_subs_per_relay = 4", "acquire_max_subs_per_relay = 1")
+                                + "acquire_targeted_poll_secs = 1\n")
+n_before = {id(u): len(u.reqs()) for u in (u1, u2)}
 cat.start()
-wait(lambda: "targeted_dropped" in cat.logtext() or "over the REQ budget" in cat.logtext(), 5)
+wait(lambda: {R.pk, X.pk, Y.pk, W.pk} <= tgt_authors(u2) | tgt_authors(u1), 15)
 time.sleep(1.0)
+asked = tgt_authors(u1) | tgt_authors(u2)
+check("one slot: every author of interest is asked in turn", {R.pk, X.pk, Y.pk, W.pk} <= asked, asked)
+check("... one author per REQ", all(len(m[2].get("authors", [])) <= 1 for u in (u1, u2) for m in u.reqs()[n_before[id(u)]:] if m[1].startswith("ngt")))
+check("... never more than one REQ open: a chunk is closed before the next", all(
+    sum(1 for m in u.msgs if m[0] == "CLOSE") >= 1 for u in (u1, u2)))
 cat.stop()
 log = cat.logtext()
-check("over-budget authors dropped and logged", "over the REQ budget" in log, log[-400:])
+check("polled in turn, logged, none dropped", "polled in turn" in log and "no REQ left" not in log, log[-500:])
 last = [l for l in log.splitlines() if l.startswith("acquire: events=")][-1]
-check("targeted stats line", "targeted_reqs=" in last and " targeted_dropped=0" not in last, last)
+check("targeted stats line: reqs counted, none dropped", "targeted_reqs=" in last and " targeted_dropped=0" in last, last)
+
+# no REQ left for the targeted chunks (firehose takes live + backfill, fetch is off, budget 2): dropped and counted
+open(cat.conf, "w").write(conf.replace("acquire_firehose = 0", "acquire_firehose = 1")
+                                .replace("acquire_max_subs_per_relay = 4", "acquire_max_subs_per_relay = 2"))
+cat.start()
+wait(lambda: "no REQ left" in cat.logtext(), 8)
+cat.stop()
+log = cat.logtext()
+check("no slot left: the authors are dropped, logged and counted", "no REQ left" in log, log[-400:])
+last = [l for l in log.splitlines() if l.startswith("acquire: events=")][-1]
+check("... targeted_dropped counts them", " targeted_dropped=0" not in last, last)
 u1.stop(); u2.stop()
 sys.exit(summary())

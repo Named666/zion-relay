@@ -136,7 +136,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
     snprintf(cfg->policy.ban_file, sizeof(cfg->policy.ban_file), "%s", "bans.txt");     /* NIP-86 banpubkey writes it; missing = no bans */
     cfg->acquire.max_connections = 8;
-    cfg->acquire.max_subs_per_relay = 5;     /* live 1 + backfill 1 + on-demand fetch 1 + targeted 2 */
+    cfg->acquire.max_subs_per_relay = 16;    /* under the 20 many relays allow (primal, offchain.pub: strfry max_subscriptions 20); lowered to an upstream's NIP-11 max_subscriptions */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
@@ -147,9 +147,11 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.reconnect_min_ms = 1000;
     cfg->acquire.reconnect_max_ms = 300000;
     cfg->acquire.cursor_overlap_secs = 60;
-    cfg->acquire.interest_max = 2000;
+    cfg->acquire.interest_max = 0;           /* XΞS t94u: no cap by default */
     cfg->acquire.interest_refresh_secs = 60;
-    cfg->acquire.authors_per_req = 200;
+    cfg->acquire.authors_per_req = 500;      /* wot-relay's batch; strfry takes 2047 authors in a filter, any upstream at least 977 in 65535 bytes */
+    cfg->acquire.targeted_poll_secs = 60;
+    cfg->acquire.nip11 = 1;
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 0;                 /* XΞS t92u: by author (trust first), no broad stream unless asked */
     cfg->acquire.fetch_misses = 1;
@@ -562,9 +564,11 @@ static const cfg_key_t keys[] = {
     { "acquire_reconnect_max_ms", K_INT, 10, 86400000,                 F(acquire.reconnect_max_ms) },
     { "acquire_cursor_overlap_secs", K_INT, 0, 86400,                  F(acquire.cursor_overlap_secs) },
     { "acquire_interest",   K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->interest), F(acquire.interest) },
-    { "acquire_interest_max", K_INT,   1, 20000,                         F(acquire.interest_max) },
+    { "acquire_interest_max", K_INT,   0, 1 << 30,                       F(acquire.interest_max) },
     { "acquire_interest_refresh_secs", K_INT, 1, 86400,                 F(acquire.interest_refresh_secs) },
-    { "acquire_authors_per_req", K_INT, 1, 1000,                         F(acquire.authors_per_req) },
+    { "acquire_authors_per_req", K_INT, 1, 2000,                         F(acquire.authors_per_req) },
+    { "acquire_targeted_poll_secs", K_INT, 1, 86400,                    F(acquire.targeted_poll_secs) },
+    { "acquire_nip11",      K_INT,     0, 1,                             F(acquire.nip11) },
     { "acquire_targeted_lookback_secs", K_INT, 0, 365 * 86400,          F(acquire.targeted_lookback_secs) },
     { "acquire_tls_ca_file", K_STR,    0, sizeof(((ng_acquire_t *) 0)->tls_ca_file), F(acquire.tls_ca_file) },
     { "acquire_tls_insecure", K_INT,   0, 1,                             F(acquire.tls_insecure) },
