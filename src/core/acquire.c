@@ -117,7 +117,7 @@ typedef struct {
      * open at once; more than that are polled in turn (t_rot). */
     int t_per, t_chunks, t_next, t_log;
     bool t_rot, t_relimit;
-    struct { int chunk, n; long long since, until, t0, min; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
+    struct tslot { int chunk, n; long long since, until, t0, min; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
     long long *c_since, *c_due_ms;               /* rotation: per chunk, the next poll's since and its earliest time */
     /* what the upstream takes (NIP-11 limitation, read at connect; 0 = not stated) */
     int lim_subs, lim_msg, lim_limit;
@@ -858,7 +858,7 @@ static void start_targeted(sess_t *s) {
  * one is done until its next poll. */
 static void targeted_eose(sess_t *s, int k) {
     if (k >= s->t_nsubs || s->t_slot[k].chunk < 0) return;
-    typeof(s->t_slot[0]) *ts = &s->t_slot[k];
+    struct tslot *ts = &s->t_slot[k];
     if (ts->n >= eff_limit(s) && ts->min > 0) {
         long long nu = !ts->until || ts->min < ts->until ? ts->min : ts->until - 1;
         if (nu >= ts->since) {
