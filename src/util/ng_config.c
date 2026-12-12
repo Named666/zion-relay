@@ -91,6 +91,9 @@ bool ng_config_publish(const ng_config_t *cfg) {
 #define KEEP(f) do { if (memcmp(&next->f, &cur->f, sizeof(next->f))) changed = true; \
                      memcpy(&next->f, &cur->f, sizeof(next->f)); } while (0)
 
+static void wot_acquire_default(ng_config_t *cfg);
+static ng_status_t ng_config_load_raw(ng_config_t *cfg, const char *path, bool required, ng_config_error_t *err);
+
 bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     bool changed = false;
     KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
@@ -102,6 +105,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
     KEEP(info.relay_url); KEEP(info.self); KEEP(info.secret_key_file); KEEP(info.nip43);
     KEEP(info.software); KEEP(info.version);
+    wot_acquire_default(next);                       /* wot is kept: so is its acquire default */
     return changed;
 }
 #undef KEEP
@@ -614,6 +618,7 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
     case K_INT:
         if (!ng_parse_size(value, k->lo, k->hi, &v)) return NG_E_RANGE;
         *(int *) (void *) field = (int) v;          /* hi <= 2^30: fits */
+        if (!strcmp(key, "acquire")) cfg->acquire.enabled_set = true;   /* wins over the wot default (t91u) */
         return NG_OK;
     case K_DUR:
         if (!ng_parse_duration(value, k->lo, k->hi, &v)) return NG_E_RANGE;
@@ -721,8 +726,21 @@ ng_status_t ng_config_parse_line(char *line, char **key, char **value) {
     return NG_OK;
 }
 
+/* XΞS t91u: with wot = on the graph's missing kind 3 lists are fetched by author,
+ * which needs acquisition, so acquire is 1 unless the config says acquire = 0/1. */
+static void wot_acquire_default(ng_config_t *cfg) {
+    if (cfg->wot.enabled && !cfg->acquire.enabled_set) cfg->acquire.enabled = 1;
+}
+
 ng_status_t ng_config_load(ng_config_t *cfg, const char *path, bool required,
                            ng_config_error_t *err) {
+    ng_status_t st = ng_config_load_raw(cfg, path, required, err);
+    if (st == NG_OK) wot_acquire_default(cfg);
+    return st;
+}
+
+static ng_status_t ng_config_load_raw(ng_config_t *cfg, const char *path, bool required,
+                                      ng_config_error_t *err) {
     ng_config_error_t dummy;
     if (!err) err = &dummy;
     memset(err, 0, sizeof(*err));

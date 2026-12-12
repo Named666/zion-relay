@@ -68,7 +68,7 @@ X, Y, Z, W2 = Key(), Key(), Key(), Key()
 
 def wot(extra=""):
     """A relay with the web of trust on and its defaults; owner O."""
-    return Relay("wot = on\nowner = %s\nwot_depth = 2\nwot_vouches = 3\n%s" % (npub(O.pk), extra))   # sections A-C: depth 2, 3 vouches
+    return Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 2\nwot_vouches = 3\n%s" % (npub(O.pk), extra))   # sections A-C: depth 2, 3 vouches
 
 def bans_text(r):
     try: return open(os.path.join(r.dir, "bans.txt")).read()
@@ -209,7 +209,7 @@ def main():
     w.close(); r.stop()
 
     # ---- D: configuration -------------------------------------------------
-    r = Relay("wot = on\nrelay_pubkey = %s\n" % O.pk)
+    r = Relay("wot = on\nacquire = 0\nrelay_pubkey = %s\n" % O.pk)
     w = WS(r.port)
     check("D relay_pubkey (hex) is the owner too", ok(w.publish(O.ev("hex owner"))) and refused(w.publish(Z.ev("no"))))
     w.close(); r.stop()
@@ -222,14 +222,29 @@ def main():
     open(conf, "w").write("relay_name = x\n")
     p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
     check("D --check-config fails without an owner (the default wot = on)", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
-    r = Relay("wot = on\nowner = %s\n" % npub(O.pk))
+    # XΞS t91u: wot on and acquire unset -> acquisition on (a local dead upstream: nothing leaves the box);
+    # an explicit acquire = 0 is respected; wot off leaves the default (off)
+    up = "acquire_relays = ws://127.0.0.1:1\nacquire_reconnect_min_ms = 1000\nacquire_reconnect_max_ms = 2000\n"
+    r = Relay("wot = on\nowner = %s\n%s" % (npub(O.pk), up))
+    check("D wot on, acquire unset: acquire = 1 (acquire: 1 upstream relay(s))", "acquire: 1 upstream relay(s)" in r.logtext(), r.logtext()[-300:])
+    r.stop()
+    r = Relay("wot = on\nowner = %s\nacquire = 0\n%s" % (npub(O.pk), up))
+    check("D wot on, explicit acquire = 0: respected (no acquire)", "acquire: " not in r.logtext(), r.logtext()[-300:])
+    r.stop()
+    r = Relay("wot = on\nowner = %s\nacquire = 1\n%s" % (npub(O.pk), up))
+    check("D wot on, explicit acquire = 1", "acquire: 1 upstream relay(s)" in r.logtext())
+    r.stop()
+    r = Relay("wot = off\n%s" % up)
+    check("D wot off, acquire unset: unchanged (no acquire)", "acquire: " not in r.logtext(), r.logtext()[-300:])
+    r.stop()
+    r = Relay("wot = on\nacquire = 0\nowner = %s\n" % npub(O.pk))
     check("D defaults (XΞS t87u): depth 3", "wot: depth 3," in r.logtext(), r.logtext()[-300:])
     w = WS(r.port)
     w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok); w.publish(follows(B, X.pk))
     check("D defaults: 2 vouches admit ring 2", ok(pub_until(w, lambda: X.ev("2 vouches"), ok)))
     w.close(); r.stop()
     try:
-        Relay("wot = on\nowner = %s\nwot_depth = 7\n" % O.pk)
+        Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 7\n" % O.pk)
         check("D wot_depth = 7 refused with the maximum named", False)
     except RuntimeError as e:
         check("D wot_depth = 7 refused with the maximum named", "the maximum is 6" in str(e), str(e)[-300:])
@@ -238,7 +253,7 @@ def main():
     check("D --check-config refuses wot_depth = 9", p.returncode != 0 and "the maximum is 6" in p.stderr, p.stderr[-300:])
     for bad in ("wot_depth = -1", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
         try:
-            Relay("wot = on\nowner = %s\n%s\n" % (O.pk, bad))
+            Relay("wot = on\nacquire = 0\nowner = %s\n%s\n" % (O.pk, bad))
             check("D rejects " + bad, False)
         except RuntimeError:
             check("D rejects " + bad, True)
@@ -252,7 +267,7 @@ def main():
 
     # ---- F: depth 6 (XΞS t87u) and the early stop -------------------------
     # two keys per ring, each followed by both keys of the ring before: 2 vouches each
-    r = Relay("wot = on\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
+    r = Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
     w = WS(r.port)
     ring = [[Key(), Key()] for _ in range(8)]                         # ring[1..7]; ring[0] unused
     w.publish(follows(O, *(k.pk for k in ring[1])))
@@ -264,7 +279,7 @@ def main():
     until(lambda: rings(r) == [1, 2, 2, 2, 2, 2, 2], 20)
     check("F rings 0..6 = 1 2 2 2 2 2 2", rings(r) == [1, 2, 2, 2, 2, 2, 2], str(rings(r)))
     w.close(); r.stop()
-    r = Relay("wot = on\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
+    r = Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 6\nwot_vouches = 2\n" % npub(O.pk))
     w = WS(r.port)
     w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok)   # ring 2: X has 1 vouch, rejected
     until(lambda: rings(r) == [1, 2, 0], 20)

@@ -38,6 +38,7 @@ from haven or wot-relay.
 | R17 | Carry the snapshot across a SIGUSR2 exec | assistant | deferred (rebuild costs ~0.45 s at 100k members) |
 | R18 | Depth 3 | deleted at t84u, re-added at t85u | kept (the add-back); t87u widened the range to 6 |
 | R19 | Stop building when a ring adds no one | XΞS t87u | kept |
+| R20 | `wot = on` makes `acquire` default to 1 (an explicit `acquire = 0` wins), so missing kind 3 lists are fetched | XΞS t91u | kept |
 
 ## 3. Cut list (and add-backs)
 
@@ -157,8 +158,12 @@ NIP-86.
   `nip86_admins` changes, and in full every `wot_refresh_interval`.
 - After a full build, missing lists (graph keys with no stored kind 3,
   nearest rings first, up to 256) are requested from the acquisition
-  upstreams through `nip_plugin_fetch_authors` (`acquire_fetch`, when
-  `acquire = 1`). They come in through the normal pipeline and trigger
+  upstreams through `nip_plugin_fetch_authors` (`acquire_fetch`). That needs
+  `acquire = 1`, the default whenever `wot = on` and the config has no `acquire`
+  line (XΞS t91u); `acquire = 0` turns it off, and the outer rings then see only
+  lists published here. With `wot = off` the `acquire` default is unchanged (0).
+  Side effect: `acquire = 1` also streams `acquire_filter` from `acquire_relays`
+  (last 24 h) unless `acquire_firehose = 0`. They come in through the normal pipeline and trigger
   the next rebuild.
 - Log line: `wot: depth D, N in graph (rings a b c ...) from L lists, M
   missing; built in X ms, snapshot K KiB, vote table V KiB`. The ring sizes
@@ -179,6 +184,7 @@ NIP-11: `limitation.restricted_writes` is true while `wot = on`.
 | `owner` | (none) | the owner's npub or hex; the same field as `relay_pubkey` (either name, npub or hex) |
 | `wot_depth` | 3 | 0..6, see 4.2; 7 or more refuses to start ("the maximum is 6") |
 | `wot_vouches` | 2 | accepted followers a key at hop >= 2 needs; 0 = off; alias `wot_minimum_followers` |
+| `acquire` | 1 with `wot = on`, else 0 | acquisition follows the WoT unless the config sets it (XΞS t91u) |
 | `wot_refresh_interval` | 1h | full rebuild period (60 s .. 30 d) |
 | `ban_file` | `bans.txt` | see 4.4 |
 

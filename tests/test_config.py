@@ -49,7 +49,7 @@ def check(text, valid, explicit=True):
 for text, valid, explicit in [
     (None, False, False),  # absent optional file -> defaults: WoT on without an owner refuses (XΞS t82u)
     ("wot = on\n", False, True),   # the same, said explicitly
-    ("owner = npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m\n", True, True),
+    ("acquire = 0\nowner = npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m\n", True, True),   # acquire follows wot unless set (t91u)
     ("", True, True),
     ("db_sync=full\n", True, True),
     ("  db_sync = normal  # performance opt-in\n", True, True),

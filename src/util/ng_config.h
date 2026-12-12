@@ -130,7 +130,8 @@ typedef struct {
     "wss://relay.nos.social"
 #define NG_DEFAULT_ACQUIRE_RELAY_COUNT 7
 typedef struct {
-    int enabled;                /* acquire: 0 = off (default), 1 = on */
+    int enabled;                /* acquire: 0 = off (default), 1 = on; wot = on and no explicit acquire line: 1 (XΞS t91u) */
+    bool enabled_set;           /* an acquire line was read: it wins over the wot default */
     char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma- or space-separated URLs */
     const char *filter;         /* acquire_filter: dynamically sized NIP-01 JSON */
     bool filter_owned;          /* true for config-local allocation; snapshots clone it */

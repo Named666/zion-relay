@@ -106,6 +106,40 @@ static void test_keys(void) {
     CHECK(ng_config_set(&c, "no_such_key", "1") == NG_E_UNKNOWN);
 }
 
+/* XΞS t91u: wot = on and no acquire line -> acquire 1; an explicit line wins; wot off leaves it */
+static bool acq_load(const char *text, bool missing, int *acquire) {
+    char path[] = "/tmp/ng_cfg_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "w");
+    if (!f) return false;
+    fputs(text, f); fclose(f);
+    if (missing) remove(path);
+    ng_config_t c; ng_config_error_t e;
+    ng_config_defaults(&c);
+    bool ok = ng_config_load(&c, path, !missing, &e) == NG_OK;
+    *acquire = c.acquire.enabled;
+    if (!missing) remove(path);
+    return ok;
+}
+
+static void test_wot_acquire(void) {
+    int a = -1;
+    CHECK(acq_load("", false, &a) && a == 1);                              /* wot on (default), acquire unset */
+    CHECK(acq_load("", true, &a) && a == 1);                               /* no config file at all */
+    CHECK(acq_load("wot = on\n", false, &a) && a == 1);
+    CHECK(acq_load("acquire = 0\n", false, &a) && a == 0);                 /* explicit 0 wins */
+    CHECK(acq_load("acquire = 1\n", false, &a) && a == 1);
+    CHECK(acq_load("acquire = 0\nwot = on\n", false, &a) && a == 0);      /* order does not matter */
+    CHECK(acq_load("wot = off\n", false, &a) && a == 0);                   /* wot off: the default is unchanged */
+    CHECK(acq_load("wot = off\nacquire = 1\n", false, &a) && a == 1);
+    ng_config_t cur, next;                                                /* wot is startup-only: a reload keeps its acquire default */
+    ng_config_defaults(&cur); cur.wot.enabled = 1; cur.acquire.enabled = 1;
+    ng_config_defaults(&next); next.wot.enabled = 0;
+    ng_config_keep_startup(&next, &cur);
+    CHECK(next.wot.enabled == 1 && next.acquire.enabled == 1);
+}
+
 static void test_load(void) {
     char path[] = "/tmp/ng_cfg_XXXXXX";
     int fd = mkstemp(path); CHECK(fd >= 0);

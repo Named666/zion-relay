@@ -32,10 +32,10 @@ commented out at its default. For a public relay set at least:
 | `db_max_mb` | optional cap on the database; when reached, publishes get `OK false "error: storage full"` and reads keep working |
 | `rate_*`, `banned_*`, `min_pow_difficulty` | abuse controls (off / permissive by default) |
 
-Defaults that matter: `wot = on` with `wot_depth = 3`, `wot_vouches = 2` (only the owner's follow graph, as stored here, may publish; the outer rings need kind 3 lists, so pull them with `acquire = 1` or a mirror line; banned keys live in `ban_file = bans.txt`, one npub per line, which NIP-86 `banpubkey` edits), `db_sync = full` (a publish is OK'd only after its
+Defaults that matter: `wot = on` (which also turns `acquire` on: the relay connects to the seven default `acquire_relays` to fetch follow lists and stream the last 24 h; write `acquire = 0` to stay offline or `acquire_firehose = 0` to fetch follow lists only) with `wot_depth = 3`, `wot_vouches = 2` (only the owner's follow graph, as stored here, may publish; the outer rings need kind 3 lists, so pull them with `acquire = 1` or a mirror line; banned keys live in `ban_file = bans.txt`, one npub per line, which NIP-86 `banpubkey` edits), `db_sync = full` (a publish is OK'd only after its
 commit is durable), `nip42 = 1` (lazy AUTH: challenged when a request needs
 it, as strfry / khatru do), `sync_enabled = 0` (NIP-77 off), `acquire = 0`
-and `acquire_repair_secs = 0` (no upstream connections), `projections = 0`.
+when `wot = off` and `acquire_repair_secs = 0` (no upstream connections unless acquire is on), `projections = 0`.
 `acquire_relays` defaults to seven NIP-77-compatible `wss://` relays verified in
 docs/NIP77-LIVE.md (offchain.pub, nostr.bitcoiner.social, relay.ditto.pub,
 nostr.data.haus, freelay.sovbit.host, relay.angor.io, relay.nos.social).
