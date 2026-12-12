@@ -143,6 +143,7 @@ static bool save_relay_self(const char *pubkey, const char *npub) {
         ng_config_t current;
         ng_config_defaults(&current);
         ok = ng_config_load(&current, config_path, true, NULL) == NG_OK;
+        if (current.acquire.filter_owned) { free((void *) current.acquire.filter); current.acquire.filter_owned = false; }   /* the scratch copy's acquire_filter */
         if (ok && current.info.self[0]) {
             ok = strcmp(current.info.self, pubkey) == 0;
         } else if (ok) {
