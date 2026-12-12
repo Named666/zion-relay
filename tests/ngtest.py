@@ -234,7 +234,9 @@ class Relay:
         # to run a suite against the other tag index mode).
         # "wot = off" first: the web of trust is on by default and needs an owner
         # key (docs/WOT.md); a test that wants it sets wot / owner itself (later lines win).
-        open(self.conf, "w").write("wot = off\n" + conf + ("\n" + os.environ["NG_TEST_CONF"] + "\n" if os.environ.get("NG_TEST_CONF") else ""))
+        # "allow_kind4 = 1": kind 4 is refused by default (XΞS t94u); the many tests that use it as
+        # just another kind get it back, and test_dm.py sets allow_kind4 = 0 where the default is tested.
+        open(self.conf, "w").write("wot = off\nallow_kind4 = 1\n" + conf + ("\n" + os.environ["NG_TEST_CONF"] + "\n" if os.environ.get("NG_TEST_CONF") else ""))
         self.url = f"ws://127.0.0.1:{self.port}"
         self.env = dict(os.environ, **(env or {}))
         self.start()
@@ -245,7 +247,7 @@ class Relay:
         try: text = open(self.conf).read()
         except FileNotFoundError: text = ""
         if not re.search(r"(?m)^\s*wot\s*=", text):  # a test rewrote the conf: keep WoT off (see __init__)
-            open(self.conf, "w").write("wot = off\n" + text)
+            open(self.conf, "w").write("wot = off\nallow_kind4 = 1\n" + text)
         path = os.path.join(self.dir, "relay.log")
         self.log = open(path, "ab")
         start = self.log.tell()                      # the startup line of this run only

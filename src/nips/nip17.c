@@ -3,6 +3,8 @@
 #include "nip_plugin.h"
 #include "nip42.h"
 #include "json_lite.h"
+#include "ng_config.h"
+#include "wot.h"
 #include "ratelimit.h"
 #include "storage.h"
 #include <stdio.h>
@@ -129,7 +131,11 @@ static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
  *   2. kind 4: the event's author is A (a gift wrap's author is a throwaway
  *      key, so the authenticated connection is the only sender identity);
  *   3. it names its recipients in "p" tags, and every "p" user X other than A
- *      follows A (X's stored kind 3 lists A), else "restricted:".
+ *      follows A (X's stored kind 3 lists A), else "restricted:";
+ *   4. kind 4 only when allow_kind4 = 1 (NIP-04 is deprecated, XΞS t94u);
+ *   5. more than one "p" user other than A only when A is a trusted sender
+ *      (wot_sender_trusted: owner, admin, allowed author, NIP-43 member, and
+ *      with wot = on whom the snapshot accepts), else "restricted:" (XΞS t94u).
  * Rule 3 is the base rule applied to each user the event is addressed to:
  * a stored event is served to every "p" user (nip17_can_deliver), and the
  * wrap's author says nothing about the sender, so an event that reached one
@@ -137,8 +143,9 @@ static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
  * follow". NIP-17 and NIP-04 events have exactly one "p" tag (NIP-17 sends
  * one wrap per recipient, plus one to the sender: a group of N is N events),
  * so for them rule 3 is one lookup and no limit on recipients exists. A
- * nonstandard event with several "p" tags is admitted only if all of them
- * qualify; its work is one indexed read per "p" tag, bounded by max_event_tags.
+ * nonstandard event with several "p" tags is admitted only from a trusted
+ * sender and only if all of them qualify; its work is one indexed read per
+ * "p" tag, bounded by max_event_tags.
  * The same rule with wot = on or off, for every recipient (not only the
  * owner). The ban list applies to A as to any author. Imported events
  * (acquire, mirror) have no authenticated sender, so DMs are never imported.
@@ -179,6 +186,24 @@ static int follows(const char *x, const char *a) {
     return q.listed ? 1 : q.has_list ? 0 : -1;
 }
 
+/* The next "p" tag of the event's tags at *off (0 at the start): 1 and its value in x, 0 at the end, -1 for a
+ * "p" tag whose value is not 64 lowercase hex. */
+static jstr_t tags_of(const event_t *event) { return jl_str(event->tags_json); }
+static int next_p(jstr_t tags, size_t *off, char x[65]) {
+    jstr_t key, tag;
+    while ((*off = jl_next(tags, *off, &key, &tag)) != 0) {
+        jstr_t el;
+        size_t o = jl_next(tag, 0, NULL, &el);
+        if (!o || !jl_tok_eq(el, "p")) continue;
+        bool hex = jl_next(tag, o, NULL, &el) && el.len == 66 && el.buf[0] == '"';
+        for (size_t i = 1; hex && i <= 64; i++) hex = (el.buf[i] >= '0' && el.buf[i] <= '9') || (el.buf[i] >= 'a' && el.buf[i] <= 'f');
+        if (!hex) return -1;
+        memcpy(x, el.buf + 1, 64); x[64] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
 bool nip17_dm_admit(relay_conn_t *connection, const event_t *event, char *reason, size_t reason_size) {
     if (event->kind == 13 || event->kind == 14) {
         snprintf(reason, reason_size, "invalid: kind %d travels only inside a gift wrap (NIP-17, NIP-59); publish the kind 1059 wrap",
@@ -186,6 +211,11 @@ bool nip17_dm_admit(relay_conn_t *connection, const event_t *event, char *reason
         return false;
     }
     if (!nip17_restricted_kind(event->kind)) return true;
+    if (event->kind == 4 && !ng_info()->allow_kind4) {
+        /* haven refuses kind 4 the same way ("only gift wrapped DMs are supported") */
+        snprintf(reason, reason_size, "blocked: kind 4 (NIP-04) DMs are deprecated and disabled here; send a NIP-17 gift wrap (kind 1059) instead");
+        return false;
+    }
     if (!nip42_enabled()) {
         snprintf(reason, reason_size, "restricted: this relay accepts DMs only from authenticated senders, and AUTH is off here");
         return false;
@@ -204,33 +234,33 @@ bool nip17_dm_admit(relay_conn_t *connection, const event_t *event, char *reason
         snprintf(reason, reason_size, "blocked: this pubkey is banned from this relay");
         return false;
     }
-    /* every "p" user must follow A; a "p" tag that is not 64 characters is refused */
-    jstr_t key, tag, tags = jl_str(event->tags_json);
-    size_t offset = 0;
-    int n = 0;
-    while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        jstr_t el;
-        size_t o = jl_next(tag, 0, NULL, &el);
-        if (!o || !jl_tok_eq(el, "p")) continue;
-        bool hex = jl_next(tag, o, NULL, &el) && el.len == 66 && el.buf[0] == '"';
-        for (size_t i = 1; hex && i <= 64; i++) hex = (el.buf[i] >= '0' && el.buf[i] <= '9') || (el.buf[i] >= 'a' && el.buf[i] <= 'f');
-        if (!hex) {
-            snprintf(reason, reason_size, "invalid: a DM names its recipients in \"p\" tags (64-char hex)");
-            return false;
-        }
+    /* pass 1: every "p" tag is 64 lowercase hex; count the recipients other than A */
+    int n = 0, others = 0;
+    char x[65];
+    size_t off = 0;
+    int pr;
+    while ((pr = next_p(tags_of(event), &off, x)) > 0) {
         n++;
-        char x[65];
-        memcpy(x, el.buf + 1, 64); x[64] = '\0';
+        if (strcmp(x, me) != 0) others++;
+    }
+    if (pr < 0 || n == 0) {
+        snprintf(reason, reason_size, "invalid: a DM names its recipients in \"p\" tags (64-char hex)");
+        return false;
+    }
+    /* more than one recipient is not a standard DM (NIP-17: one wrap per recipient): only a trusted sender (XΞS t94u) */
+    if (others > 1 && !wot_sender_trusted(me)) {
+        snprintf(reason, reason_size, "restricted: a DM to several recipients in one event is accepted only from a trusted sender; send one gift wrap per recipient (NIP-17)");
+        return false;
+    }
+    /* pass 2: every other "p" user follows A */
+    off = 0;
+    while (next_p(tags_of(event), &off, x) > 0) {
         if (!strcmp(x, me)) continue;                      /* your own copy (NIP-17 sends one to yourself) */
         int f = follows(x, me);
         if (f == 1) continue;
         if (f == -2) snprintf(reason, reason_size, "error: could not read the recipient's follow list; try again");
         else if (f == -1) snprintf(reason, reason_size, "restricted: recipient %.16s... has no follow list here; they receive DMs only from people they follow", x);
         else snprintf(reason, reason_size, "restricted: recipient %.16s... does not follow you; they receive DMs only from people they follow", x);
-        return false;
-    }
-    if (n == 0) {
-        snprintf(reason, reason_size, "invalid: a DM names its recipients in \"p\" tags (64-char hex)");
         return false;
     }
     return true;

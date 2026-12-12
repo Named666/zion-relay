@@ -49,6 +49,7 @@ static void info_defaults(ng_relay_info_t *info) {
     info->created_at_upper_limit = 900;
     info->group_max_age = 3600;
     info->nip42 = 1;
+    info->allow_kind4 = 0;                   /* XΞS t94u: NIP-04 is deprecated */
     info->nip86 = 1;           /* auto */
 }
 
@@ -513,6 +514,7 @@ static const cfg_key_t keys[] = {
     { "created_at_upper_limit", K_INT, 0, (size_t) 1 << 30,            F(info.created_at_upper_limit) },
     { "group_max_age",      K_INT,     0, (size_t) 1 << 30,            F(info.group_max_age) },
     { "nip42",              K_INT,     0, 2,                           F(info.nip42) },
+    { "allow_kind4",        K_INT,     0, 1,                           F(info.allow_kind4) },
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },

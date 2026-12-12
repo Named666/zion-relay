@@ -12,6 +12,11 @@ bool wot_enforced(void);
 int wot_level(const char *pk);
 /* wot = on and the key's level is within wot_depth. */
 bool wot_trusted(const char *pk);
+/* A "highly trusted" sender (XΞS t94u): the owner, the relay's own key, a
+ * NIP-86 admin or allowed author, a NIP-43 member, and (wot = on) every key
+ * the snapshot accepts: rings 0..wot_depth, with wot_vouches. With wot = off
+ * only the first group. One snapshot probe, any thread. */
+bool wot_sender_trusted(const char *pk);
 
 typedef struct {
     size_t in_graph, level[7], lists, missing, bytes;

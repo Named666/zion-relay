@@ -41,6 +41,7 @@
  *                                a malloc'd string the core frees
  *   ip_blocked                   any thread
  *   commit_check                 the writer thread
+ *   can_export                   any thread (the mirror push loop)
  *   http_match, http_serve       a loop thread; the reply from any thread
  *   on_event_committed           the writer thread, after dispatch
  *   start / stop                 the main thread; start after the workers
@@ -176,6 +177,12 @@ typedef struct nip_plugin {
      * filled, NIP-01 prefix) refuses it after all (a ban decided while it
      * waited in the queue). Must be O(1). */
     bool (*commit_check)(const event_t *event, char *reason, size_t reason_size, void *ctx);
+
+    /* Any thread (the mirror push loop): false keeps a stored event from being
+     * pushed to a mirror upstream - its author was banned, or left the web of
+     * trust, since it was stored (XΞS t94u). The same decision as the
+     * admission of a new event from that author; O(1), no I/O. */
+    bool (*can_export)(const event_t *event, void *ctx);
 
     /* HTTP API on the relay URL (NIP-86). http_match (a loop thread) claims a
      * request by method and headers; http_serve then answers it through

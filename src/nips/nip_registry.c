@@ -22,7 +22,7 @@ static const nip_info_t rows[] = {
       "now the client-side Marketplace NIP (unrecommended). The old NIP-15 (EOSE) is NIP-01 EOSE" },
     { 16, "Event Treatment", NIP_URL("16"), NIP_WHEN_ALWAYS, "moved to NIP-01: replaceable and ephemeral kinds" },
     { 17, "Private Direct Messages", NIP_URL("17"), NIP_WHEN_AUTH,
-      "gift wraps accepted only from an authenticated sender every p-tag user follows (stored kind 3), served only to the p-tag users; kinds 13 / 14 refused" },
+      "gift wraps accepted only from an authenticated sender every p-tag user follows (stored kind 3), served only to the p-tag users; more than one recipient only from a trusted sender; kinds 13 / 14 refused; kind 4 (NIP-04) refused unless allow_kind4 = 1" },
     { 20, "Command Results", NIP_URL("20"), NIP_WHEN_ALWAYS, "moved to NIP-01: OK with machine-readable prefixes" },
     { 22, "Comment", NIP_URL("22"), NIP_WHEN_NEVER,
       "now the client-side Comment NIP (kind 1111; #K/#E/#A/#I filters work). The old NIP-22 (created_at limits) is created_at_lower_limit / created_at_upper_limit" },

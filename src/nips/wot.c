@@ -193,6 +193,19 @@ bool wot_trusted(const char *pk) {
     return l >= 0 && l <= depth();
 }
 
+bool wot_sender_trusted(const char *pk) {
+    if (!pk || strlen(pk) != 64) return false;
+    const char *self = crypto_relay_pubkey();
+    if (self && !strcmp(self, pk)) return true;
+    const char *owner = ng_info()->pubkey;
+    if (owner[0] && !strcmp(owner, pk)) return true;
+    event_t who;                                    /* nip86_write_allowed looks at the pubkey (and the id) only */
+    memset(&who, 0, sizeof who);
+    snprintf(who.pubkey, sizeof who.pubkey, "%s", pk);
+    if (nip86_write_allowed(&who) || nip43_is_member(pk)) return true;
+    return wot_trusted(pk);
+}
+
 void wot_stats(wot_stats_t *out) {
     memset(out, 0, sizeof *out);
     pthread_rwlock_rdlock(&lock);
@@ -467,13 +480,28 @@ static bool exempt(const event_t *ev) {
            nip86_write_allowed(ev) || nip43_is_member(ev->pubkey);
 }
 
-static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
-    (void) c; (void) ctx;
+/* The write decision for the event's author (*level: the author's ring, -2 while the first snapshot builds). */
+static bool admits(const event_t *ev, int *level) {
+    *level = 0;
     if (!wot_enforced() || exempt(ev)) return true;
     if (nip17_restricted_kind(ev->kind)) return true;   /* DMs: nip17_dm_admit decides (the recipient's follows) */
     uint8_t k[32];
     int l = hex_decode(ev->pubkey, 32, k) ? level_of(k) : -1;
-    if (l >= 0 && l <= depth()) return true;
+    *level = l;
+    return l >= 0 && l <= depth();
+}
+
+/* A stored event goes to a mirror upstream only if its author is still admitted (XΞS t94u). */
+static bool can_export(const event_t *ev, void *ctx) {
+    (void) ctx;
+    int l;
+    return admits(ev, &l);
+}
+
+static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
+    (void) c; (void) ctx;
+    int l;
+    if (admits(ev, &l)) return true;
     ng_atomic_fetch_add(&c_refused, 1);
     if (l == -2) snprintf(reason, rs, "restricted: the web of trust is loading; try again in a moment");
     else snprintf(reason, rs, "restricted: this relay only accepts events from its web of trust");
@@ -494,6 +522,7 @@ static nip_plugin_t wot_plugin = {
     .name = "wot",
     .init = init,
     .accept_publish = accept_publish,
+    .can_export = can_export,
     .on_event_committed = on_event_committed,
     .start = start,
     .stop = stop,

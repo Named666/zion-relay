@@ -44,6 +44,9 @@ from haven or wot-relay.
 | R20 | `wot = on` makes `acquire` default to 1 (an explicit `acquire = 0` wins), so missing kind 3 lists are fetched | XΞS t91u | kept |
 | R21 | `acquire_firehose` defaults to 0; with wot = on acquisition is trust first: the owner's kind 3 / 10002, then each ring's kind 3, then acquire_filter events of accepted authors only, by author (NIP-65 outbox where known). Firehose + trust: admission unchanged | XΞS t92u | kept (RELEASE-NOTES-trust.md 2) |
 | R22 | DMs (kind 4, 1059, 21059) to any user X only over a NIP-42 AUTH-ed connection whose key X's stored kind 3 follows (kind 4: signed by that key); the WoT does not decide DMs; same with wot = off | XΞS t92u | kept (RELEASE-NOTES-trust.md 1) |
+| R23 | A DM naming more than one recipient other than the sender (nonstandard) only from a trusted sender: owner, admin, allowed author, NIP-43 member, and with wot = on anyone the snapshot accepts (wot_depth / wot_vouches); with wot = off the owner / admins / allowed / members. Each recipient must still follow the sender | XΞS t94u | new (RELEASE-NOTES-trust.md 8.1) |
+| R24 | Kind 4 (NIP-04) is refused unless allow_kind4 = 1 (default 0) | XΞS t94u | new (RELEASE-NOTES-trust.md 8.2) |
+| R25 | A mirror push skips events whose author is banned or no longer admitted by the web of trust, checked when the row is reached; pulled events go through the normal admission | XΞS t94u | new (RELEASE-NOTES-trust.md 8.4) |
 
 ## 3. Cut list (and add-backs)
 
@@ -120,7 +123,12 @@ when X's stored kind 3 follows A (every "p" user's, except A's own copy, with
 no cap on their number; served only to the participants, XΞS t93u;
 for kind 4, A must be the signer). Not authenticated: "auth-required:".
 Authenticated but not followed, or X has no list here: "restricted:". The
-rule is the same with wot = off. Since a kind 3 is stored only when its
+rule is the same with wot = off. An event naming more than one recipient
+other than A is nonstandard (NIP-17 sends one wrap per recipient): it is
+accepted only from a trusted sender (R23: the owner, admins, allowed authors,
+NIP-43 members and, with wot = on, every key the snapshot accepts at
+wot_depth / wot_vouches), and each of its recipients must still follow A. Kind
+4 is refused unless allow_kind4 = 1 (R24, "blocked:" naming NIP-17). Since a kind 3 is stored only when its
 author passes the WoT, with wot = on the recipients are in effect members,
 while senders only need the recipient's follow. Details, edge cases,
 references (haven's inbox) and the privacy cost: docs/RELEASE-NOTES-trust.md

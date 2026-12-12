@@ -2,7 +2,9 @@
 """Who may send a DM (XΞS t92u, docs/WOT.md "Direct messages"): kinds 4,
 1059 and 21059 only from a NIP-42 authenticated sender A whom every "p"
 recipient follows (the recipient's stored kind 3); kind 4 must be signed by
-A (no cap on recipients, XΞS t93u); participants-only reads; your own copy (p = A) is always fine; kinds 13 / 14 are refused. Not
+A (no cap on recipients, XΞS t93u); participants-only reads; your own copy (p = A) is always fine; kinds 13 / 14 are refused.
+An event with more than one recipient other than the sender is nonstandard: only a trusted sender (owner, admin, or in the web of
+trust by wot_depth / wot_vouches) may send it (XΞS t94u). Kind 4 (NIP-04) is refused unless allow_kind4 = 1 (t94u). Not
 authenticated: "auth-required:" plus a challenge; authenticated but not
 followed: "restricted:". The same with wot = on (DMs are not judged by the
 web of trust) and wot = off. Read side: DMs only to their authenticated
@@ -19,6 +21,7 @@ def no(m, prefix): return bool(m) and m[0] == "OK" and m[2] is False and m[3].st
 def follows(key, *pks): return key.ev("", 3, [["p", p] for p in pks])
 
 A, B, X, Y, Z = Key(), Key(), Key(), Key(), Key()
+S0 = Key()                      # the "participants" relay is owned by S0: a trusted sender
 
 def scenario(r, label):
     url = "ws://127.0.0.1:%d" % r.port
@@ -45,7 +48,7 @@ def scenario(r, label):
     check(label + " gift wrap (throwaway author) over A's connection to X -> accepted", ok(pub.publish(wrap)))
     check(label + " gift wrap to yourself (p = A, NIP-17's own copy) -> accepted", ok(pub.publish(Key().ev("mine", 1059, [["p", A.pk]]))))
     m = pub.publish(Key().ev("both", 1059, [["p", X.pk], ["p", Y.pk]]))
-    check(label + " gift wrap to X and Y (Y does not follow A) -> restricted:", no(m, "restricted:"), m)
+    check(label + " gift wrap to X and Y (A is not trusted) -> restricted: several recipients", no(m, "restricted:") and "several recipients" in m[3], m)
     m = pub.publish(A.ev("group", 4, [["p", X.pk], ["p", A.pk]]))
     check(label + " kind 4 to X and to yourself -> accepted", ok(m), m)
     m = pub.publish(Key().ev("no p", 1059, []))
@@ -80,7 +83,7 @@ def scenario(r, label):
 # ---- participants only, and no limit on recipients (XΞS t93u) --------------------
 def participants(r):
     url = "ws://127.0.0.1:%d" % r.port
-    S, R1, R2, N, M = Key(), Key(), Key(), Key(), Key()   # sender, two recipients who follow S, a non-participant, a stranger
+    S, R1, R2, N, M = S0, Key(), Key(), Key(), Key()   # sender, two recipients who follow S, a non-participant, a stranger
     adm = WS(r.port)
     for k in (R1, R2, N): check("part: %s follows S" % k.pk[:6], ok(adm.publish(follows(k, S.pk))))
     sw = WS(r.port); check("part: AUTH as S", ok(sw.auth(S, url)))
@@ -147,18 +150,18 @@ def participants(r):
         else: check("part: ... as R1 -> its own DMs, not R2's", res is not None and {dm["id"], w1["id"]} <= need and w2["id"] not in need, (err, need and len(need)))
     for w in (adm, sw, lr, ln): w.close()
 
-r = Relay("sync_enabled = 1\n")
+r = Relay("sync_enabled = 1\nallow_kind4 = 1\nowner = %s\n" % npub(S0.pk))
 participants(r)
 r.stop()
 
 # ---- wot = off (the harness default): the follow rule still applies -----------
-r = Relay("")
+r = Relay("allow_kind4 = 1\n")
 scenario(r, "off:")
 r.stop()
 
 # ---- wot = on: DMs are judged by the recipient's follows, not by the graph -----
 O = Key()
-r = Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 1\nban_file = bans.txt\n" % npub(O.pk))
+r = Relay("allow_kind4 = 1\nwot = on\nacquire = 0\nowner = %s\nwot_depth = 1\nban_file = bans.txt\n" % npub(O.pk))
 w = WS(r.port)
 check("on: the owner follows X (ring 1)", ok(w.publish(follows(O, X.pk))))
 time.sleep(1.5)
@@ -186,10 +189,68 @@ check("on: A banned -> its gift wraps are blocked:", no(m, "blocked:"), m)
 w.close(); r.stop()
 
 # ---- nip42 = 0: no AUTH, so no DMs ----------------------------------------------
-r = Relay("nip42 = 0\n")
+r = Relay("allow_kind4 = 1\nnip42 = 0\n")
 w = WS(r.port)
 w.publish(follows(X, A.pk))
 m = w.publish(A.ev("hi", 4, [["p", X.pk]]))
 check("nip42 = 0: kind 4 -> restricted: (nobody can authenticate)", no(m, "restricted:"), m)
+w.close(); r.stop()
+
+# ---- nonstandard multi-recipient events: only a trusted sender (XΞS t94u) ---------
+def multi(label, r, trusted, untrusted, R):
+    """trusted / untrusted: keys that may / may not send an event with several recipients; fs: followers of everyone."""
+    url = "ws://127.0.0.1:%d" % r.port
+    adm = WS(r.port)
+    # R[0] follows every sender; the others only the trusted ones (they would vouch for the untrusted otherwise)
+    for i, k in enumerate(R): check(label + " %s follows its senders" % k.pk[:6], ok(adm.publish(follows(k, *[s.pk for s in (trusted + untrusted if i == 0 else trusted)]))))
+    for u in untrusted:
+        c = WS(r.port); check(label + " AUTH as untrusted " + u.pk[:6], ok(c.auth(u, url)))
+        check(label + " one recipient -> accepted", ok(c.publish(Key().ev("one", 1059, [["p", R[0].pk]]))))
+        check(label + " one recipient and yourself -> accepted", ok(c.publish(Key().ev("me", 1059, [["p", R[0].pk], ["p", u.pk]]))))
+        m = c.publish(Key().ev("two", 1059, [["p", R[0].pk], ["p", R[1].pk]]))
+        check(label + " two recipients -> restricted: several recipients", no(m, "restricted:") and "several recipients" in m[3], m)
+        m = c.publish(u.ev("two", 4, [["p", R[0].pk], ["p", R[1].pk]]))
+        check(label + " kind 4 to two recipients -> restricted:", no(m, "restricted:") and "several recipients" in m[3], m)
+        c.close()
+    for t in trusted:
+        c = WS(r.port); check(label + " AUTH as trusted " + t.pk[:6], ok(c.auth(t, url)))
+        m = c.publish(Key().ev("two", 1059, [["p", R[0].pk], ["p", R[1].pk]])); check(label + " trusted: two recipients who follow it -> accepted", ok(m), m)
+        m = c.publish(Key().ev("two", 1059, [["p", R[0].pk], ["p", Y.pk]]))
+        check(label + " trusted: one recipient does not follow it -> restricted: (the base rule per recipient)", no(m, "restricted:") and ("does not follow you" in m[3] or "no follow list" in m[3]), m)
+        c.close()
+    adm.close()
+
+# wot = off: only the owner / admin
+O2, N2 = Key(), Key()
+r = Relay("allow_kind4 = 1\nowner = %s\n" % npub(O2.pk))
+multi("off:", r, [O2], [N2], [Key() for _ in range(3)])
+r.stop()
+# wot = on, depth 2, vouches 4: ring 1 and a vouched ring 2 key (V: 4 follows) are trusted; U (3 follows) and a stranger are not
+O3, T1, T2, T3, T4, V, U, Q = [Key() for _ in range(8)]
+R3 = [Key() for _ in range(3)]       # recipients: ring 1, so their own follow lists are stored
+r = Relay("allow_kind4 = 1\nwot = on\nacquire = 0\nowner = %s\nwot_depth = 2\nwot_vouches = 4\n" % npub(O3.pk))
+w = WS(r.port)
+for e in (follows(O3, T1.pk, T2.pk, T3.pk, T4.pk, *[k.pk for k in R3]), follows(T1, V.pk, U.pk), follows(T2, V.pk, U.pk), follows(T3, V.pk), follows(T4, V.pk)):
+    check("on: " + e["pubkey"][:6] + " publishes a follow list", ok(w.publish(e)))
+    time.sleep(2.0)                      # the snapshot is rebuilt before the next ring's lists are accepted
+time.sleep(2.0)
+w.close()
+multi("on:", r, [O3, T1, V], [U, Q], R3)
+r.stop()
+
+# ---- kind 4 is off by default (XΞS t94u: NIP-04 is deprecated) -------------------------
+r = Relay("allow_kind4 = 0\n")      # the harness turns it on for every other test
+w = WS(r.port); url = "ws://127.0.0.1:%d" % r.port
+m = w.publish(A.ev("hi", 4, [["p", X.pk]]))
+check("default: kind 4 before AUTH -> blocked: (nothing to authenticate for)", no(m, "blocked:") and "NIP-17" in m[3], m)
+check("default: AUTH as A", ok(w.auth(A, url)))
+w.publish(follows(X, A.pk))
+m = w.publish(A.ev("hi", 4, [["p", X.pk]]))
+check("default: authenticated, recipient follows A: kind 4 -> blocked: NIP-17", no(m, "blocked:") and "NIP-17" in m[3], m)
+check("default: a gift wrap to X is still accepted", ok(w.publish(Key().ev("w", 1059, [["p", X.pk]]))))
+w.close(); r.stop()
+r = Relay("allow_kind4 = 1\n")
+w = WS(r.port); w.auth(A, "ws://127.0.0.1:%d" % r.port); w.publish(follows(X, A.pk))
+check("allow_kind4 = 1: kind 4 to a follower -> accepted", ok(w.publish(A.ev("hi", 4, [["p", X.pk]]))))
 w.close(); r.stop()
 sys.exit(summary())

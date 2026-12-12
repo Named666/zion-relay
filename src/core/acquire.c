@@ -926,10 +926,19 @@ static void push_backoff(mir_t *m, long long now) {
 }
 
 static bool dm_kind(long k);
+/* The plugins' say on pushing a stored event out (NIP-86 bans, the web of
+ * trust): the admission of a new event from the same author, asked again now. */
+static bool export_ok(const event_t *ev) {
+    for (nip_plugin_t *p = nip_plugins(); p; p = p->next)
+        if (p->can_export && !p->can_export(ev, p->ctx)) return false;
+    return true;
+}
 /* scan_seq row: send it or skip it. false: the window or the output is full.
  * DMs (kinds 4, 1059, 21059) are never pushed: they are retrievable only by
  * their participants on this relay (XΞS t93u), and the upstream is a third
- * party that would serve them by its own rules. */
+ * party that would serve them by its own rules. An author banned or outside
+ * the web of trust now is skipped too (XΞS t94u): the row is passed over for
+ * good, a later trust does not send it. */
 static bool push_row(int64_t seq, const event_t *ev, bool from_relay, void *arg) {
     mir_t *m = (mir_t *) arg;
     sess_t *s = &sess[m->si];
@@ -937,7 +946,7 @@ static bool push_row(int64_t seq, const event_t *ev, bool from_relay, void *arg)
     if (++m->scanned > PUSH_SCAN_MAX) { m->budget_out = true; return false; }
     uint8_t id[32];
     if (from_relay || !hex_decode(ev->id, 32, id) ||
-        event_has_tag(ev, "-", NULL) || dm_kind(ev->kind) || (!m->f_all && !relay_core_filter_match(&m->f, ev))) {
+        event_has_tag(ev, "-", NULL) || dm_kind(ev->kind) || !export_ok(ev) || (!m->f_all && !relay_core_filter_match(&m->f, ev))) {
         pushq_skip(&m->q, seq);
         ng_atomic_fetch_add_explicit(&m->m_skipped, 1, NG_MO_RELAXED);
         return true;

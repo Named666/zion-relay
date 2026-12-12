@@ -107,7 +107,7 @@ build.
 | nip05 | NIP-05 verified users (opt-in write policy): admission from a hash snapshot (`accept_publish`), a verifier thread (`start` / `stop` plugin hooks) that looks names up through the host's HTTPS service (`nip_plugin_https`, backed by `core/https_service.c` over `net/https_get.c` on the BearSSL client) and records results through writer jobs | records: keyset behind a rwlock, persisted in the `mgmt` table (list `nip05`); candidate queue (256) | kind 0 nip05 → record |
 | nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check`, `http_match` / `http_serve`, and `on_event_committed` for the kind 10084 ban list: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
 | wot | web of trust write policy (docs/WOT.md): rings outward from the owner + admins over stored kind 3, judged once, vouch threshold from ring 2; `accept_publish` is one probe in an immutable snapshot; a builder thread with its own read connection, started before serving; missing lists fetched through `nip_plugin_fetch_authors` (backed by `acquire_fetch`); its accepted keys are the acquirer's authors of interest (`nip_plugin_set_interest_authors`, trust-first fetch, XΞS t92u); DMs are left to nip17 | snapshot behind a rwlock (swapped whole), builder thread | kind 3 → snapshot → admit? |
-| nip17 DM admission | kind 4 / 1059 / 21059 only over an AUTH-ed connection whose key every p-tag user's stored kind 3 follows, no recipient cap, read only by the participants (XΞS t92u, t93u; docs/RELEASE-NOTES-trust.md); one indexed kind-3 read per recipient on the worker's read connection, nothing cached | none (reads the store) | DM → AUTH? → recipient follows? → admit |
+| nip17 DM admission | kind 4 / 1059 / 21059 only over an AUTH-ed connection whose key every p-tag user's stored kind 3 follows, no recipient cap, more than one recipient only from a trusted sender (`wot_sender_trusted`), kind 4 only with `allow_kind4`, read only by the participants (XΞS t92u, t93u, t94u; docs/RELEASE-NOTES-trust.md); one indexed kind-3 read per recipient on the worker's read connection, nothing cached | none (reads the store) | DM → AUTH? → recipient follows? → admit |
 | *backend (in `src/core`)* | | | |
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
 | ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |
@@ -319,6 +319,11 @@ blastr (fire-and-forget to a list, no retry, no persistence). Questioned:
   frames, backoff, read pause, byte budget) and the acquire thread.
 
 **Design.**
+- *Bans and the web of trust at push time.* A row is passed over when its author
+  is banned now or no longer admitted by a plugin's `can_export` hook (NIP-86
+  bans, the web of trust: the same decision as for a new event from that
+  author; XΞS t94u). The row is skipped for good: a later trust does not send
+  it. Pulled events need no hook: they enter through the normal admission.
 - *The queue is the event table.* A push session holds a cursor (an event
   `seq`: every seq ≤ cursor is settled for that upstream). It reads rows after
   its read position with one bounded statement (`scan_seq`, 256 rows) on the

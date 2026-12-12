@@ -254,6 +254,7 @@ static void test_acquire(void) {
     CHECK(ng_acquire_check(&c.acquire, NULL) == NG_OK);
     CHECK(ng_config_set(&c, "acquire_interest", "XYZ") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
     CHECK(ng_config_set(&c, "acquire_firehose", "2") == NG_E_RANGE);
+    CHECK(c.info.allow_kind4 == 0 && ng_config_set(&c, "allow_kind4", "1") == NG_OK && c.info.allow_kind4 == 1 && ng_config_set(&c, "allow_kind4", "2") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "acquire_authors_per_req", "0") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }

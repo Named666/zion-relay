@@ -1477,6 +1477,11 @@ static void init(storage_context_t *store, void *ctx) {
 
 static bool hook_ip_blocked(const unsigned char ip[16], int len, void *ctx) { (void) ctx; return nip86_ip_blocked(ip, len); }
 static bool hook_commit_check(const event_t *ev, char *reason, size_t rs, void *ctx) { (void) ctx; return nip86_commit_check(ev, reason, rs); }
+static bool hook_can_export(const event_t *ev, void *ctx) {
+    (void) ctx;
+    char why[160];
+    return nip86_commit_check(ev, why, sizeof why);          /* a ban decided since the event was stored */
+}
 static bool hook_http_match(const char *method, size_t method_len, const char *headers, size_t headers_len, void *ctx) {
     (void) ctx;
     return nip86_enabled() && nip86_is_rpc(method, method_len, headers, headers_len);
@@ -1535,6 +1540,7 @@ static nip_plugin_t nip86_plugin = {
     .accept_publish = accept_publish,
     .ip_blocked = hook_ip_blocked,
     .commit_check = hook_commit_check,
+    .can_export = hook_can_export,
     .http_match = hook_http_match,
     .http_serve = hook_http_serve,
     .on_event_committed = on_event_committed,

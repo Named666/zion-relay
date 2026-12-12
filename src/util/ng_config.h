@@ -87,6 +87,7 @@ typedef struct {
     int created_at_upper_limit; /* created_at_upper_limit: max future (s), 0 = off */
     int group_max_age;          /* group_max_age: NIP-29 late publication cutoff (s), 0 = off */
     int nip42;                  /* nip42: 1 = NIP-42 AUTH, challenge when needed (default; strfry/khatru); 2 = also on connect (nostr-rs-relay/HAVEN); 0 = off */
+    int allow_kind4;            /* allow_kind4: 1 = accept NIP-04 kind 4 DMs (deprecated; default 0: refused, use NIP-17) */
     int nip43;                  /* nip43: 1 = relay membership (NIP-43), needs relay_secret_key_file */
     int members_only;           /* members_only: 1 = only NIP-43 members may publish */
     char invite_codes[512];     /* invite_codes: claims accepted by kind 28934, comma-separated */

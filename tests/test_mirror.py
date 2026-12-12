@@ -386,7 +386,7 @@ Z.stop(); Uz.stop()
 
 # ---- DMs are never pushed (XΞS t93u: retrievable only by their participants) -----
 Ud = Upstream()
-Dr = Relay(FAST + f"mirror = {Ud.url} push\n")
+Dr = Relay(FAST + "allow_kind4 = 1\n" + f"mirror = {Ud.url} push\n")
 da, dx = Key(), Key()
 wd = WS(Dr.port)
 wd.publish(dx.ev("", 3, [["p", da.pk]]))
@@ -403,6 +403,53 @@ time.sleep(0.5)
 check("DM push: the note is mirrored", note["id"] in Ud.seen, len(Ud.seen))
 check("DM push: kind 4 and the gift wraps are not", dm4["id"] not in Ud.seen and wrap["id"] not in Ud.seen, len(Ud.seen))
 wd.close(); Dr.stop(); Ud.stop()
+
+# ---- bans and the web of trust apply to what is pushed and what is pulled (XΞS t94u) ----
+from ngtest import npub
+O, X, Z, Wk, Sx = Key(), Key(), Key(), Key(), Key()   # owner, member who leaves the graph, banned member, member who stays, stranger
+def follows(key, *pks, at=None): return key.ev("", 3, [["p", p] for p in pks], at or int(time.time()))
+Bt = Relay("")
+Bt.stop()                                            # the upstream is down while the events are stored: the push loop reads them later
+At = Relay(FAST + "wot = on\nacquire = 0\nowner = %s\nwot_depth = 1\nban_file = bans.txt\nmirror = %s push\n" % (npub(O.pk), Bt.url))
+w = WS(At.port)
+t = int(time.time())
+check("WoT push: the owner follows X, Z and W", w.publish(follows(O, X.pk, Z.pk, Wk.pk, at=t - 20))[2] is True)
+time.sleep(2.0)
+nx, nz, nw, no_ = X.ev("x note", 1, [], t - 10), Z.ev("z note", 1, [], t - 10), Wk.ev("w note", 1, [], t - 10), O.ev("o note", 1, [], t - 10)
+res = [w.publish(e) for e in (nx, nz, nw, no_)]
+check("WoT push: all four notes are stored while their authors are admitted", all(m and m[2] is True for m in res), res)
+# then: the owner drops X, and Z is banned
+check("WoT push: the owner drops X", w.publish(follows(O, Z.pk, Wk.pk, at=t - 5))[2] is True)
+open(os.path.join(At.dir, "bans.txt"), "w").write(npub(Z.pk) + "\n")
+os.kill(At.p.pid, signal.SIGHUP)
+time.sleep(2.5)
+Bt.start()
+got = until(lambda: ids_on(Bt), 20, ok=lambda s: nw["id"] in s)
+time.sleep(1.0)
+got = ids_on(Bt)
+check("WoT push: the member who stays and the owner are pushed", nw["id"] in got and no_["id"] in got, len(got))
+check("WoT push: the author who left the web of trust is not", nx["id"] not in got, len(got))
+check("WoT push: the banned author is not", nz["id"] not in got, len(got))
+w.close(); At.stop(); Bt.stop()
+
+# pull: the same admission applies to what an upstream supplies
+t = int(time.time())
+pw, ps, pz = Wk.ev("pulled w", 1, [], t - 30), Sx.ev("pulled stranger", 1, [], t - 30), Z.ev("pulled banned", 1, [], t - 30)
+Upl = Upstream([pw, ps, pz])
+Pl = Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 1\nban_file = bans.txt\n" % npub(O.pk))
+open(os.path.join(Pl.dir, "bans.txt"), "w").write(npub(Z.pk) + "\n")
+w = WS(Pl.port); w.publish(follows(O, Wk.pk, Z.pk, at=t - 40)); w.close()
+time.sleep(2.0)
+Pl.stop()
+open(Pl.conf, "a").write(FAST + "mirror = %s pull {\"kinds\":[1]}\n" % Upl.url)
+Pl.start()
+got = until(lambda: ids_on(Pl), 15, ok=lambda s: pw["id"] in s)
+time.sleep(1.0)
+got = ids_on(Pl)
+check("WoT pull: the member's event is stored", pw["id"] in got, len(got))
+check("WoT pull: a stranger's event is refused", ps["id"] not in got, len(got))
+check("WoT pull: a banned author's event is refused", pz["id"] not in got, len(got))
+Pl.stop(); Upl.stop()
 
 for u in (U, U2, Ua, Ut, Uau, Uno, Um, Us, Up): u.stop()
 sys.exit(summary())
