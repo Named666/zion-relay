@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ng_config.h"
+#include "json_lite.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -200,6 +201,18 @@ static void test_acquire(void) {
     ng_config_t c; ng_config_defaults(&c);
     int n = -1; char u[64];
     CHECK(c.acquire.enabled == 0 && c.acquire.repair_secs == 0);
+    /* The omitted acquire_filter default must pass acq_prepare's check: one
+     * complete JSON object with no trailing bytes. */
+    size_t fl = strlen(c.acquire.filter);
+    CHECK(fl >= 2 && c.acquire.filter[0] == '{' && c.acquire.filter[fl - 1] == '}' &&
+          jl_value_len(c.acquire.filter, fl) == fl);
+    CHECK(strstr(c.acquire.filter, "\"kinds\":[") && strstr(c.acquire.filter, "38383"));
+    /* Publishing must not truncate or detach the default filter. */
+    CHECK(ng_config_publish(&c));
+    const char *published = ng_cfg()->acquire.filter;
+    size_t pl = published ? strlen(published) : 0;
+    CHECK(pl >= 2 && published[0] == '{' && published[pl - 1] == '}' &&
+          jl_value_len(published, pl) == pl);
     CHECK(!strcmp(c.acquire.relays, NG_DEFAULT_ACQUIRE_RELAYS));
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
     CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);

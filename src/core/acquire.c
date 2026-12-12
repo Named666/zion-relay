@@ -176,7 +176,6 @@ static int n_hints;
 static char *filter_body;                        /* acquire_filter without its outer braces */
 static uint8_t filter_fp[32];
 static long long start_s;
-static long long restart_since;
 
 static struct us_loop_t *loop;
 static struct us_socket_context_t *ctx;
@@ -632,7 +631,13 @@ static void start_backfill_page(sess_t *s) {
 }
 
 static long long start_live(sess_t *s) {
-    long long since = restart_since - A.cursor_overlap_secs;
+    /* Resume from this upstream's own durable cursor. On first contact start
+     * at the current moment; historical acquisition is a separate opt-in job. */
+    long long now_s = wall_s();
+    /* Upstream events up to 15 minutes ahead are admitted. Never let one
+     * move the durable resume point into the future and stall this stream. */
+    if (s->have_live && s->live.since > now_s) s->live.since = now_s;
+    long long since = s->have_live ? s->live.since - A.cursor_overlap_secs : now_s;
     if (since < 0) since = 0;
     s->live_open = true; s->live_eose = false; s->live_hist_n = 0; s->live_hist_min = 0;
     s->live_sent_max = s->have_live ? s->live.since : 0;
@@ -1821,8 +1826,12 @@ static void on_eose(sess_t *s, jstr_t sub) {
         s->live_eose = true;
         if (s->live_hist_n >= eff_limit(s) && A.backfill_jobs > 0 && sub_budget(s) >= 2) {
             /* the live window held more than one page: backfill the rest */
-            long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs : 0;
+            long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs
+                                           : start_s - A.backfill_lookback_secs;
             if (floor < 0) floor = 0;
+            long long first_contact_floor = start_s - A.backfill_lookback_secs;
+            if (first_contact_floor < 0) first_contact_floor = 0;
+            if (floor < first_contact_floor) floor = first_contact_floor;
             if (s->bf.reconcile_state == BF_ACTIVE) {
                 if (floor < s->bf.since) s->bf.since = floor;
                 if (s->live_hist_min > s->bf.until) s->bf.until = s->live_hist_min;
@@ -2462,6 +2471,8 @@ static void tick_sess(sess_t *s, long long now) {
     long long covered = s->live_eose && !(s->live_hist_n >= eff_limit(s) && s->bf.reconcile_state == BF_ACTIVE)
                       ? wall_s() : s->live_sent_max;
     if (s->live_eose && s->live_sent_max > covered) covered = s->live_sent_max;
+    long long now_s = wall_s();
+    if (covered > now_s) covered = now_s;
     if (s->live_eose && covered > s->live.since) {
         memcpy(s->live.fingerprint, s->ffp, 32);
         s->live.since = covered;

@@ -18,7 +18,7 @@ acquire_targeted acquire_limits acquire_resume acquire_hinted acquire_ring acqui
 segment nip77 nip86 nip_compat nip_compat_sqlite nip_registry nip05 wot dm wot_fetch negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
 interest_share metrics export backup migration follow_list replaceable_compat
 replaceable_compat_sqlite reload config listen_backlog nip13 core dedupe dedupe_norecent
-strfry_interop ws_conformance"
+strfry_interop ws_conformance shutdown_limits"
 
 # listen_port LOG PID: the port a server started with port 0 bound, from its
 # startup line ("listening on :N" / "server :N"); no free-port race.
