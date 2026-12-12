@@ -116,7 +116,8 @@ union with WoT. Bans (4.4) are checked first and always win.
 
 DMs are not judged by the web of trust (XΞS t92u). A kind 4, 1059 or 21059
 p-tagged to X is accepted only over a NIP-42 authenticated connection as A,
-when X's stored kind 3 follows A (every recipient's, except A's own copy;
+when X's stored kind 3 follows A (every "p" user's, except A's own copy, with
+no cap on their number; served only to the participants, XΞS t93u;
 for kind 4, A must be the signer). Not authenticated: "auth-required:".
 Authenticated but not followed, or X has no list here: "restricted:". The
 rule is the same with wot = off. Since a kind 3 is stored only when its

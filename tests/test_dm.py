@@ -2,7 +2,7 @@
 """Who may send a DM (XΞS t92u, docs/WOT.md "Direct messages"): kinds 4,
 1059 and 21059 only from a NIP-42 authenticated sender A whom every "p"
 recipient follows (the recipient's stored kind 3); kind 4 must be signed by
-A; your own copy (p = A) is always fine; kinds 13 / 14 are refused. Not
+A (no cap on recipients, XΞS t93u); participants-only reads; your own copy (p = A) is always fine; kinds 13 / 14 are refused. Not
 authenticated: "auth-required:" plus a challenge; authenticated but not
 followed: "restricted:". The same with wot = on (DMs are not judged by the
 web of trust) and wot = off. Read side: DMs only to their authenticated
@@ -12,6 +12,7 @@ connection keeps its identity across a SIGUSR2 live handover.
 import os, signal, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, npub, summary, until
+from neg_client import sync
 
 def ok(m): return bool(m) and m[0] == "OK" and m[2] is True
 def no(m, prefix): return bool(m) and m[0] == "OK" and m[2] is False and m[3].startswith(prefix)
@@ -75,6 +76,80 @@ def scenario(r, label):
     evs, _ = xr.req("in2", {"ids": [dm["id"]]})
     check(label + " ... gone for X", evs == [], len(evs))
     for w in (pub, other, xr, yr, anon): w.close()
+
+# ---- participants only, and no limit on recipients (XΞS t93u) --------------------
+def participants(r):
+    url = "ws://127.0.0.1:%d" % r.port
+    S, R1, R2, N, M = Key(), Key(), Key(), Key(), Key()   # sender, two recipients who follow S, a non-participant, a stranger
+    adm = WS(r.port)
+    for k in (R1, R2, N): check("part: %s follows S" % k.pk[:6], ok(adm.publish(follows(k, S.pk))))
+    sw = WS(r.port); check("part: AUTH as S", ok(sw.auth(S, url)))
+    # no cap: one event naming 40 recipients who all follow S is accepted; one stranger in it refuses it
+    many = [Key() for _ in range(40)]
+    for k in many: adm.publish(follows(k, S.pk))
+    wide = Key().ev("w", 1059, [["p", k.pk] for k in many])
+    check("part: a nonstandard wrap with 40 p tags, all following S -> accepted (no recipient cap)", ok(sw.publish(wide)))
+    m = sw.publish(Key().ev("w", 1059, [["p", k.pk] for k in many] + [["p", M.pk]]))
+    check("part: ... with one p user who does not follow S -> restricted: (the base rule per user)", no(m, "restricted:"), m)
+    m = sw.publish(Key().ev("w", 1059, [["p", k.pk] for k in many[:3]] + [["p", "zz" * 32]]))
+    check("part: ... with a malformed p tag -> invalid:", no(m, "invalid:"), m)
+    dm = S.ev("to R1", 4, [["p", R1.pk]]); w1 = Key().ev("w1", 1059, [["p", R1.pk]]); w2 = Key().ev("w2", 1059, [["p", R2.pk]])
+    for e in (dm, w1, w2): check("part: S publishes %s" % e["id"][:6], ok(sw.publish(e)))
+    def reads(k, filt):
+        c = WS(r.port); c.auth(k, url); evs, end = c.req("x", filt); c.close(); return {e["id"] for e in evs}, end
+    ids, _ = reads(R1, {"kinds": [4, 1059]})
+    check("part: R1 reads its kind 4 and its wrap, not R2's wrap", {dm["id"], w1["id"]} <= ids and w2["id"] not in ids, len(ids))
+    ids, _ = reads(S, {"kinds": [4]})
+    check("part: the kind 4 author reads it", dm["id"] in ids, len(ids))
+    ids, _ = reads(w1["pubkey"] and Key(), {"ids": [dm["id"], w1["id"]]})
+    check("part: a stranger reads neither by id", not ids, ids)
+    ids, _ = reads(N, {"kinds": [4, 1059], "authors": [S.pk, w1["pubkey"]]})
+    check("part: N (follows S, not a participant) cannot read them by author", not (ids & {dm["id"], w1["id"]}), ids)
+    ids, _ = reads(R2, {"ids": [dm["id"], w1["id"]]})
+    check("part: R2 cannot read R1's DMs by id", not ids, ids)
+    ids, _ = reads(R1, {"limit": 500})
+    check("part: R1's kind-less REQ includes only its own DMs", {dm["id"], w1["id"]} <= ids and w2["id"] not in ids, len(ids))
+    # a wrap's throwaway author is not a participant
+    th = Key(); thw = th.ev("by throwaway", 1059, [["p", R1.pk]]); check("part: S publishes a wrap by a throwaway key", ok(sw.publish(thw)))
+    ids, _ = reads(th, {"kinds": [1059]})
+    check("part: the wrap's own author key does not read it back (participants: the p users)", thw["id"] not in ids, ids)
+    # COUNT
+    c = WS(r.port); c.auth(N, url)
+    _, end = c.req("c", {"kinds": [4, 1059], "#p": [R1.pk]}, verb="COUNT")
+    check("part: N cannot COUNT R1's DMs (#p of someone else)", end and end[0] == "CLOSED" and end[2].startswith("restricted:"), end)
+    _, end = c.req("c2", {"kinds": [4], "authors": [S.pk]}, verb="COUNT")
+    check("part: N cannot COUNT S's kind 4 by author", end and end[0] == "CLOSED" and end[2].startswith("restricted:"), end)
+    _, end = c.req("c3", {"#p": [R1.pk]}, verb="COUNT")
+    check("part: a kind-less COUNT does not count DMs", end and end[0] == "COUNT" and end[2]["count"] == 0, end)
+    c.close()
+    c = WS(r.port); c.auth(R1, url)
+    _, end = c.req("c4", {"kinds": [4, 1059], "#p": [R1.pk]}, verb="COUNT")
+    check("part: R1 counts its own DMs", end and end[0] == "COUNT" and end[2]["count"] >= 3, end)
+    c.close()
+    # live fanout: only the p user gets a new wrap
+    lr, ln = WS(r.port), WS(r.port); lr.auth(R1, url); ln.auth(N, url)
+    lr.req("l", {"kinds": [1059], "#p": [R1.pk]}); ln.req("l", {"kinds": [1059]})
+    live = Key().ev("live", 1059, [["p", R1.pk]]); check("part: S publishes a live wrap", ok(sw.publish(live)))
+    got = until(lambda: any(mm and mm[0] == "EVENT" and mm[2]["id"] == live["id"] for mm in [lr.recv(0.3)]), 5)
+    leaked = any(mm and mm[0] == "EVENT" and mm[2]["id"] == live["id"] for mm in [ln.recv(0.5), ln.recv(0.5)])
+    check("part: the live wrap reaches R1 and not N", got and not leaked, (got, leaked))
+    # kind 5: only an author (kind 4) or a p recipient (wrap) deletes; N and strangers cannot
+    adm.publish(N.ev("", 5, [["e", dm["id"]], ["e", w1["id"]]]))
+    ids, _ = reads(R1, {"ids": [dm["id"], w1["id"]]})
+    check("part: a kind 5 from a non-participant deletes nothing", {dm["id"], w1["id"]} <= ids, ids)
+    # NIP-77: the set a non-participant syncs has no DMs; a participant's has its own
+    for who, name in ((N, "N"), (R1, "R1")):
+        sc = WS(r.port); sc.auth(who, url)
+        res, err = sync(sc, "n" + name, {"kinds": [4, 1059]}, [], "c")
+        sc.close()
+        need = res[1] if res else None
+        if name == "N": check("part: NEG-OPEN for the DM kinds as N -> an empty set", res is not None and not (need & {dm["id"], w1["id"], w2["id"]}), (err, need and len(need)))
+        else: check("part: ... as R1 -> its own DMs, not R2's", res is not None and {dm["id"], w1["id"]} <= need and w2["id"] not in need, (err, need and len(need)))
+    for w in (adm, sw, lr, ln): w.close()
+
+r = Relay("sync_enabled = 1\n")
+participants(r)
+r.stop()
 
 # ---- wot = off (the harness default): the follow rule still applies -----------
 r = Relay("")

@@ -384,5 +384,25 @@ check("USR2: events published after the exec are mirrored", {e["id"] for e in af
       f"{len({e['id'] for e in after} & got)}/20")
 Z.stop(); Uz.stop()
 
+# ---- DMs are never pushed (XΞS t93u: retrievable only by their participants) -----
+Ud = Upstream()
+Dr = Relay(FAST + f"mirror = {Ud.url} push\n")
+da, dx = Key(), Key()
+wd = WS(Dr.port)
+wd.publish(dx.ev("", 3, [["p", da.pk]]))
+wd.auth(da, "ws://127.0.0.1:%d" % Dr.port)
+note = da.ev("a public note", 1, [], int(time.time()))
+dm4 = da.ev("cipher", 4, [["p", dx.pk]], int(time.time()))
+wrap = Key().ev("wrap", 1059, [["p", dx.pk]], int(time.time()))
+eph = Key().ev("wrap", 21059, [["p", dx.pk]], int(time.time()))
+res = [wd.publish(e) for e in (note, dm4, wrap, eph)]
+check("DM push: the note and the DMs are stored here", all(m and m[2] is True for m in res[:3]), res)
+until(lambda: Ud.seen, 15, ok=lambda s: note["id"] in s)
+until(lambda: metric(Dr, "mirror_lag", Ud.url), 5, ok=lambda v: v == 0)
+time.sleep(0.5)
+check("DM push: the note is mirrored", note["id"] in Ud.seen, len(Ud.seen))
+check("DM push: kind 4 and the gift wraps are not", dm4["id"] not in Ud.seen and wrap["id"] not in Ud.seen, len(Ud.seen))
+wd.close(); Dr.stop(); Ud.stop()
+
 for u in (U, U2, Ua, Ut, Uau, Uno, Um, Us, Up): u.stop()
 sys.exit(summary())

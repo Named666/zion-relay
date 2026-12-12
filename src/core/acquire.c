@@ -925,7 +925,11 @@ static void push_backoff(mir_t *m, long long now) {
     m->retry_at_ms = now + jitter(m->retry_backoff_ms);
 }
 
-/* scan_seq row: send it or skip it. false: the window or the output is full. */
+static bool dm_kind(long k);
+/* scan_seq row: send it or skip it. false: the window or the output is full.
+ * DMs (kinds 4, 1059, 21059) are never pushed: they are retrievable only by
+ * their participants on this relay (XΞS t93u), and the upstream is a third
+ * party that would serve them by its own rules. */
 static bool push_row(int64_t seq, const event_t *ev, bool from_relay, void *arg) {
     mir_t *m = (mir_t *) arg;
     sess_t *s = &sess[m->si];
@@ -933,7 +937,7 @@ static bool push_row(int64_t seq, const event_t *ev, bool from_relay, void *arg)
     if (++m->scanned > PUSH_SCAN_MAX) { m->budget_out = true; return false; }
     uint8_t id[32];
     if (from_relay || !hex_decode(ev->id, 32, id) ||
-        event_has_tag(ev, "-", NULL) || (!m->f_all && !relay_core_filter_match(&m->f, ev))) {
+        event_has_tag(ev, "-", NULL) || dm_kind(ev->kind) || (!m->f_all && !relay_core_filter_match(&m->f, ev))) {
         pushq_skip(&m->q, seq);
         ng_atomic_fetch_add_explicit(&m->m_skipped, 1, NG_MO_RELAXED);
         return true;

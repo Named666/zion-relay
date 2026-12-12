@@ -15,7 +15,7 @@
  *   0  ring 0 only
  *   N  rings 0..N (default 3)
  * DMs (kinds 4, 1059, 21059) are not judged here: nip17.c admits them from
- * a NIP-42 authenticated sender whom every recipient follows, at every
+ * a NIP-42 authenticated sender whom every "p" user follows, at every
  * depth and with wot off (XΞS t92u; it replaces the old depth-0 DM rule and
  * "gift wraps to the owner from anyone"). Exempt at
  * every depth: the owner, the relay's own key, NIP-86 admins and allowed

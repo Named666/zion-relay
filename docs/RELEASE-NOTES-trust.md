@@ -45,10 +45,9 @@ wrap) is accepted only when all of the following hold:
    `blocked: this pubkey is banned from this relay`. haven checks the
    authenticated user against its ban list the same way (policies.go
    MustNotBeBannedToPost).
-4. **The event names its recipients in "p" tags** (64 lowercase hex, at most
-   16 distinct; more → `restricted: at most 16 recipients per DM here`,
-   none or malformed → `invalid:`).
-5. **Every recipient X other than A has a stored kind 3 that p-tags A.**
+4. **The event names its recipients in "p" tags** (64 lowercase hex; none or
+   malformed → `invalid:`; there is no limit on how many, XΞS t93u).
+5. **Every "p" user X other than A has a stored kind 3 that p-tags A.**
    - No stored kind 3 →
      `restricted: recipient <16 hex>... has no follow list here; they receive DMs only from people they follow`.
    - A kind 3 that does not name A → `restricted: recipient <16 hex>... does not follow you; ...`.
@@ -60,8 +59,9 @@ Kinds 13 (seal) and 14 (chat rumor) are refused with `invalid:`. NIP-17 and
 NIP-59 say they travel only inside a wrap. A bare 13 or 14 on a relay is a
 client bug that leaks the sender, or the rumor itself.
 
-**The read side is unchanged.** Kinds 4, 1059 and 21059 are served only to an
-authenticated author or "p" recipient. A REQ or COUNT for them without AUTH
+**The read side** (XΞS t93u, section 7.1): kinds 4, 1059 and 21059 are served
+only to the conversation's authenticated participants: a kind 4's author and
+"p" users, a wrap's "p" users only (its author is a throwaway key). A REQ or COUNT for them without AUTH
 gets `CLOSED auth-required:`, a kind-less REQ withholds them and ends with the
 NIP-67 "auth" hint, and live delivery goes to the authenticated recipient
 only. tests/test_dm.py covers this.
@@ -79,8 +79,8 @@ new or changed kind 3 takes effect on the next DM.
 | AUTH before a DM is accepted | XΞS t92u | NIP-59 line 104 recommends exactly this: wraps use random keys, so only AUTH gives the relay a sender to judge |
 | sender must be followed by the recipient | XΞS t92u | consent is the recipient's own follow list, which is stronger and more personal than the owner's graph |
 | applies to every recipient X, not only the owner | XΞS t92u ("Users", plural) | |
-| all recipients must follow A (not "any") | first principles | otherwise A could reach a stranger by adding one friend's p tag; NIP-17 wraps carry one p tag each anyway (17.md "Encrypting"), so this only constrains non-standard multi-p events |
-| 16-recipient cap | first principles | bounds the per-event work (one indexed read per recipient) on a worker; NIP-04 kind 4 has one recipient and NIP-17 wraps have one each, so real clients never get near it |
+| every "p" user must follow A (not "any") | first principles (mine, not asked for); XΞS t93u objected to "every recipient follows ... with a cap", see 7.1 | otherwise A could reach a stranger by adding one friend's p tag; standard events have one p tag (17.md:23, 59.md), so it only constrains nonstandard multi-p events |
+| ~~16-recipient cap~~ | mine, removed by XΞS t93u ("there should be no cap") | work is one indexed read per p tag, bounded by max_event_tags, not by a recipient cap |
 | kind 4 pubkey == A | first principles | otherwise anyone authenticated could replay or relay another person's signed kind 4 |
 | 13/14 refused | first principles + NIP-17/59 text | never valid outside a wrap |
 | nip42 = 0 → no DMs | follows from the rule | without AUTH there is no sender to check; `restricted:`, because no AUTH can be offered |
@@ -134,8 +134,8 @@ Where we differ, and why:
 |---|---|---|
 | A follows X but **X's kind 3 is not stored yet** | refused (`restricted: ... has no follow list here`) | X's consent lives in X's list, not A's. Once X's kind 3 arrives (published by X, or fetched by trust-first acquisition when X is a member), the next attempt is accepted. A client that retries later succeeds; the refusal text says why |
 | **recipient with no kind 3 at all** | refused | no consent signal; NIP-17 treats a user without inbox relays as not ready |
-| **multi-recipient kind 4** | every p must follow A | NIP-04 defines one recipient; extra p tags are non-standard |
-| **1059 with several p tags** | every p must follow A | NIP-17 makes one wrap per recipient, each with one p tag |
+| **multi-recipient kind 4** | every p user must follow A, any number of them | NIP-04 defines one receiver; extra p tags are nonstandard (7.1) |
+| **1059 with several p tags** | every p user must follow A, any number of them | NIP-17 makes one wrap per recipient, each with one p tag; shared fate on delete (7.1) |
 | **kinds 13 / 14** | never stored (`invalid:`) | they are only valid inside a wrap |
 | **kind 5 deletes of DMs** | kind 5 is not a DM kind, so it goes through the normal rules (WoT when on). A recipient deletes a wrap addressed to them, and the author deletes their own kind 4 (NIP-09, test_dm / test_nips) | under wot = on a recipient is a member, so their kind 5 is accepted |
 | **NIP-17 clients that do not AUTH** | their DMs are refused with `auth-required:` | NIP-59 line 104 says clients SHOULD authenticate to such relays. We have not tested specific clients. A client that does not answer the challenge sees the OK false with the reason and the DM is not stored |
@@ -144,7 +144,7 @@ Where we differ, and why:
 | **imported or mirrored DMs** | never admitted, and acquisition no longer asks for them (section 3) | an import has no authenticated sender |
 | **SIGUSR2 handover** | AUTH state survives (conn_save / conn_restore); a DM sent after the exec on the same connection is accepted | test_dm "handover" |
 | **recipient replaces or deletes their kind 3** | effective on the next DM | the check reads the stored list every time |
-| **mirror push** | stored DMs are pushed by a push line whose filter matches them; an upstream with this same rule refuses them (the mirror authenticates as the relay key, which the recipient does not follow) | known limitation, see section 6 |
+| **mirror push** | DM kinds are never pushed (XΞS t93u, 7.1, 7.4) | a push would hand DMs to a third party |
 
 ### 1.6 Privacy cost
 
@@ -326,12 +326,9 @@ runs when the operator turns the firehose on.
 ## 6. Known limitations and open questions for the owner
 
 - **Kind 4**: keep it (now) or refuse it like haven.
-- **Mirror push of DMs** to an upstream that enforces this same rule is
-  refused there, because the mirror authenticates as the relay key. Options:
-  exclude DM kinds from push lines by default, or keep the operator's filter
-  as it is (now).
-- **The 16-recipient cap** and the **all-recipients** rule: both first
-  principles, not asked for.
+- **Mirror push of DMs**: now skipped (7.4).
+- **The 16-recipient cap**: removed (7.1). The **all-recipients** rule for
+  nonstandard multi-p events is kept pending XΞS (7.6).
 - **acquire_interest_max = 2000** for WoT relays.
 - **The fetch REQ for missing lists goes to every open upstream** (not
   outbox), by design: the missing list is usually the author's 10002 itself.
@@ -340,3 +337,246 @@ runs when the operator turns the firehose on.
 - **Kind 10050** (NIP-17 DM inbox relays) is stored like any replaceable
   event. The relay does not check that it is listed in X's 10050 before
   accepting a DM for X. NIP-17 puts that duty on clients.
+
+## 7. t93u: answers, the DM read rule, and what changed
+
+XΞS's pt93u asked five things. Point 2 changed code; the rest are analysis
+(not implemented). File:line references are to commit d485a3c plus this change.
+
+### 7.1 Change: participants only, and no recipient cap (XΞS t93u)
+
+> "It is not right to require that every recipient follows the sender, with a
+> cap of 16 recipients. I don't know where you got that from, but there should
+> be no cap. However, DMs between User 1 and User 2 should only be retrievable
+> by those two who were part of the conversation."
+
+**Where the multi-p handling and the cap came from.** Not from a NIP and not
+from XΞS: from me, in t92u, when the brief asked me to document "multi-recipient
+kind 4/1059 and 1059 with several p tags". The specs say there is no such thing:
+NIP-17 (17.md:23) wraps the chat message "to each receiver and the sender
+individually", and the wrap's tags are `[["p", "<recipient pubkey>"]]` (59.md:62-70),
+so a standard wrap has exactly one p tag and a group of N is N wraps plus one
+to self (17.md:106). The many-p tags live in the kind 14 rumor *inside* the
+seal (17.md:116), which the relay never sees. NIP-04 says the tags MUST
+identify "the receiver" (04.md:14). So multi-p events are nonstandard, and the
+old code defended against them with an array and a cap of 16 that no spec asks
+for. Both are gone.
+
+**The rule now.**
+- Admission (src/nips/nip17.c, nip17_dm_admit): unchanged base rule. An AUTH-ed
+  connection A; kind 4 signed by A; and **every "p" user X other than A follows
+  A**. For a standard event that is exactly one lookup, so the number of
+  conversations, participants in a group, and messages is unlimited. There is
+  no recipient cap in the code any more. A "p" value that is not 64 lowercase
+  hex is `invalid:` (before, only the length was checked).
+- Read (nip17_can_deliver): **kind 4: the author and the p users. Kinds
+  1059 / 21059: only the p users.** The wrap's pubkey is a random one-time key
+  (NIP-59), so "author" says nothing about a person; before this change the
+  wrap's throwaway key could read the wrap back, which is harmless but not what
+  "participants" means. Everything is checked per event, not per filter.
+
+**Why the multi-p rule is "all follow" and not "any" or "none".** A stored event
+is served to every p user (read rule). So an event naming X and Y reaches Y.
+Accepting it because X follows A would let A reach Y, who does not follow A,
+by adding X's tag, which breaks the base rule. The relay cannot know the sender
+of a wrap at read time (the wrap does not carry it and the AUTH is not stored),
+so it cannot serve X and withhold from Y. The only enforcement point is
+admission, per p user. "All follow" is therefore the base rule applied to each
+user the event is addressed to, not a second rule. It costs one indexed read per
+p tag, bounded by the existing max_event_tags (5000, src/util/ng_config.c:21),
+not by a recipient cap; an operator who wants less lowers max_event_tags. If
+XΞS prefers refusing every event with more than one p user (plus the sender's
+self tag), that is a one-line change and is the simplest option; it is the open
+question below.
+
+**Every read path** (all enforced by nip17_can_deliver unless noted; tests:
+tests/test_dm.py "part:"):
+
+| path | enforcement | code |
+|---|---|---|
+| REQ stored rows | can_deliver per row | src/core/relay_core.c:677 |
+| REQ before AUTH | CLOSED auth-required: when a filter names 4 / 1059 / 21059 | src/nips/nip17.c accept_query |
+| kind-less REQ | rows withheld per row; NIP-67 "auth" hint | relay_core.c:677, nip17.c eose_auth_hint |
+| live fanout | can_deliver in deliver() | relay_core.c:582 |
+| REQ by id / author / #p | the same per-row check (the filter is never trusted) | relay_core.c:677 |
+| COUNT | refused unless #p or authors is exactly [you]; a kind-less COUNT excludes 4 / 1059 / 21059 in SQL | nip17.c accept_query, src/storage/storage_query.c:293 |
+| NIP-77 NEG-OPEN | the reconciled set is built by relay_core_scan, which applies can_deliver | src/nips/nip77.c:208, relay_core.c:915 |
+| query cache | cache_unsafe: a result with a DM is never cached for others | nip17.c, relay_core.c:653 |
+| kind 5 | author deletes own kind 4; **p user** deletes a wrap (NIP-59); nobody else (test: non-participant kind 5 deletes nothing) | src/nips/nip09.c:126-160 |
+| projections, search | kinds 4 / 1059 are not projected (only 1, 3, 6, 7, 16, 10002: src/storage/storage_sqlite.c:237-264) and kind-less search is withheld per row | |
+| acquire / mirror pull | DM kinds are cut from the filters (never imported) | src/core/acquire.c:1821 |
+| **mirror push** | **was a leak: push_row sent every stored event the filter matched, DMs included, to a third-party relay. Now skips kinds 4 / 1059 / 21059** (counted in mirror_skipped_total) | src/core/acquire.c:933-940 |
+| operator tools (segment export, backup, sqlite file) | not network reads; whoever holds the database holds the DMs (kind 4 sender and recipient in the clear, wraps' recipient) | |
+
+**Shared fate of a nonstandard multi-p wrap.** A p user may delete the wrap
+(nip09.c:126), and that removes it for the other p users too, as the event is
+one row. With standard wraps (one p) this cannot happen. Documented, not changed.
+
+### 7.2 Kind 4: accept from the authenticated author, or refuse like haven?
+
+Not implemented; XΞS decides. What each option is:
+
+| | accept (now) | refuse like haven / wot-relay |
+|---|---|---|
+| NIP status | NIP-04 is "final, unrecommended", "deprecated in favor of NIP-17" (04.md:1-8, README) | follows the deprecation |
+| metadata | kind 4 puts sender, recipient and time in the clear on the stored event, forever, in the database, backups and segment exports; a wrap stores only the recipient. **On this relay the sender is known at admission either way** (AUTH is required for both, 1.6), so the extra leak is the persistent record, not the live exposure; reads are participants-only | no stored sender-recipient link for kind 4 |
+| clients | clients that only speak NIP-04 keep working. I could not check which current clients still send kind 4 offline; NIP-17 is the recommended path in the NIPs repo | a NIP-04-only client gets `OK false` and cannot DM here |
+| reference | strfry and khatru store kind 4 and only gate reads (strfry.conf:62-66; khatru policies/nip04.go: RejectKind04Snoopers). haven's inbox refuses it ("only gift wrapped DMs are supported", haven policies.go:OnlyGiftWrappedDMs, init.go:551) and wot-relay refuses it outright (main.go:216-218) | |
+| our cost | none beyond what exists: the same follow / AUTH checks, one line for author == AUTH (nip17.c) | deleting the kind-4 branch of the admission and the kind 4 reads; a config switch if it should be optional |
+| spam | covered: AUTH, the recipient's follow, participants-only read | covered more strongly |
+
+**Recommendation: keep accepting it** (the default now). The reasons haven
+refuses it (no read gating, no sender check, kind 4 spam) are exactly what our
+three rules fix, and refusing breaks NIP-04-only clients for a privacy gain
+that is small on a relay that learns the sender anyway. If XΞS wants the
+privacy-first position, add an operator switch (default accept) instead of a
+hard refusal, so a private relay can turn kind 4 off.
+
+### 7.3 What acquire_interest_max is
+
+It is the **cap on the number of authors in the "authors of interest" set**
+that the targeted (by-author) acquire REQs ask for. Nothing else.
+
+- **What it counts.** Distinct author pubkeys. With an explicit
+  `acquire_interest` list: the roots plus whom they follow, de-duplicated,
+  taken in key order. With `wot = on` and no acquire_interest: the web of
+  trust's accepted keys, exactly, nearest ring first (src/nips/wot.c
+  interest_authors; no follow expansion). Default 2000, range 1..20000
+  (src/util/ng_config.c:149, 563).
+- **Where it is used.** Three places, all in the writer-side job int_run
+  (src/core/acquire.c:645, 658, 666): the WoT callback that builds the root
+  list, the hinted-relay query, and the interest query. The last two pass it
+  as SQL `LIMIT ?2` (src/storage/storage_project.c, INTEREST_CTE and
+  INTEREST_EXACT).
+- **At the limit.** The set is cut silently at N. With WoT the cut is by
+  ring (nearest first, so the farthest are dropped); with the explicit list the
+  cut is by key order, which is arbitrary and can drop a root. Nothing is
+  logged at this cut. (A known quirk of the explicit-list path since the
+  projections work, not introduced here.)
+- **What it costs.** The list is split per upstream (by NIP-65 outbox where
+  known, otherwise every static upstream), then sliced into REQs of
+  `acquire_authors_per_req` = 200 authors (ng_config.c:151, acquire.c:716), at
+  most t_max_subs REQs per upstream (acquire.c:743-751). **Those REQ limits are
+  the real ceiling, and today they are lower than 2000**: with the firehose off,
+  t_max_subs = acquire_max_subs_per_relay (5) minus the fetch REQ (1) = **4**
+  (acquire.c:1937, 1946-1953), so **at most 4 x 200 = 800 authors per upstream**.
+  The other 1200 are dropped at the tail of each upstream's list with a log line
+  ("authors of interest over the REQ budget", acquire.c:745-749) and counted in
+  targeted_dropped. With the firehose on it is 2 x 200 = 400. So raising
+  acquire_interest_max alone does nothing; it takes acquire_max_subs_per_relay
+  or acquire_authors_per_req too. REQ size: 200 authors = 13.4 KB per REQ
+  (67 bytes per author). Upstream limits: strfry packs a filter's authors into at most
+  65535 bytes of 32-byte keys, so at most 2047 distinct authors per filter
+  (hoytech_strfry src/filters.h:42), and caps filters per REQ only when
+  filterValidation is enabled (strfry.conf:186-191, maxFiltersPerReq = 3);
+  ours accepts 5000 filter items and 10000 authors (ng_config.c:27-28,
+  relay_core.c:972). The 200 here is our own conservative default
+  (ng_config.c:151), not strfry's. Public relays set their own limits, which
+  this code does not discover (NIP-11 has no authors-limit field) and which I
+  could not check offline.
+- **Compare.** wot-relay bounds by network size: MAX_TRUST_NETWORK 40000 and
+  MAX_ONE_HOP_NETWORK 50000 (main.go:48-50, 340-349) and queries in batches of
+  500 authors (main.go:517, 617). haven does not bound: it puts the whole
+  whitelist into one filter (import.go:88), which is fine for an owner plus a
+  short list and breaks for a big graph.
+- **Recommendation.** Not a bug, but a mismatch: the default interest cap (2000)
+  exceeds what the default REQ budget can send (800) and the 1200 excess is
+  dropped with only a log line. Either lower the default to the budget (800)
+  and say so, or (better for a trust-first relay) raise acquire_max_subs_per_relay
+  to 8 when the firehose is off so 6 targeted REQs carry 1200, and log
+  once at startup when interest_max exceeds the REQ budget. Without a firehose
+  the live and backfill REQs are unused, so the budget is free. Not implemented;
+  it is one default and one log line, XΞS's call. The stale comment at
+  ng_config.c:138 ("live 1 + backfill 1 + fetch 1 + targeted 2") describes the
+  firehose-on split.
+
+### 7.4 The mirror feature
+
+- **Purpose.** Push (and pull) between relays with a durable per-upstream
+  cursor. XΞS made it REQUIRED on 2026-12-05 ("Push mirroring (strfry stream and
+  router, haven blastr) is REQUIRED", docs/STRATEGY.md:17, 126, 166; commit
+  0eb3d37 "mirror: push mirroring (and pull lines) with a durable per-upstream
+  cursor"). It replaces strfry stream/router and haven's blastr (docs/ARCHITECTURE.md
+  section 7, docs/DEPLOYMENT.md "Mirroring"): sync your stored events to an
+  archive, a team relay or a public relay, at least once, surviving restarts
+  (strfry's stream keeps a memory cursor and loses what is stored while down;
+  blastr is fire-and-forget).
+- **Why it authenticates as the relay key.** `auth` on a mirror line answers
+  the upstream's NIP-42 challenge with the relay's own key
+  (nostrogotho.conf "auth answers the upstream's NIP-42 challenge with the
+  relay's own key (relay_secret_key_file, required)"; src/core/acquire.c:1048
+  signs kind 22242; :2001 refuses a mirror auth line with no key). A push has no
+  user behind it: events come from many authors and the process has one
+  identity. Upstreams that require AUTH to write (paid, team, haven-style
+  private relays) are told to allow this relay's pubkey. There is no better key:
+  using a user's key would need that user online.
+- **Why push must skip DM kinds.** (Before this change it did not: push_row sent
+  every matching stored event, DMs included.) First, disclosure: the upstream is
+  a third party with its own read rules; an unfiltered push line would hand
+  every stored DM (kind 4 sender, recipient, time; wraps' recipient) to it, and
+  the participants-only read promise (7.1) ends at our process boundary.
+  Second, it cannot work: an upstream that applies this same DM rule refuses
+  them (the relay key is not the sender and the recipient does not follow it),
+  and any other would serve them by its own rules. Third, it matches the
+  inbound side, where DM kinds are never imported. Now `push_row` skips
+  kinds 4 / 1059 / 21059 (counted in `mirror_skipped_total`); test_mirror
+  "DM push".
+- **Conflicts with other features.**
+  - *DM rule:* resolved by the skip above. A push line that names DM kinds in
+    its filter is not refused at startup (only stripped for pull); push
+    simply never sends them.
+  - *WoT:* the upstream's own admission applies; ours judged the event at
+    admission and does not re-check on push. A key that left the WoT after its
+    event was stored is still pushed. Harmless (we serve it too), but real.
+  - *Bans:* a banned key's older stored events are pushed. Same as above: the
+    ban stops admission, not history.
+  - *Acquire:* events that came from an upstream are not pushed back to it
+    (from_relay, acquire.c:939); a URL cannot be both an acquire relay and a
+    pull line (config error, test_mirror).
+  - *NIP-77:* push does not use negentropy, it uses the cursor; ARCHITECTURE
+    section 7 lists negentropy for push as an open item. Repair (acquire_repair)
+    is pull-side only.
+  - *NIP-09 / NIP-62:* kind 5 and 62 are stored events and are pushed after the
+    event they delete, so an upstream that honours them converges. A delete
+    never reaches an upstream whose filter excludes kind 5.
+- **Compared to the references.** strfry router/stream (cmd_router.cpp:179,
+  cmd_stream.cpp:47): one REQ per group, no AUTH, memory cursor, ignores CLOSED.
+  haven blastr: broadcasts to a list. Ours: durable cursor, OK-aware retry,
+  AUTH, metrics.
+- **Recommendation.** Keep the feature and the skip. The only follow-ups worth
+  considering: re-check ban / WoT at push time (not a clear bug), and a
+  documented operator opt-in for pushing DMs between two of your own relays
+  (not implemented; it would need an authenticated sender those relays accept).
+
+### 7.5 Keeping 96f6b4f (no kind 4 in the acquire filter) and 4293ba4 (no empty first backfill)
+
+First principles: an acquirer should ask for what it can admit and should not
+ask for an empty interval.
+
+- **96f6b4f.** Cost of keeping: a DM-only pull is impossible (the upstream's DMs
+  cannot be mirrored in). Cost of reverting: on any DM-gating upstream (strfry
+  with restrictedReadKinds, khatru with RejectKind04Snoopers, haven's inbox) a
+  REQ that names kind 4 without AUTH is answered CLOSED, which per NIP-01 ends
+  the whole subscription, so every other kind in that filter is lost too
+  (that was the 57652c4 regression). Admission makes the import pointless anyway
+  (an import has no authenticated sender). References: haven imports by author
+  and by kind-less #p (import.go:87-91, 168-172), never naming kind 4, which
+  avoids the CLOSED; strfry router sends the operator's filter verbatim and
+  would die the same way (cmd_router.cpp:179, 426); khatru has no importer.
+  Recommendation: keep (done, and extended to every acquire_filter and pull
+  filter with a warning).
+- **4293ba4.** Cost of keeping: none found; the skipped range is empty by
+  construction. Cost of reverting: an empty range is a REQ the upstream answers
+  with an immediate EOSE, which our state machine took as "backfill finished",
+  dropping the live page's extension. Any relay avoids an empty interval; strfry
+  router sends limit 0, live only (cmd_router.cpp:176-179), and haven imports
+  forward in 240-hour windows (import.go:81-86). Recommendation: keep.
+
+### 7.6 Open questions for XΞS (t93u)
+
+1. Multi-p events: keep "every p user must follow the sender" (now), or refuse
+   any event with more than one non-self p tag (simplest; standard clients are
+   unaffected).
+2. Kind 4: keep accepting (recommended) or add an operator switch to refuse it.
+3. acquire_interest_max: align defaults with the REQ budget (see 7.3).
+4. Re-check bans and WoT when pushing old events (7.4).
