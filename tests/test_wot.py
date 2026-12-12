@@ -222,6 +222,24 @@ def main():
     open(conf, "w").write("relay_name = x\n")
     p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
     check("D --check-config fails without an owner (the default wot = on)", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
+    # XΞS t90u (b): the generated relay key is an optional placeholder, never the owner.
+    # Start once with wot = off so main.c generates nsec.key and writes relay_self into the
+    # config; then the same config with wot = on (and --check-config) must still refuse.
+    r = Relay("")
+    r.stop()
+    txt = open(r.conf).read()
+    check("D t90u: the placeholder key and relay_self exist", os.path.exists(os.path.join(r.dir, "nsec.key")) and
+          re.search(r"(?m)^relay_self\s*=\s*npub1", txt) is not None, txt[-300:])
+    open(r.conf, "w").write(re.sub(r"(?m)^wot\s*=.*$", "wot = on", txt))
+    p = subprocess.run([BIN, "--config", r.conf, "--db", r.db, "--check-config"], capture_output=True, text=True, timeout=30)
+    check("D t90u: --check-config with only a placeholder key refuses", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
+    p = subprocess.run([BIN, "--port", "0", "--config", r.conf, "--db", r.db], capture_output=True, text=True, timeout=30, cwd=r.dir)
+    check("D t90u: startup with only a placeholder key refuses", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
+    check("D t90u: the placeholder is not an owner (no wot line was logged)", "wot: depth" not in p.stdout + p.stderr)
+    # an explicit relay_secret_key_file (a chosen relay key) is not an owner either
+    open(r.conf, "w").write("wot = on\nrelay_secret_key_file = %s\n" % os.path.join(r.dir, "nsec.key"))
+    p = subprocess.run([BIN, "--port", "0", "--config", r.conf, "--db", r.db], capture_output=True, text=True, timeout=30, cwd=r.dir)
+    check("D t90u: a relay key without owner = ... refuses too", p.returncode != 0 and "set owner = <npub> or wot = off" in p.stderr, p.stderr[-300:])
     # XΞS t91u: wot on and acquire unset -> acquisition on (a local dead upstream: nothing leaves the box);
     # an explicit acquire = 0 is respected; wot off leaves the default (off)
     up = "acquire_relays = ws://127.0.0.1:1\nacquire_reconnect_min_ms = 1000\nacquire_reconnect_max_ms = 2000\n"

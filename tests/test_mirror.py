@@ -328,8 +328,11 @@ else:
 def refused(conf):
     try: r = Relay(conf); r.stop(); return "started"
     except RuntimeError as e: return str(e).strip().splitlines()[-1]
+# The relay always has a signing key now: main.c generates an optional placeholder
+# nsec.key beside the config when none is set (XΞS t90u), so "no relay key" is
+# unreachable through the binary and mirror ... auth starts with the placeholder.
 msg = refused(f"mirror = {U.url} push auth\n")
-check("auth without a relay key: refused", "no relay key" in msg, msg[-200:])
+check("auth with only the generated placeholder key: starts", msg == "started", msg[-200:])
 msg = refused(f"mirror = {U.url} push\nmirror = {U.url} pull\n")
 check("the same URL twice: refused", "listed twice" in msg, msg[-200:])
 msg = refused(f"acquire = 1\nacquire_relays = {U.url}\nmirror = {U.url} both\n")

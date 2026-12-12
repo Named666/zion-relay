@@ -42,8 +42,9 @@ r.stop()
 r = Relay("nip42 = 0\nsearch = 0\nnip86 = off\n")
 _, body = r.http("/", {"Accept": "application/nostr+json"})
 sn = json.loads(body).get("supported_nips")
-want = [n for n, _, _, when in rows if when == "yes"]
-check("all options off: supported_nips == the unconditional rows", sn == want, (sn, want))
+# "when relay_secret_key_file is set" is always true now: main.c generates a placeholder key
+want = [n for n, _, _, when in rows if when == "yes" or when == "when relay_secret_key_file is set"]
+check("all options off: supported_nips == the unconditional rows + the relay-key rows (placeholder key)", sn == want, (sn, want))
 r.stop()
 os.unlink(key)
 sys.exit(summary())

@@ -208,7 +208,7 @@ def nip11():
           and "access-control-allow-methods:" in low, head)
     sn = d.get("supported_nips", [])
     check("supported_nips under the defaults (registry), sorted", sn == sorted(sn) and
-          sn == [1, 2, 9, 11, 12, 13, 16, 17, 20, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91], sn)
+          sn == [1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91], sn)   # 29: the placeholder key is always there
     check("client-side / renumbered NIPs not advertised (3, 5, 15, 22, 28)",
           not any(n in sn for n in (3, 5, 15, 22, 28)), sn)
     check("no field removed from 11.md unless configured", not any(k in d for k in
@@ -652,11 +652,13 @@ def nip29():
     m = w.publish(alice.ev("x", 9, [["h", "pizza"]]))
     check("writing to the deleted group -> invalid:", m[2] is False and m[3].startswith("invalid:"), m)
     r.stop()
+    # main.c always has a relay key (an optional generated placeholder, XΞS t90u), so
+    # "without a relay key" is unreachable through the binary: groups are on, 29 declared
     r = Relay(); w = WS(r.port)
     m = w.publish(alice.ev("", 9007, [["h", "g"]]))
     _, d = nip11_doc(r)
-    check("without a relay key: unsupported:, 29 not declared", m[2] is False and m[3].startswith("unsupported:") and
-          29 not in d.get("supported_nips", []), m)
+    check("only the generated placeholder key: groups work, 29 declared", m[2] is True and
+          29 in d.get("supported_nips", []), m)
     r.stop()
 
 

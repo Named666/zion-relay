@@ -1,4 +1,4 @@
-"""NIP-77 repair in the acquirer (acquire_repair_secs): an upstream event
+"""NIP-77 repair in the acquirer (acquire_repair_secs; acquisition itself starts 24 h back, so "late" means older than that): an upstream event
 published late with a created_at before the live REQ's since (backdated or
 delayed) is not delivered by the live stream; the periodic negentropy
 reconcile of the acquire_filter window finds it and the on-demand fetch path
@@ -33,11 +33,11 @@ def published(up, ev):
 up = Relay("sync_enabled = 1\n")
 first = k.ev("before", 1, [], now - 30)
 check("upstream: first event", published(up, first))
-c = catcher(up, "acquire_repair_secs = 1\nacquire_repair_window_secs = 86400\n")
+c = catcher(up, "acquire_repair_secs = 1\nacquire_repair_window_secs = 345600\n")
 check("live stream delivers the first event", has(c, first["id"], 30))
-late = k.ev("backdated", 1, [], now - 7200)                 # before the live since (now - overlap)
-old = k.ev("out of window", 1, [], now - 3 * 86400)          # outside the repair window
-dm = k.ev("cipher", 4, [["p", Key().pk]], now - 7000)
+late = k.ev("backdated", 1, [], now - 2 * 86400)            # before the live since: acquisition starts 24 h back (57652c4, intended: XΞS t90u)
+old = k.ev("out of window", 1, [], now - 10 * 86400)         # outside the repair window (4 days here)
+dm = k.ev("cipher", 4, [["p", Key().pk]], now - 2 * 86400 + 100)
 for e in (late, old, dm): published(up, e)
 check("backdated event arrives through NIP-77 repair", has(c, late["id"], 40))
 check("event outside the repair window is not fetched", not has(c, old["id"], 3))
@@ -55,7 +55,7 @@ up = Relay("sync_enabled = 1\n")
 published(up, first)
 c = catcher(up)
 has(c, first["id"], 30)
-late2 = k.ev("backdated 2", 1, [], now - 7100)
+late2 = k.ev("backdated 2", 1, [], now - 2 * 86400 + 200)   # older than the 24 h acquisition window
 published(up, late2)
 check("repair off (default): the backdated event is not fetched", not has(c, late2["id"], 4))
 c.stop(); up.stop()
