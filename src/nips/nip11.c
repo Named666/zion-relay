@@ -8,6 +8,7 @@
 #include "ng_config.h"
 #include "crypto.h"
 #include "nip86.h"
+#include "wot.h"
 #include "nip05.h"
 #include "nip_registry.h"
 
@@ -116,7 +117,7 @@ char *nip11_render(void) {
     json_builder_object_key_bool(&b, "payment_required", false);
     /* 11.md: a condition users must meet to write, "including ...
      * min_pow_difficulty"; ordinary anti-spam does not count. */
-    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted() || nip05_enforced() ||
+    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted() || nip05_enforced() || wot_enforced() ||
                                                           info->min_pow_difficulty > 0);
     /* Seconds before / after now an accepted created_at may lie; 0 = no
      * limit, so the key is left out (a 0 would read as "now only"). */

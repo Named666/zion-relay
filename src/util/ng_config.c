@@ -94,7 +94,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
     KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
     KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
-    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(verified); KEEP(mirror);
+    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(verified); KEEP(wot); KEEP(mirror);
     KEEP(limits.max_message_length); KEEP(limits.search); KEEP(limits.tag_index_letters);
     KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
@@ -117,6 +117,8 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->verified.verify_expiration = 7 * 86400;            /* nostr-rs-relay's documented examples: 1 week, 24 hours, 20 failures */
     cfg->verified.verify_update_frequency = 86400;
     cfg->verified.max_consecutive_failures = 20;
+    cfg->wot.minimum_followers = 3;                         /* haven .env.example */
+    cfg->wot.refresh_interval = 3600;
     limits_defaults(&cfg->limits);
     info_defaults(&cfg->info);
     cfg->policy.event_ip_burst = 60;
@@ -443,7 +445,7 @@ static bool decode_npub(const char *npub, char hex[65]) {
     return true;
 }
 
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_KEYLIST } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -571,6 +573,10 @@ static const cfg_key_t keys[] = {
     { "verified_users_tls_ca_file", K_STR, 0, sizeof(((ng_verified_t *) 0)->tls_ca_file), F(verified.tls_ca_file) },
     { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
     { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
+    { "wot_depth",          K_INT,     0, 3,                           F(wot.depth) },
+    { "wot_roots",          K_KEYLIST, 0, sizeof(((ng_wot_t *) 0)->roots), F(wot.roots) },
+    { "wot_minimum_followers", K_INT,  1, 1000000,                     F(wot.minimum_followers) },
+    { "wot_refresh_interval", K_DUR,   60, 30 * 86400,                 F(wot.refresh_interval) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
     { "mirror",             K_MIRROR,  0, sizeof(((ng_config_t *) 0)->mirror), F(mirror) },
 };
@@ -665,6 +671,32 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         if (ng_mirror_count(field) >= NG_MIRROR_MAX || have + (have ? 1 : 0) + n >= k->hi) return NG_E_RANGE;
         if (have) field[have++] = '\n';
         memcpy(field + have, value, n + 1);
+        return NG_OK;
+    }
+    case K_KEYLIST: {                           /* hex or npub keys, comma/space separated; stored as lowercase hex, comma separated */
+        char out[NG_WOT_MAX_ROOTS * 65 + 1];
+        size_t o = 0;
+        out[0] = '\0';
+        for (const char *p = value; *p;) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            const char *e = p;
+            while (*e && *e != ',' && *e != ' ' && *e != '\t') e++;
+            size_t n = (size_t) (e - p);
+            if (!n) break;
+            char tok[80], hex[65];
+            if (n >= sizeof tok) return NG_E_INVALID;
+            memcpy(tok, p, n); tok[n] = '\0';
+            if (n == 63) { if (!decode_npub(tok, hex)) return NG_E_INVALID; }
+            else if (n == 64) {
+                for (size_t i = 0; i <= 64; i++) hex[i] = (tok[i] >= 'A' && tok[i] <= 'F') ? (char) (tok[i] + 32) : tok[i];
+                if (!hex_is(hex, 64)) return NG_E_INVALID;
+            } else return NG_E_INVALID;
+            if (o + 65 + 1 > k->hi) return NG_E_RANGE;
+            if (o) out[o++] = ',';
+            memcpy(out + o, hex, 64); o += 64; out[o] = '\0';
+            p = e;
+        }
+        memcpy(field, out, o + 1);
         return NG_OK;
     }
     case K_NPUB:

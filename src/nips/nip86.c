@@ -98,6 +98,7 @@
 #include "event_tags.h"
 #include "keyset.h"
 #include "ng_config.h"
+#include "wot.h"
 #include "ratelimit.h"
 #include "relay_core.h"
 #include "platform/ng_atomic.h"
@@ -377,7 +378,8 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     if (active(L_ALLOW_KIND) && !join && !in_set(L_ALLOW_KIND, kk)) {
         snprintf(reason, rs, "blocked: kind %d is not allowed on this relay", ev->kind); return false;
     }
-    if (active(L_ALLOW_PK) && !join && !hex_in(L_ALLOW_PK, ev->pubkey) && !nip43_is_member(ev->pubkey)) {
+    /* the allow list, NIP-43 members and the web of trust are one union (docs/WOT.md) */
+    if (active(L_ALLOW_PK) && !join && !hex_in(L_ALLOW_PK, ev->pubkey) && !nip43_is_member(ev->pubkey) && wot_hop(ev->pubkey) <= 0) {
         snprintf(reason, rs, "restricted: this pubkey is not allowed to publish on this relay"); return false;
     }
     return true;

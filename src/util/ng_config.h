@@ -188,6 +188,15 @@ typedef struct {
     char connect_to[128];       /* verified_users_connect_to: host:port every lookup connects to instead of the domain (tests, a local proxy) */
     int allow_private;          /* verified_users_allow_private: 1 = a domain may resolve to a loopback / private address (tests, LANs) */
 } ng_verified_t;
+/* Web of trust (src/nips/wot.c, docs/WOT.md): who may publish, from follow
+ * lists the relay stores. haven's WOT_* settings, lowercased. Off by default. */
+#define NG_WOT_MAX_ROOTS 16
+typedef struct {
+    int depth;                  /* wot_depth: 0 off (default) | 1 roots only | 2 roots + their follows | 3 also follows of follows */
+    char roots[NG_WOT_MAX_ROOTS * 65]; /* wot_roots: hex or npub, comma/space separated, stored as hex; "" = relay_pubkey */
+    int minimum_followers;      /* wot_minimum_followers: depth 3, how many depth-2 members must follow a key (default 3) */
+    int refresh_interval;       /* wot_refresh_interval: seconds between full rebuilds and fetches of missing lists (1 hour) */
+} ng_wot_t;
 /* Mirroring (docs/ARCHITECTURE.md "Mirroring"): one upstream per `mirror`
  * line, "<ws(s)://url> [push|pull|both] [auth] [from=now|from=start]
  * [<filter JSON object>]" (the filter runs to the end of the line). push
@@ -240,6 +249,7 @@ typedef struct {
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
     ng_acquire_t acquire;       /* upstream acquisition (see ng_acquire_t) */
     ng_verified_t verified;     /* NIP-05 verified users (see ng_verified_t) */
+    ng_wot_t wot;               /* web of trust (see ng_wot_t) */
     int projections;            /* projections: social projections without acquire (1); acquire = 1 implies on */
     char mirror[NG_MIRROR_MAX * NG_MIRROR_LINE]; /* mirror (repeatable): entries separated by '\n' */
 } ng_config_t;

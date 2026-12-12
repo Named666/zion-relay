@@ -1,0 +1,478 @@
+/* wot - web of trust: who may publish, from the follow lists (kind 3) the
+ * relay stores. docs/WOT.md is the spec; this is the whole implementation.
+ *
+ * Trusted set (haven's WOT_DEPTH levels, read from local storage only):
+ *   depth 1  the roots (wot_roots, else relay_pubkey)
+ *   depth 2  + every key a root's newest kind 3 follows
+ *   depth 3  + every key followed by at least wot_minimum_followers of the
+ *            depth-2 members (their newest kind 3 each, one vote per list)
+ * depth 0 (default) turns all of this off.
+ *
+ * Admission (accept_publish, any worker): one hash probe in an immutable
+ * snapshot under a read lock, O(1), no I/O. Exempt: relay_pubkey, the
+ * relay's own key, NIP-86 allowed authors and admins, NIP-43 members, and a
+ * gift wrap (kind 1059) addressed to a root (its author is a throwaway key,
+ * so the owner's DMs would otherwise all be refused). NIP-86 bans are a
+ * separate plugin and always win (any plugin's refusal refuses).
+ *
+ * Build: one thread with its own read-only connection. start() waits for
+ * the first build, so the relay never serves (nor resumes a live handover)
+ * without a snapshot. Rebuilt when a stored kind 3 / 5 / 62 comes from a
+ * key whose list is part of the graph (on_event_committed, writer thread:
+ * one probe and an atomic flag), at most every max(1 s, 10 x the last build
+ * time), and in full every wot_refresh_interval. After a full build the
+ * missing lists (graph authors with no stored kind 3) are asked of the
+ * acquisition upstreams (acquire_fetch, when acquire = 1); what arrives is
+ * stored through the normal pipeline and triggers the next rebuild.
+ * The writer is never touched: the snapshot is memory only and is rebuilt
+ * from the database after a restart or exec. */
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "wot.h"
+#include "nip_plugin.h"
+#include "nip43.h"
+#include "nip86.h"
+#include "acquire.h"
+#include "crypto.h"
+#include "hex.h"
+#include "json_lite.h"
+#include "ng_config.h"
+#include "platform/ng_atomic.h"
+
+#define CHUNK        500                /* authors per kind-3 scan */
+#define SCAN_CAP     100000
+#define FETCH_MAX    256                /* missing lists asked for per full build */
+#define POLL_MS      250
+#define HOP_MASK     0x7f
+#define HAS_LIST     0x80
+
+/* ---- the snapshot: open addressing on the first 8 key bytes ------------ */
+typedef struct { uint8_t k[32]; uint8_t hop; } slot_t;      /* hop 0 = empty */
+typedef struct {
+    slot_t *s;
+    size_t cap, n, n_hop[4], lists, missing;
+    long long built_at;
+    unsigned build_ms;
+} snap_t;
+
+static uint64_t h8(const uint8_t k[32]) { uint64_t h; memcpy(&h, k, 8); return h * 0x9E3779B97F4A7C15ull; }
+
+static slot_t *snap_find(const snap_t *t, const uint8_t k[32]) {
+    if (!t || !t->cap) return NULL;
+    for (size_t i = (size_t) h8(k) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
+        if (!t->s[i].hop) return NULL;
+        if (!memcmp(t->s[i].k, k, 32)) return &t->s[i];
+    }
+}
+
+static bool snap_grow(snap_t *t) {
+    size_t cap = t->cap ? t->cap * 2 : 1024;
+    slot_t *s = (slot_t *) calloc(cap, sizeof *s);
+    if (!s) return false;
+    for (size_t i = 0; i < t->cap; i++) {
+        if (!t->s[i].hop) continue;
+        size_t j = (size_t) h8(t->s[i].k) & (cap - 1);
+        while (s[j].hop) j = (j + 1) & (cap - 1);
+        s[j] = t->s[i];
+    }
+    free(t->s);
+    t->s = s; t->cap = cap;
+    return true;
+}
+
+/* Insert at hop (1..3) or lower an existing entry's hop. NULL on OOM. */
+static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
+    slot_t *e = snap_find(t, k);
+    if (e) {
+        if ((e->hop & HOP_MASK) > hop) { t->n_hop[e->hop & HOP_MASK]--; t->n_hop[hop]++; e->hop = (uint8_t) ((e->hop & HAS_LIST) | hop); }
+        return e;
+    }
+    if ((t->n + 1) * 2 > t->cap && !snap_grow(t)) return NULL;
+    size_t i = (size_t) h8(k) & (t->cap - 1);
+    while (t->s[i].hop) i = (i + 1) & (t->cap - 1);
+    memcpy(t->s[i].k, k, 32);
+    t->s[i].hop = (uint8_t) hop;
+    t->n++; t->n_hop[hop]++;
+    return &t->s[i];
+}
+
+static void snap_free(snap_t *t) { if (t) { free(t->s); free(t); } }
+
+/* ---- depth-3 vote counts: 8-byte key prefix, one vote per list ---------- */
+typedef struct { uint64_t k; uint32_t votes, last; } vote_t;
+typedef struct { vote_t *v; size_t cap, n; } votes_t;
+
+static vote_t *votes_get(votes_t *m, uint64_t k) {
+    k |= 1;
+    if ((m->n + 1) * 2 > m->cap) {
+        size_t cap = m->cap ? m->cap * 2 : 4096;
+        vote_t *nv = (vote_t *) calloc(cap, sizeof *nv);
+        if (!nv) return NULL;
+        for (size_t i = 0; i < m->cap; i++) {
+            if (!m->v[i].k) continue;
+            size_t j = (size_t) (m->v[i].k * 0x9E3779B97F4A7C15ull) & (cap - 1);
+            while (nv[j].k) j = (j + 1) & (cap - 1);
+            nv[j] = m->v[i];
+        }
+        free(m->v); m->v = nv; m->cap = cap;
+    }
+    size_t i = (size_t) (k * 0x9E3779B97F4A7C15ull) & (m->cap - 1);
+    while (m->v[i].k && m->v[i].k != k) i = (i + 1) & (m->cap - 1);
+    if (!m->v[i].k) { m->v[i].k = k; m->n++; }
+    return &m->v[i];
+}
+
+/* ---- p tags ------------------------------------------------------------- */
+/* cb(key) for every ["p", <64 hex>, ...] tag of a tags array. */
+static void each_p(const char *tags, size_t len, void (*cb)(const uint8_t k[32], void *arg), void *arg) {
+    if (!tags || len < 2) return;
+    jstr_t arr = jl_str_n(tags, len), tag, el;
+    for (size_t o = 0; (o = jl_next(arr, o, NULL, &tag)) != 0;) {
+        if (tag.len < 2 || tag.buf[0] != '[') continue;
+        size_t t = jl_next(tag, 0, NULL, &el);
+        if (!t || el.len != 3 || memcmp(el.buf, "\"p\"", 3)) continue;
+        if (!jl_next(tag, t, NULL, &el) || el.len != 66 || el.buf[0] != '"') continue;
+        uint8_t k[32];
+        if (hex_decode(el.buf + 1, 32, k)) cb(k, arg);
+    }
+}
+
+/* ---- state -------------------------------------------------------------- */
+static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+static snap_t *cur;                     /* under lock; replaced whole, never edited */
+static storage_context_t *store;
+static ng_atomic_bool dirty;
+static ng_atomic_ullong c_builds, c_refused;
+
+static int depth(void) { return ng_cfg()->wot.depth; }
+bool wot_enforced(void) { return depth() > 0; }
+
+/* hop of pk in the current snapshot (0 = not trusted, -1 = no snapshot). */
+static int hop_of(const uint8_t k[32]) {
+    pthread_rwlock_rdlock(&lock);
+    int h = -1;
+    if (cur) { const slot_t *e = snap_find(cur, k); h = e ? (e->hop & HOP_MASK) : 0; }
+    pthread_rwlock_unlock(&lock);
+    return h;
+}
+
+int wot_hop(const char *pk) {
+    uint8_t k[32];
+    if (!pk || strlen(pk) != 64 || !hex_decode(pk, 32, k)) return 0;
+    return hop_of(k);
+}
+
+void wot_stats(wot_stats_t *out) {
+    memset(out, 0, sizeof *out);
+    pthread_rwlock_rdlock(&lock);
+    if (cur) {
+        out->trusted = cur->n; out->roots = cur->n_hop[1]; out->follows = cur->n_hop[2]; out->fof = cur->n_hop[3];
+        out->lists = cur->lists; out->missing = cur->missing; out->built_at = cur->built_at; out->build_ms = cur->build_ms;
+        out->bytes = cur->cap * sizeof(slot_t);
+    }
+    pthread_rwlock_unlock(&lock);
+    out->builds = (unsigned long long) ng_atomic_load(&c_builds);
+    out->refused = (unsigned long long) ng_atomic_load(&c_refused);
+}
+
+/* The configured roots as hex (wot_roots, else relay_pubkey); count. */
+static int roots_of(char (*out)[65], int max) {
+    const char *list = ng_cfg()->wot.roots[0] ? ng_cfg()->wot.roots : ng_info()->pubkey;
+    int n = 0;
+    for (const char *p = list; *p && n < max;) {
+        while (*p == ',' || *p == ' ') p++;
+        if (strlen(p) < 64) break;
+        memcpy(out[n], p, 64); out[n][64] = '\0';
+        uint8_t k[32];
+        if (hex_decode(out[n], 32, k)) n++;
+        p += 64;
+    }
+    return n;
+}
+
+/* ---- build -------------------------------------------------------------- */
+typedef struct {
+    snap_t *t;
+    votes_t votes;
+    int depth, k;
+    uint32_t list_no;
+    bool oom;
+    size_t peak_votes;
+} build_t;
+
+static build_t *bcur;                   /* the build in progress (the scan callback has no argument) */
+
+static void add_follow(const uint8_t k[32], void *arg) {
+    build_t *b = (build_t *) arg;
+    if (!snap_put(b->t, k, 2)) b->oom = true;
+}
+
+static void add_vote(const uint8_t k[32], void *arg) {
+    build_t *b = (build_t *) arg;
+    const slot_t *e = snap_find(b->t, k);
+    if (e) return;                                  /* already trusted */
+    vote_t *v = votes_get(&b->votes, h8(k));
+    if (!v) { b->oom = true; return; }
+    if (v->last == b->list_no) return;              /* one vote per list */
+    v->last = b->list_no;
+    if (++v->votes >= (uint32_t) b->k && !snap_put(b->t, k, 3)) b->oom = true;
+}
+
+static void on_list(const char *json, const event_t *ev) {
+    (void) json;
+    build_t *b = bcur;
+    uint8_t a[32];
+    if (!b || !ev || ev->kind != 3 || !hex_decode(ev->pubkey, 32, a)) return;
+    slot_t *e = snap_find(b->t, a);
+    if (!e || (e->hop & HAS_LIST)) return;          /* not asked for, or a second list */
+    int hop = e->hop & HOP_MASK;
+    e->hop |= HAS_LIST;
+    b->t->lists++;
+    if (hop == 1 && b->depth >= 2) each_p(ev->tags_json, ev->tags_json_len, add_follow, b);
+    else if (hop == 2 && b->depth >= 3) { b->list_no++; each_p(ev->tags_json, ev->tags_json_len, add_vote, b); }
+}
+
+/* Scan the newest kind 3 of these authors into on_list. */
+static bool scan_lists(char **authors, size_t n) {
+    for (size_t i = 0; i < n; i += CHUNK) {
+        filter_t f;
+        int kind = 3;
+        memset(&f, 0, sizeof f);
+        f.kinds = &kind; f.kinds_count = 1;
+        f.authors = authors + i; f.authors_count = n - i < CHUNK ? n - i : CHUNK;
+        bool over = false;
+        if (store->scan_records(&f, SCAN_CAP, on_list, &over) != NG_OK) return false;
+    }
+    return true;
+}
+
+/* Hex of every snapshot key at this hop (malloc'd array of malloc'd strings). */
+static char **keys_at(const snap_t *t, int hop, size_t *n) {
+    char **v = (char **) malloc((t->n_hop[hop] + 1) * sizeof *v);
+    *n = 0;
+    if (!v) return NULL;
+    for (size_t i = 0; i < t->cap; i++) {
+        if ((t->s[i].hop & HOP_MASK) != hop) continue;
+        char *h = (char *) malloc(65);
+        if (!h) break;
+        hex_encode(t->s[i].k, 32, h);
+        v[(*n)++] = h;
+    }
+    return v;
+}
+
+static void keys_free(char **v, size_t n) { for (size_t i = 0; i < n; i++) free(v[i]); free(v); }
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* A new snapshot from the stored lists; NULL on a database error or OOM. */
+static snap_t *build(void) {
+    long long t0 = now_ms();
+    build_t b;
+    memset(&b, 0, sizeof b);
+    b.depth = depth(); b.k = ng_cfg()->wot.minimum_followers;
+    b.t = (snap_t *) calloc(1, sizeof *b.t);
+    if (!b.t) return NULL;
+    char roots[NG_WOT_MAX_ROOTS][65];
+    int nr = roots_of(roots, NG_WOT_MAX_ROOTS);
+    char *rp[NG_WOT_MAX_ROOTS];
+    for (int i = 0; i < nr; i++) {
+        uint8_t k[32];
+        hex_decode(roots[i], 32, k);
+        if (!snap_put(b.t, k, 1)) b.oom = true;
+        rp[i] = roots[i];
+    }
+    bool ok = !b.oom;
+    bcur = &b;
+    if (ok && b.depth >= 2) ok = scan_lists(rp, (size_t) nr);
+    if (ok && b.depth >= 3 && !b.oom) {
+        size_t n = 0;
+        char **h2 = keys_at(b.t, 2, &n);
+        ok = h2 && scan_lists(h2, n);
+        if (h2) keys_free(h2, n);
+    }
+    bcur = NULL;
+    b.peak_votes = b.votes.cap * sizeof(vote_t);
+    free(b.votes.v);
+    if (!ok || b.oom) {
+        fprintf(stderr, "wot: build failed (%s); the previous snapshot stays\n", b.oom ? "out of memory" : "database error");
+        snap_free(b.t);
+        return NULL;
+    }
+    size_t asked = b.t->n_hop[1] + (b.depth >= 3 ? b.t->n_hop[2] : 0);
+    b.t->missing = b.depth >= 2 && asked > b.t->lists ? asked - b.t->lists : 0;
+    b.t->built_at = (long long) time(NULL);
+    b.t->build_ms = (unsigned) (now_ms() - t0);
+    fprintf(stderr, "wot: %zu trusted (roots %zu, follows %zu, follows of follows %zu) from %zu lists, %zu missing; "
+            "built in %u ms, snapshot %zu KiB, vote table %zu KiB\n",
+            b.t->n, b.t->n_hop[1], b.t->n_hop[2], b.t->n_hop[3], b.t->lists, b.t->missing, b.t->build_ms,
+            b.t->cap * sizeof(slot_t) / 1024, b.peak_votes / 1024);
+    return b.t;
+}
+
+static void publish(snap_t *t) {
+    pthread_rwlock_wrlock(&lock);
+    snap_t *old = cur;
+    cur = t;
+    pthread_rwlock_unlock(&lock);
+    snap_free(old);
+    ng_atomic_fetch_add(&c_builds, 1);
+}
+
+/* Ask the upstreams for missing lists (roots first), when acquisition can. */
+static void fetch_missing(const snap_t *t) {
+    if (!t->missing || !acquire_fetch_enabled()) return;
+    char (*a)[65] = (char (*)[65]) malloc(FETCH_MAX * sizeof *a);
+    if (!a) return;
+    int n = 0;
+    for (int hop = 1; hop <= (depth() >= 3 ? 2 : 1); hop++)
+        for (size_t i = 0; i < t->cap && n < FETCH_MAX; i++)
+            if (t->s[i].hop == hop) hex_encode(t->s[i].k, 32, a[n++]);        /* hop without HAS_LIST */
+    if (n) {
+        bool asked = acquire_fetch(NULL, 0, (const char (*)[65]) a, n);
+        fprintf(stderr, "wot: asked the upstreams for %d missing follow list(s)%s\n", n, asked ? "" : " (none open)");
+    }
+    free(a);
+}
+
+/* ---- the thread --------------------------------------------------------- */
+static pthread_t thread;
+static bool running, stopping, first_done;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+
+static void *wot_main(void *arg) {
+    (void) arg;
+    bool db = !store->thread_open || store->thread_open(true);
+    if (!db) fprintf(stderr, "wot: no read connection; trust stays at the roots\n");
+    long long next_full = 0, next_ok = 0;
+    for (;;) {
+        long long t = now_ms();
+        bool full = t >= next_full, again = ng_atomic_load(&dirty) && t >= next_ok;
+        if (db && (full || again)) {
+            ng_atomic_store(&dirty, false);
+            snap_t *s = build();
+            if (s) {
+                if (full) fetch_missing(s);
+                long long gap = (long long) s->build_ms * 10;
+                next_ok = now_ms() + (gap > 1000 ? gap : 1000);
+                publish(s);
+            } else {
+                next_ok = now_ms() + 5000;
+            }
+            if (full) next_full = now_ms() + (long long) ng_cfg()->wot.refresh_interval * 1000;
+        }
+        pthread_mutex_lock(&mu);
+        if (!first_done) { first_done = true; pthread_cond_broadcast(&cv); }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += POLL_MS * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        if (!stopping) pthread_cond_timedwait(&cv, &mu, &ts);
+        bool stop = stopping;
+        pthread_mutex_unlock(&mu);
+        if (stop) break;
+    }
+    if (db && store->thread_close) store->thread_close();
+    return NULL;
+}
+
+static void init(storage_context_t *st, void *ctx) { (void) ctx; store = st; }
+
+static bool start(void *ctx) {
+    (void) ctx;
+    if (!wot_enforced() || running) return true;
+    char roots[NG_WOT_MAX_ROOTS][65];
+    if (roots_of(roots, NG_WOT_MAX_ROOTS) == 0) {
+        fprintf(stderr, "wot: wot_depth = %d needs a root: set wot_roots or relay_pubkey; refusing to start\n", depth());
+        return false;
+    }
+    if (!store || !store->scan_records) { fprintf(stderr, "wot: the storage backend cannot scan; refusing to start\n"); return false; }
+    /* a fresh snapshot of just the roots first: admission is never without one */
+    snap_t *t = (snap_t *) calloc(1, sizeof *t);
+    if (!t) return false;
+    for (int i = 0, n = roots_of(roots, NG_WOT_MAX_ROOTS); i < n; i++) {
+        uint8_t k[32];
+        hex_decode(roots[i], 32, k);
+        snap_put(t, k, 1);
+    }
+    publish(t);
+    pthread_mutex_lock(&mu);
+    stopping = false; first_done = false;
+    pthread_mutex_unlock(&mu);
+    if (pthread_create(&thread, NULL, wot_main, NULL) != 0) { fprintf(stderr, "wot: could not start its thread\n"); return false; }
+    running = true;
+    pthread_mutex_lock(&mu);                        /* serve only with the first full build in place */
+    while (!first_done) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    return true;
+}
+
+static void stop(void *ctx) {
+    (void) ctx;
+    if (!running) return;
+    pthread_mutex_lock(&mu);
+    stopping = true;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
+    pthread_join(thread, NULL);
+    running = false;
+    fprintf(stderr, "wot: builds=%llu refused=%llu\n", (unsigned long long) ng_atomic_load(&c_builds),
+            (unsigned long long) ng_atomic_load(&c_refused));
+}
+
+/* ---- admission ---------------------------------------------------------- */
+static bool exempt(const event_t *ev) {
+    const char *self = crypto_relay_pubkey();
+    return (ng_info()->pubkey[0] && !strcasecmp(ng_info()->pubkey, ev->pubkey)) || (self && !strcmp(self, ev->pubkey)) ||
+           nip86_write_allowed(ev) || nip43_is_member(ev->pubkey);
+}
+
+static void tags_root(const uint8_t k[32], void *arg) { if (hop_of(k) == 1) *(bool *) arg = true; }
+
+static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
+    (void) c; (void) ctx;
+    if (!wot_enforced() || exempt(ev)) return true;
+    uint8_t k[32];
+    int h = hex_decode(ev->pubkey, 32, k) ? hop_of(k) : 0;
+    if (h > 0) return true;
+    if (ev->kind == 1059) {                         /* a gift wrap to a root (NIP-59: the author is a throwaway key) */
+        bool to_root = false;
+        each_p(ev->tags_json, ev->tags_json_len, tags_root, &to_root);
+        if (to_root) return true;
+    }
+    ng_atomic_fetch_add(&c_refused, 1);
+    if (h < 0) snprintf(reason, rs, "restricted: the web of trust is loading; try again in a moment");
+    else snprintf(reason, rs, "restricted: this relay only accepts events from its web of trust");
+    return false;
+}
+
+/* Writer thread: a list that is part of the graph changed. */
+static void on_event_committed(const event_t *ev, bool stored, void *ctx) {
+    (void) ctx;
+    if (!stored || (ev->kind != 3 && ev->kind != 5 && ev->kind != 62) || !wot_enforced() || depth() < 2) return;
+    uint8_t k[32];
+    if (!hex_decode(ev->pubkey, 32, k)) return;
+    int h = hop_of(k);
+    if (h == 1 || (h == 2 && depth() >= 3)) ng_atomic_store(&dirty, true);
+}
+
+static nip_plugin_t wot_plugin = {
+    .name = "wot",
+    .init = init,
+    .accept_publish = accept_publish,
+    .on_event_committed = on_event_committed,
+    .start = start,
+    .stop = stop,
+};
+
+__attribute__((constructor)) static void wot_register(void) { nip_plugin_register(&wot_plugin); }
