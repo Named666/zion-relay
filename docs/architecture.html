@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture · nostrogotho</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html" aria-current="page">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<main>
+<h1>Architecture</h1>
+<p class="lede">Threads, the single writer, storage, acquisition progress, trust and restart.</p>
+<figure class="diagram"><svg viewBox="0 0 980 600" role="img" aria-labelledby="dgt">
+<title id="dgt">nostrogotho threads and data flow</title>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--link)"/></marker>
+<marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker>
+</defs>
+<rect class="box" x="20" y="40" width="130" height="70" rx="8"/><text x="85" y="70" text-anchor="middle">Clients</text><text class="t2" x="85" y="90" text-anchor="middle">ws:// (loopback) / wss://</text>
+<rect class="box" x="200" y="20" width="190" height="110" rx="8"/><text x="295" y="45" text-anchor="middle">ngws I/O loops (N)</text><text class="t2" x="295" y="65" text-anchor="middle">uSockets/epoll, SO_REUSEPORT</text><text class="t2" x="295" y="82" text-anchor="middle">TLS 1.2 BearSSL, 426 for plain</text><text class="t2" x="295" y="99" text-anchor="middle">HTTP: NIP-11, /metrics, NIP-86</text><text class="t2" x="295" y="116" text-anchor="middle">admission: rate, bans, overload</text>
+<rect class="box" x="440" y="20" width="210" height="110" rx="8"/><text x="545" y="45" text-anchor="middle">shard workers (N)</text><text class="t2" x="545" y="65" text-anchor="middle">relay_core: parse, verify (batched)</text><text class="t2" x="545" y="82" text-anchor="middle">NIP plugins, WoT probe, DM rule</text><text class="t2" x="545" y="99" text-anchor="middle">subscriptions, live matching</text><text class="t2" x="545" y="116" text-anchor="middle">outbox to the owning loop</text>
+<rect class="box" x="700" y="20" width="250" height="110" rx="8"/><text x="825" y="45" text-anchor="middle">query pool ng-query / ng-qheavy</text><text class="t2" x="825" y="65" text-anchor="middle">2 x workers, fair queuing</text><text class="t2" x="825" y="82" text-anchor="middle">SQLite read connections</text><text class="t2" x="825" y="99" text-anchor="middle">memidx tag index, qcache, FTS5</text><text class="t2" x="825" y="116" text-anchor="middle">newest first, then EOSE</text>
+<rect class="hot" x="440" y="210" width="210" height="100" rx="8"/><text x="545" y="238" text-anchor="middle">single writer</text><text class="t2" x="545" y="258" text-anchor="middle">batch = one transaction</text><text class="t2" x="545" y="275" text-anchor="middle">COMMIT (FULL sync), then OK</text><text class="t2" x="545" y="292" text-anchor="middle">jobs: marks, NIP-86, provenance</text>
+<rect class="hot" x="440" y="380" width="210" height="80" rx="8"/><text x="545" y="410" text-anchor="middle">SQLite (WAL)</text><text class="t2" x="545" y="430" text-anchor="middle">event, tag, fts, mgmt, author_mark</text><text class="t2" x="545" y="446" text-anchor="middle">checkpoint thread</text>
+<rect class="box" x="140" y="210" width="230" height="100" rx="8"/><text x="255" y="238" text-anchor="middle">acquire thread</text><text class="t2" x="255" y="258" text-anchor="middle">upstream WS/WSS sessions, mirrors</text><text class="t2" x="255" y="275" text-anchor="middle">trust-first, by author, NIP-65</text><text class="t2" x="255" y="292" text-anchor="middle">fetch-on-miss, NIP-77 repair</text>
+<rect class="box" x="20" y="380" width="160" height="70" rx="8"/><text x="100" y="410" text-anchor="middle">upstream relays</text><text class="t2" x="100" y="430" text-anchor="middle">acquire_relays, hinted</text>
+<rect class="box" x="720" y="210" width="230" height="100" rx="8"/><text x="835" y="238" text-anchor="middle">wot builder</text><text class="t2" x="835" y="258" text-anchor="middle">rings from stored kind 3</text><text class="t2" x="835" y="275" text-anchor="middle">immutable snapshot (O(1) probe)</text><text class="t2" x="835" y="292" text-anchor="middle">missing lists to acquire</text>
+<rect class="box" x="720" y="380" width="230" height="110" rx="8"/><text x="835" y="405" text-anchor="middle">other threads</text><text class="t2" x="835" y="425" text-anchor="middle">projector (projections = 1)</text><text class="t2" x="835" y="442" text-anchor="middle">memidx snapshot, nip05 verifier</text><text class="t2" x="835" y="459" text-anchor="middle">segment import</text><text class="t2" x="835" y="476" text-anchor="middle">main: reload, SIGUSR2 handover</text>
+<path class="ar" d="M150,75 L198,75"/>
+<path class="ar" d="M390,60 L438,60"/>
+<path class="ar" d="M438,100 L392,100"/>
+<path class="ar" d="M650,75 L698,75"/>
+<path class="ar" d="M545,130 L545,208"/>
+<path class="ar" d="M600,210 L600,132"/>
+<text class="t2" x="608" y="180">fan-out</text><text class="t2" x="502" y="180">EVENT</text>
+<path class="ar" d="M545,310 L545,378"/>
+<path class="ar2" d="M700,115 L682,115 L682,420 L652,420"/>
+<path class="ar" d="M180,415 L255,415 L255,312"/>
+<path class="ar" d="M370,240 L438,240"/>
+<text class="t2" x="372" y="232">admission</text>
+<path class="ar2" d="M720,240 L700,240 L700,140 L652,128"/>
+<path class="ar2" d="M760,310 L760,345 L300,345 L300,312"/>
+<path class="ar2" d="M720,440 L652,430"/>
+<text class="t2" x="20" y="530">Solid: the event path. Dashed: reads of the database and control (snapshot to workers, missing lists to acquire).</text>
+<text class="t2" x="20" y="550">Only the writer writes. Every read uses its own connection. Outbound I/O never waits on the writer: acquire queues to it like a client.</text>
+</svg><figcaption>Threads and data flow (docs/ARCHITECTURE.md section 1).</figcaption></figure>
+<h2>1. Threads</h2>
+<table>
+<tr><th>thread</th><th>job</th><th>code</th></tr>
+<tr><td>ngws I/O loops (<code>io_threads</code>)</td><td>accept, TLS, HTTP upgrade, WebSocket frames, writes; admission</td><td>src/net/ngws/ngws.c</td></tr>
+<tr><td>shard workers (<code>workers</code>)</td><td><code>relay_core_on_message</code>, batched signature checks, plugins, live fan-out</td><td>core/ngb_workers.c, core/relay_core.c</td></tr>
+<tr><td>query pool</td><td>stored part of REQ / COUNT; start-time fair queuing; heavy connections at nice 10</td><td>core/ngb_workers.c (<code>query_threads</code>, default 2 x workers)</td></tr>
+<tr><td>writer + checkpoint</td><td>the only SQLite writer; batch commit, then OK; WAL checkpoints</td><td>core/ngb_writer.c</td></tr>
+<tr><td>acquire</td><td>upstream sessions, mirrors, fetch-on-miss, NIP-77 repair</td><td>core/acquire.c</td></tr>
+<tr><td>wot builder</td><td>ring snapshot, trust-first fetch requests</td><td>nips/wot.c</td></tr>
+<tr><td>projector, memidx snapshot, segment import, nip05 verifier</td><td>derived tables, index snapshot, bulk import, NIP-05</td><td>core/projector.c, storage/memidx.c, core/segment.c, nips/nip05.c</td></tr>
+<tr><td>main</td><td>config watcher (mtime / SIGHUP), SIGUSR2 restart, SIGINT / TERM</td><td>core/main.c</td></tr>
+</table>
+
+<h2>2. Durability</h2>
+<p>EVENTs queue to the writer. The writer runs layer-1 guards and storage writes for a batch in one transaction, then COMMIT with <code>synchronous=FULL</code>, and only then the OKs and the broadcast (ngb_writer.c:182-244). If the COMMIT fails, every accepted result becomes <code>error: storage commit failed</code>. The same transaction carries jobs from other threads, so their state is exactly as durable as the events they describe:</p>
+<ul>
+<li>NIP-86 changes</li>
+<li>acquisition marks and provenance</li>
+<li>mirror cursors</li>
+</ul>
+<p>A crash at any point recovers by WAL replay.</p>
+
+<h2>3. Storage</h2>
+<p>One file in WAL mode, page size 2048, foreign keys on. The tables:</p>
+<ul>
+<li><code>event</code>: seq is the rowid and the commit order. ids, keys and signatures are stored binary.</li>
+<li><code>tag</code> / <code>tag_overflow</code>, <code>event_fts</code>, <code>event_expiry</code>, <code>deleted_event</code>, <code>vanished</code>, <code>mgmt</code> and <code>meta</code>.</li>
+<li>Acquisition tables: <code>relay_source</code>, <code>author_relay</code>, <code>event_source</code>, <code>fetch_cursor</code>, <code>author_mark</code>, and the projection log.</li>
+<li>Projection tables: <code>follow_edge</code>, <code>event_ref</code>.</li>
+</ul>
+<p>The acquisition schema is version 5, with one idempotent transaction per migration step. Table by table with file:line: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 8</a>.</p>
+
+<h2 id="acq">4. Acquisition progress</h2>
+<p>For each (upstream, author), <code>author_mark</code> stores <code>t</code>, <code>lo</code>, <code>ghi</code> and <code>glo</code>:</p>
+<ul>
+<li>Everything the upstream had in <code>(lo, t]</code> is stored here.</li>
+<li>Live REQs resume at <code>t</code> minus the overlap.</li>
+<li>The backfill asks <code>until = lo</code> and is complete when <code>lo</code> reaches the history floor.</li>
+<li>A gap after downtime is walked with its own top (<code>ghi</code>) and cursor (<code>glo</code>). <code>t</code> moves up only when the gap is closed.</li>
+<li>Marks are written by the writer after the page's events have committed.</li>
+</ul>
+<p>So an interrupted all-time backfill or gap resumes at the last stored page. Tests: <code>tests/test_acquire_resume.py</code> (kill mid-backfill, kill mid-gap, equal timestamps, widened history).</p>
+
+<h2 id="trust">5. Web of trust</h2>
+<ul>
+<li>Ring 0 is the owner and the admins. Ring 1 is whom they follow (newest stored kind 3).</li>
+<li>Ring N ≥ 2: keys first reached at hop N that at least <code>wot_vouches</code> accepted keys follow.</li>
+<li>Each key is judged once. One pass per ring, stopping early when a ring adds no one.</li>
+<li>The snapshot is an open-addressing hash table swapped under a read lock. A rebuild is triggered by a stored kind 3 / 5 / 62 from a key in the graph, at most every max(1 s, 10 x the last build time).</li>
+<li>The first build finishes before the relay serves.</li>
+</ul>
+<p>wot.c:1-44; full specification in <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+
+<h2>6. Restart handover (SIGUSR2)</h2>
+<ol>
+<li><b>Check</b>: the new binary is run with <code>--check-config</code> and must report a compatible <code>handover-format</code>.</li>
+<li><b>Quiesce</b>: stop accepting and finish in-flight work (up to <code>NG_RESTART_WAIT_MS</code>).</li>
+<li><b>Freeze and serialize</b>: each connection's TLS keys, buffers, subscriptions and AUTH.</li>
+<li><b>exec</b> the new image in the same process, which keeps the listening and client sockets.</li>
+<li><b>Resume.</b></li>
+</ol>
+<p>A refused check leaves the relay serving. Tested by test_zdr, test_zdr_live and test_zdr_quiet. Details: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>, ARCHITECTURE.md section 5.1.</p>
+
+<h2>7. Chord-DSHT status</h2>
+<p>The federation profile (<a href="CHORD-DSHT.html">Chord-DSHT</a>, ARCHITECTURE-1.md Phase E) is a proposal and is not built. Today's code has only the keyspace primitives in <code>src/util/ring.c</code> (256-bit intervals, node tokens, tag keys, Chord successor, virtual shards). The relay uses <code>vshard_range</code> for <code>--segment-export</code>. The rest is exercised only by <code>tests/test_ring.c</code>. Segment export, verify and import of author ranges work on local files.</p>
+
+<h2>8. Tests and gate</h2>
+<ul>
+<li><code>tools/test_fast.sh</code>: build with 0 warnings, strict check, C unit tests (ctest) and the parallel Python protocol suite.</li>
+<li><code>tools/test_full.sh</code>: adds clang strict, cppcheck, ASan/UBSan and TSan tiers.</li>
+<li><code>python3 tools/depgraph.py --check</code>: enforces the layer order util → net → storage → core → nips.</li>
+<li>Interop runs use strfry and relay-tester over ws and wss.</li>
+</ul>
+
+<footer>Built from the Markdown docs and the code of branch trust1 at 72703a8 (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+</main>
+</body>
+</html>

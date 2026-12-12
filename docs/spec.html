@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Specification · nostrogotho</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html" aria-current="page">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<main>
+<h1>Specification</h1>
+<p class="lede">Wire behaviour, limits, reply prefixes and policy, as implemented.</p>
+
+<p class="status">Normative for this implementation, and checked against the code at 72703a8. Where we differ from the NIP text or from strfry / khatru, the difference is stated with its reason.</p>
+<nav aria-label="Contents"><a href="#messages">Messages</a> <a href="#ok">OK and CLOSED prefixes</a> <a href="#limits">Limits</a> <a href="#nips">NIPs</a> <a href="#auth">AUTH and DMs</a> <a href="#wot">Write policy</a> <a href="#sync">NIP-77</a> <a href="#mgmt">NIP-86</a> <a href="#http">HTTP and TLS</a> <a href="#upstream">Upstream behaviour</a> <a href="config.html">Config reference</a></nav>
+
+<h2 id="messages">1. Client messages</h2>
+<table>
+<tr><th>message</th><th>behaviour</th></tr>
+<tr><td><code>EVENT</code></td><td>Checked for id, signature, size and tag limits, created_at limits and PoW, then admission (section 5). Stored events are answered <code>OK true</code> only after the batch commit is durable (<code>db_sync = full</code>). A duplicate gets <code>OK true "duplicate: already have this event"</code>. Replaceable, addressable and ephemeral kinds follow NIP-01. NIP-09 deletions, NIP-40 expiry and NIP-62 vanish are enforced on write and on read.</td></tr>
+<tr><td><code>REQ</code></td><td>Up to <code>max_filters</code> filters. Stored events come newest first, at most <code>max_limit</code> per filter, then <code>EOSE</code>, then live events. A filter may use ids, authors, kinds, all 52 <code>#x</code> letters, <code>&amp;x</code> AND-filters (NIP-91, at most 32 values), since/until, limit and <code>search</code> (NIP-50, FTS5). Live events that arrive before EOSE are held and sent after it.</td></tr>
+<tr><td><code>COUNT</code></td><td>NIP-45. Counts are exact. Single-tag counts also return <code>hll</code>.</td></tr>
+<tr><td><code>CLOSE</code></td><td>Ends the subscription. No reply.</td></tr>
+<tr><td><code>AUTH</code></td><td>NIP-42 kind 22242. The <code>relay</code> tag must match <code>relay_url</code>. <code>nip42 = 1</code> (default) challenges lazily, only when something needs it; <code>2</code> challenges on connect; <code>0</code> turns AUTH off.</td></tr>
+<tr><td><code>NEG-OPEN / NEG-MSG / NEG-CLOSE</code></td><td>NIP-77, only when <code>sync_enabled = 1</code> (section 7).</td></tr>
+</table>
+<p>Messages from one connection are processed in order. A slow REQ holds that connection's later messages but not other connections'.</p>
+
+<h2 id="ok">2. OK / CLOSED prefixes</h2>
+<table>
+<tr><th>prefix</th><th>used for (examples from the code)</th></tr>
+<tr><td><code>duplicate:</code></td><td>already have this event (OK true); already a group / relay member</td></tr>
+<tr><td><code>invalid:</code></td><td>bad id or signature, malformed JSON or filter, a limit exceeded, kinds 13 / 14 published bare (<code>travels only inside a gift wrap</code>)</td></tr>
+<tr><td><code>pow:</code></td><td><code>difficulty N&gt;=M</code> below <code>min_pow_difficulty</code></td></tr>
+<tr><td><code>blocked:</code></td><td>banned pubkey, IP, id or kind; kind 4 disabled; filter too complex; negentropy disabled; relay-only kinds (NIP-29 / NIP-43 state)</td></tr>
+<tr><td><code>restricted:</code></td><td><code>this relay only accepts events from its web of trust</code>; DM sender not followed by a recipient; reading DMs that are not yours; allow lists; members only</td></tr>
+<tr><td><code>auth-required:</code></td><td>DMs, gift wraps, protected (NIP-70) events, private groups. A fresh challenge is sent with it.</td></tr>
+<tr><td><code>rate-limited:</code></td><td><code>too many events from your IP / this pubkey</code>, <code>too many requests</code></td></tr>
+<tr><td><code>unsupported:</code></td><td>NIP-29 / 43 / 50 / 42 switched off</td></tr>
+<tr><td><code>error:</code></td><td><code>relay overloaded, try again later</code>, <code>storage full</code>, <code>storage commit failed</code>, <code>query too complex</code></td></tr>
+</table>
+
+<h2 id="limits">3. Limits (defaults, published in NIP-11 <code>limitation</code>)</h2>
+<table>
+<tr><th>limit</th><th>default</th><th>key</th><th>reference</th></tr>
+<tr><td>message (WebSocket payload)</td><td>5 MiB</td><td><code>max_message_length</code></td><td></td></tr>
+<tr><td>event JSON</td><td>512 KiB</td><td><code>max_event_size</code></td><td></td></tr>
+<tr><td>content</td><td>262144 characters</td><td><code>max_content_length</code></td><td></td></tr>
+<tr><td>tags per event</td><td>5000</td><td><code>max_event_tags</code></td><td></td></tr>
+<tr><td>subscriptions per connection</td><td>200</td><td><code>max_subscriptions</code></td><td>strfry maxSubsPerConnection</td></tr>
+<tr><td>filters per REQ</td><td>20</td><td><code>max_filters</code></td><td></td></tr>
+<tr><td>events per filter / default limit</td><td>500 / 500</td><td><code>max_limit</code> / <code>default_limit</code></td><td>strfry maxFilterLimit</td></tr>
+<tr><td>values per filter field</td><td>5000</td><td><code>max_filter_items</code></td><td></td></tr>
+<tr><td>authors per REQ (all filters)</td><td>10000</td><td><code>max_req_authors</code></td><td></td></tr>
+<tr><td>subscription id</td><td>100</td><td><code>max_subid_length</code></td><td></td></tr>
+<tr><td>future created_at</td><td>900 s</td><td><code>created_at_upper_limit</code></td><td></td></tr>
+</table>
+<p>NIP-11 reports <code>restricted_writes: true</code> while the web of trust is on, and <code>auth_required: false</code> because AUTH is needed only for DMs, protected events and private groups.</p>
+
+<h2 id="nips">4. NIPs</h2>
+<p>Advertised by default: 1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Conditional: 5 (<code>verified_users_mode = enabled</code>), 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (API active). NIPs 3, 15, 22 and 28 are handled (stored and queryable) but not advertised, because they are client-side NIPs. NIP-26 is not supported. The table is generated from <code>src/nips/nip_registry.c</code>: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/NIPS.md">NIPS.md</a>. Notes per NIP: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a>.</p>
+
+<h2 id="auth">5. AUTH and direct messages (nip17.c)</h2>
+<ul>
+<li>Restricted-read kinds are 4, 1059 and 21059, the same as strfry's <code>restrictedReadKinds</code>. They are delivered only to an authenticated participant (nip17.c:26-31): the <code>p</code> recipients, plus the author for kind 4. A gift wrap's author is a throwaway key, so it does not count as a participant.</li>
+<li>Gift wraps are accepted only when the connection is authenticated and every <code>p</code> recipient's stored kind 3 follows the authenticated key. A wrap with more than one recipient also needs a WoT-trusted sender. This applies with wot on or off.</li>
+<li>Kind 4 gets <code>blocked:</code> unless <code>allow_kind4 = 1</code>; when allowed it must be signed by the authenticated key. Kinds 13 / 14 get <code>invalid:</code>.</li>
+<li>COUNT on DM kinds requires <code>#p</code> or <code>authors</code> equal to your own key.</li>
+</ul>
+
+<h2 id="wot">6. Write policy order</h2>
+<ol>
+<li>Blocked IP</li>
+<li>Banned pubkey</li>
+<li>Banned event id</li>
+<li>Disallowed kind</li>
+<li>Kind allow list</li>
+<li>Pubkey allow list / NIP-43 members only</li>
+<li>Web of trust (DMs use the section 5 rule instead)</li>
+</ol>
+<p>Exempt from the web of trust: owner, relay key, admins, allowed keys and NIP-43 members. Ring rules: <a href="architecture.html#trust">architecture</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+
+<h2 id="sync">7. NIP-77 (negentropy)</h2>
+<p>Off by default. A C99 port of hoytech negentropy v1 that is byte-identical to the reference. <code>NEG-OPEN</code> reconciles the (created_at, id) set of one filter's events that the connection could read: DMs, private groups and expired events are excluded unless the reader may see them.</p>
+<ul>
+<li>Bounded by <code>sync_max_sessions</code> (4), <code>sync_max_items</code> (500000; beyond it <code>NEG-ERR "blocked: too many records"</code>), <code>sync_frame_limit</code> and <code>sync_idle_secs</code>.</li>
+<li>Search filters cannot be synced.</li>
+<li>The acquirer has a repair client (<code>acquire_repair_secs</code>) that uses it against upstreams.</li>
+</ul>
+
+<h2 id="mgmt">8. NIP-86 management</h2>
+<p>All 32 methods, served as HTTP POST with NIP-98 authorization at <code>nip86_url</code>.</p>
+<ul>
+<li><code>nip86 = auto</code> turns it on when an admin and a URL are set.</li>
+<li>Changes are written by the single writer before the reply, so they are durable.</li>
+<li><code>banpubkey</code> also edits <code>ban_file</code>.</li>
+</ul>
+<p>How-to: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/NIP-86.md">NIP-86.md</a>.</p>
+
+<h2 id="http">9. HTTP and TLS</h2>
+<ul>
+<li><code>GET /</code> with <code>Accept: application/nostr+json</code> returns NIP-11. <code>GET /metrics</code> returns Prometheus text when <code>metrics = 1</code>. NIP-86 is a POST to its URL.</li>
+<li>TLS 1.2 (BearSSL) runs on the same port, chosen by the first bytes. The certificate is reloaded with the config.</li>
+<li>Plain <code>ws://</code> and <code>http://</code> are accepted only from loopback and <code>plain_allow_from</code>. Others get <code>426 Upgrade Required</code> (ngws.c:176).</li>
+<li>The client address is taken from <code>X-Forwarded-For</code> only when the TCP peer is in <code>trusted_proxies</code> (loopback by default).</li>
+</ul>
+
+<h2 id="upstream">10. Upstream behaviour (acquisition and mirrors)</h2>
+<p>Per upstream, without exceeding what it advertises:</p>
+<ul>
+<li>REQs at once: its NIP-11 <code>max_subscriptions</code>, or what a "too many" CLOSED revealed; otherwise 200.</li>
+<li>Authors per REQ: 500, fitted to its <code>max_message_length</code> (otherwise 131072 bytes).</li>
+<li>Events per page: 500, clamped by its <code>max_limit</code>.</li>
+<li>One REQ start per second while chunks rotate.</li>
+<li>Reconnect backoff: 1 s doubling to 5 min.</li>
+<li>Inbound rate: 4 Mihttps://github.com/Named666/nostrogotho/blob/Chord-DSHT/s.</li>
+</ul>
+<p>Paging is by <code>until</code>. After a full page, the next page asks <code>until</code> = the oldest second of that page, so no second is skipped. Progress <code>(lo, t]</code> plus gap <code>(glo, ghi]</code> per (upstream, author) is written after the page commits. Mirror push follows the commit order (seq) and never echoes an event back to its source; NIP-70 events are never pushed.</p>
+
+<footer>Built from the Markdown docs and the code of branch trust1 at 72703a8 (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+</main>
+</body>
+</html>

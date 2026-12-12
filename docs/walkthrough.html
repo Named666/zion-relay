@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walkthrough · nostrogotho</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html" aria-current="page">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<main>
+<h1>Walkthrough</h1>
+<p class="lede">From a fresh checkout to a running relay, then one message from socket to subscribers. Covers trust, DMs and acquisition.</p>
+
+<nav aria-label="Steps"><a href="#setup">1 Setup</a> <a href="#config">2 Configure</a> <a href="#run">3 Run</a> <a href="#flow">4 A message's path</a> <a href="#wot">5 Web of trust</a> <a href="#dms">6 DMs</a> <a href="#acquire">7 Acquisition</a> <a href="#operate">8 Operate</a></nav>
+
+<h2 id="setup">1. Setup</h2>
+<p>You need Linux (x86-64 or AArch64) and GCC or Clang. SQLite, secp256k1, uSockets and BearSSL are vendored in <code>thirdparty/</code> and compiled in; only libc and pthread come from the system.</p>
+<pre><code>git clone https://github.com/Named666/nostrogotho && cd nostrogotho
+cc -o nob nob.c && ./nob          # build/main (+ ngload, ngws_bench_server)
+./build/main --help               # CLI flags</code></pre>
+
+<h2 id="config">2. Configure</h2>
+<p>Settings live in <code>nostrogotho.conf</code> (<a href="config.html">reference</a>), using <code>key = value</code> lines.</p>
+<ul>
+<li>Unknown keys and bad values stop the start.</li>
+<li>The file is reloaded on change or SIGHUP without dropping connections.</li>
+<li>Keys read only at startup take effect at the next start, and the reload says so.</li>
+</ul>
+<p>The minimum is an owner, because the web of trust is on by default and the relay refuses to start without one:</p>
+<pre><code>owner = npub1...                  # you: ring 0 of the web of trust (or: wot = off)
+relay_url = wss://relay.example.com
+tls_cert_file = /etc/letsencrypt/live/relay.example.com/fullchain.pem
+tls_key_file  = /etc/letsencrypt/live/relay.example.com/privkey.pem</code></pre>
+<p>The relay's own signing key is generated as <code>nsec.key</code> beside the config, and <code>relay_self</code> is appended to the config, unless <code>relay_self</code> is already set. The shipped example file ends with the maintainer's <code>relay_self</code>; delete that line on a new install. Without TLS keys the relay serves plain <code>ws://</code> to loopback only, so it must sit behind nginx (<code>plain_allow_from</code>, <code>trusted_proxies</code>).</p>
+
+<h2 id="run">3. Run</h2>
+<pre><code>./build/main --port 7447 --db ./nostrogotho.sqlite --config ./nostrogotho.conf
+curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, the readiness probe</code></pre>
+<p>The startup line shows the threads (<code>io_loops workers query writer</code>). The wot line shows the graph built from stored follow lists. One relay runs per database, enforced by a <code>flock</code>.</p>
+
+<h2 id="flow">4. A message's path</h2>
+<div class="step"><b>Socket.</b> An ngws I/O loop accepts the socket and decides by its first bytes whether it speaks TLS. It then does the HTTP upgrade and parses WebSocket frames. Each whole text message goes to the shard worker that owns the connection, after admission checks (rate limits, bans, overload budgets).</div>
+<div class="step"><b>Worker.</b> <code>relay_core</code> parses the message. For an EVENT it checks the id and Schnorr signature (pre-verified in batches) and the limits. It then runs the admission chain: blocked IP, banned pubkey / id / kind, allow lists, then the web of trust (DMs take the NIP-17 rule instead). A refusal is answered with an <code>OK false "prefix: reason"</code>.</div>
+<div class="step"><b>Writer.</b> Accepted events queue to the single writer thread. It commits a batch in one transaction with FULL sync and only then sends each <code>OK true</code>. If the commit fails, every OK in the batch becomes <code>error:</code>.</div>
+<div class="step"><b>Fan-out.</b> The writer hands the committed events to every worker. Each matches them against its live subscriptions, and the outbox posts the frames to the I/O loop that owns each socket.</div>
+<div class="step"><b>REQ.</b> The subscription is registered first. Its stored part then runs on a query thread (fair-queued per connection, heavy queries at nice 10) and returns stored events newest first, then EOSE. Live matches that arrive meanwhile are held until EOSE, so nothing is lost or duplicated at the boundary.</div>
+
+<h2 id="wot">5. Web of trust</h2>
+<p>Who may publish is decided from the owner's follow graph as this relay stores it (kind 3):</p>
+<ul>
+<li><b>Ring 0</b>: the owner and the NIP-86 admins.</li>
+<li><b>Ring 1</b>: everyone ring 0 follows. They are accepted outright.</li>
+<li><b>Ring N ≥ 2</b>: keys first reached at hop N. They are accepted when at least <code>wot_vouches</code> (2) accepted keys follow them, out to <code>wot_depth</code> (3).</li>
+</ul>
+<p>A key is judged once, at its nearest hop. Rejected keys never vouch for others.</p>
+<p>The result is an immutable in-memory snapshot, so admission is one hash probe. It is rebuilt when a relevant follow list, deletion or vanish request is stored, and every hour in full. The owner, the relay key, admins, NIP-86 allowed keys and NIP-43 members are exempt. Bans always win: <code>ban_file = bans.txt</code> (one npub per line), <code>banned_pubkeys</code>, and NIP-86 <code>banpubkey</code>, which edits the file. Rule text and how it compares with wot-relay and haven: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+
+<h2 id="dms">6. Direct messages</h2>
+<ul>
+<li><b>Accepted</b>: NIP-17 gift wraps (1059 / 21059) sent over a NIP-42 authenticated connection, from a sender whom every <code>p</code> recipient follows. A wrap with several recipients is accepted only from a trusted sender. This holds at every depth and with wot off.</li>
+<li><b>Refused</b>: kinds 13 and 14 published bare (they travel inside a wrap). Kind 4 is refused with <code>blocked:</code> unless <code>allow_kind4 = 1</code>.</li>
+<li><b>Served</b>: kinds 4 / 1059 / 21059 go only to an authenticated participant. For a gift wrap that means a <code>p</code> recipient; for kind 4, the author or a recipient. A REQ for them without AUTH gets <code>CLOSED "auth-required:"</code> and a challenge.</li>
+</ul>
+<p>Decisions and references: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/RELEASE-NOTES-trust.md">RELEASE-NOTES-trust.md</a> sections 1, 7 and 8.</p>
+
+<h2 id="acquire">7. Acquisition</h2>
+<p>With <code>wot = on</code>, acquisition is on unless you write <code>acquire = 0</code>. The relay connects to <code>acquire_relays</code> (seven NIP-77-capable public relays by default) and fetches in this order:</p>
+<ol>
+<li><b>Trust first</b>: the missing follow lists, nearest ring first, along with kinds 0 and 10002. Each arrival triggers a rebuild that may reveal the next ring.</li>
+<li><b>Trusted authors</b>: the <code>acquire_filter</code> kinds of every accepted key, by author. Requests are routed by NIP-65 where known, packed up to 500 authors per REQ and up to 200 REQs per upstream, or less if the upstream's NIP-11 says so. Author chunks that don't fit rotate, one REQ a second.</li>
+<li><b>History</b>: <code>acquire_history_secs</code> back, 7 days by default; set 0 for all time, for a personal backup relay. Each (upstream, author) keeps its progress (<code>author_mark</code>), saved after each page is committed. A kill, restart or rebuilt author list resumes where it stopped and never restarts from the newest events. A newly trusted author is read back to the floor.</li>
+<li><b>Optional</b>: fetch-on-miss for ids or profiles a local REQ did not find (on by default); the broad firehose (<code>acquire_firehose = 1</code>); NIP-77 repair (<code>acquire_repair_secs</code>).</li>
+</ol>
+<p>Everything fetched goes through the same admission path as a client EVENT, so bans, the web of trust and the DM rules apply. The DM kinds are never imported.</p>
+
+<h2 id="operate">8. Operate</h2>
+<ul>
+<li><b>Reload</b>: edit the config, or send <code>kill -HUP</code>. An invalid file is rejected whole and the running config stays.</li>
+<li><b>Restart without dropping clients</b>: <code>kill -USR2</code>, or <code>./nob upgrade</code>. The new binary is checked first. Sockets, TLS state, subscriptions and AUTH are handed to the new image in the same process; clients see a pause, not a disconnect.</li>
+<li><b>Backup</b>: <code>./build/main --db DB --backup FILE</code> (online and integrity-checked); <code>--check-db</code>; JSONL <code>--export</code> / <code>--import</code>.</li>
+<li><b>Metrics</b>: set <code>metrics = 1</code> to serve <code>GET /metrics</code> (Prometheus); <code>stats_log_secs</code> prints counters to stderr.</li>
+<li><b>Mirroring</b>: <code>mirror = wss://other push|pull|both ...</code> lines.</li>
+</ul>
+<p>Full guide: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>.</p>
+
+<footer>Built from the Markdown docs and the code of branch trust1 at 72703a8 (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+</main>
+</body>
+</html>
