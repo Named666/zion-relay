@@ -190,12 +190,13 @@ typedef struct {
     char connect_to[128];       /* verified_users_connect_to: host:port every lookup connects to instead of the domain (tests, a local proxy) */
     int allow_private;          /* verified_users_allow_private: 1 = a domain may resolve to a loopback / private address (tests, LANs) */
 } ng_verified_t;
+#define NG_WOT_MAX_DEPTH 1000   /* wot_depth range 0..1000 (XΞS t98u) */
 /* Web of trust (src/nips/wot.c, docs/WOT.md): who may publish, from the
  * owner's follow graph as stored here. On by default; it needs the owner
  * key (owner = relay_pubkey): without one the relay refuses to start. */
 typedef struct {
     int enabled;                /* wot: on (default) | off */
-    int depth;                  /* wot_depth: 0 owner + admins + DMs to the owner | 1 + follows | N rings 0..N, max 6 (default 3; main refuses more) */
+    int depth;                  /* wot_depth: 0 owner + admins | N rings 0..N, up to NG_WOT_MAX_DEPTH (default 3; 6 generally covers the network, XΞS t98u) */
     int vouches;                /* wot_vouches: depth >= 2, followers needed one hop inward (default 3, 0 = none) */
     int refresh_interval;       /* wot_refresh_interval: seconds between full rebuilds and fetches of missing lists (1 hour) */
 } ng_wot_t;

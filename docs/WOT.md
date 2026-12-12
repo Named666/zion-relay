@@ -26,7 +26,7 @@ from haven or wot-relay.
 | R2 | Simple, first principles, strategic, compatible with haven / wot-relay | XΞS t80u | kept (this document) |
 | R3 | One owner key: `owner = npub/hex` (= `relay_pubkey`) | XΞS t82u | kept |
 | R4 | Depth 0: ring 0 only (owner, NIP-86 admins). The old "DMs to the owner" part (kind 4 from ring 1, kind 1059 from anyone) is replaced by R22 | XΞS t82u, DM part superseded by t92u | changed |
-| R5 | Depth 1 adds the follows, each further depth one more ring; range 0..6, default 3 (7+ refused by `--check-config`) | XΞS t82u, t87u (was 0..3, default 2) | kept |
+| R5 | Depth 1 adds the follows, each further depth one more ring; range 0..1000, default 3; 6 generally covers the whole network, nothing above it is refused | XΞS t82u, t87u, t98u (was 0..3, default 2; 0..6 at t87u) | changed t98u |
 | R6 | `wot_vouches` (default 2, 0 = off) applies from hop 2; alias `wot_minimum_followers` | XΞS t82u, t87u (was 3) | kept |
 | R7 | Voucher rule: rings built outward; hop N >= 2 needs >= `wot_vouches` distinct accepted followers from nearer rings; rejected keys never vouch and do not extend the graph | XΞS t85u (t84u's "core only, delete depth 3" withdrawn) | kept |
 | R8 | `ban_file`: one npub per line, reloaded on SIGHUP and on change, wins over WoT and the allow list; NIP-86 ban/unban edit it atomically; DB bans migrate | XΞS t82u | kept |
@@ -59,7 +59,7 @@ snapshot hand-over across exec, a separate WoT metrics endpoint.
 
 Added back: DMs and gift wraps to the owner (t82u; replaced at t92u by the
 follow-based DM rule, 4.3), and depth 3 (deleted at t84u, re-added
-at t85u: the 10% add-back; t87u then set the range to 0..6).
+at t85u: the 10% add-back; t87u then set the range to 0..6, t98u to 0..1000).
 
 ## 4. Design
 
@@ -110,7 +110,7 @@ from the lists of ring N-1's accepted keys only.
 | 1 | + ring 1 |
 | 2 | + ring 2 |
 | 3 (default) | + ring 3 |
-| 4 .. 6 | + rings 4 .. 6 |
+| 4 .. 1000 | + rings 4 .. N (6 generally covers the whole network; the build stops at the first ring that adds no one, so a deep setting costs nothing past the last ring with keys) |
 
 Exempt at every depth: the owner, the relay's own key, NIP-86 admins and
 allow-listed authors (`allowpubkey`), NIP-43 members. So the allow list is a
@@ -203,7 +203,7 @@ NIP-11: `limitation.restricted_writes` is true while `wot = on`.
 |---|---|---|
 | `wot` | `on` | on/off (also 1/0) |
 | `owner` | (none) | the owner's npub or hex; the same field as `relay_pubkey` (either name, npub or hex) |
-| `wot_depth` | 3 | 0..6, see 4.2; 7 or more refuses to start ("the maximum is 6") |
+| `wot_depth` | 3 | 0..1000, see 4.2 (XΞS t98u; 6 generally covers the whole network) |
 | `wot_vouches` | 2 | accepted followers a key at hop >= 2 needs; 0 = off; alias `wot_minimum_followers` |
 | `acquire` | 1 with `wot = on`, else 0 | acquisition follows the WoT unless the config sets it (XΞS t91u) |
 | `wot_refresh_interval` | 1h | full rebuild period (60 s .. 30 d) |
@@ -227,7 +227,7 @@ owner's key: set owner = <npub> or wot = off`
 | haven | wot-relay | nostrogotho |
 |---|---|---|
 | `OWNER_NPUB` | `RELAY_PUBKEY` | `owner` |
-| `WOT_DEPTH` 1 / 2 / 3 | (fixed 2) | `wot_depth` 0 / 1 / 2 (haven counts the owner as hop 1; we go up to 6) |
+| `WOT_DEPTH` 1 / 2 / 3 | (fixed 2) | `wot_depth` 0 / 1 / 2 (haven counts the owner as hop 1; we go up to 1000) |
 | `WOT_MINIMUM_FOLLOWERS` | `MINIMUM_FOLLOWERS` | `wot_vouches` (or `wot_minimum_followers`) |
 | `WOT_REFRESH_INTERVAL` (24h) | `REFRESH_INTERVAL_HOURS` | `wot_refresh_interval` |
 | whitelist | (none) | NIP-86 `allowpubkey` |
@@ -264,7 +264,7 @@ References read at these commits:
 | aspect | wot-relay 8d86e3e | haven 59ded4d | nostrogotho trust1 |
 |---|---|---|---|
 | root(s) | RELAY_PUBKEY, one key (main.go:407) | OWNER_NPUB plus the whitelist file; their connections are merged (config.go:87,145; docs/wot.md) | owner (= relay_pubkey) plus nip86_admins |
-| hops / depth | fixed: the owner's follows and their follows (main.go:585-660) | WOT_DEPTH 0 off, 1 owner+whitelist, 2 +follows, 3 +follows' follows (simple_in_memory.go:87-124) | wot_depth 0..6 rings (default 3), built outward, early stop |
+| hops / depth | fixed: the owner's follows and their follows (main.go:585-660) | WOT_DEPTH 0 off, 1 owner+whitelist, 2 +follows, 3 +follows' follows (simple_in_memory.go:87-124) | wot_depth 0..1000 rings (default 3), built outward, early stop |
 | follower threshold | MINIMUM_FOLLOWERS (code default 1, main.go:316-317; .env.example 5). Applies to every key, direct follows included, except the keys the owner follows: those get one vote per copy of the owner's list returned by the seed relays (main.go:589-604). Counted over the owner's list plus every direct follow's list, trusted or not. Old counts are carried into the next refresh (main.go:565-569) | WOT_MINIMUM_FOLLOWERS (code default 0, config.go:123; .env.example 3). Applies only at depth 3, and direct follows are kept whatever their count (simple_in_memory.go:113-119, 216-221). Counted over the seeds' and direct follows' lists | wot_vouches (default 2). Applies from ring 2; rings 0-1 are never filtered. Counted only from accepted keys in earlier rings; judged once at the shortest hop |
 | refresh | every REFRESH_INTERVAL_HOURS (default 3 h, main.go:309-313, 688) | every WOT_REFRESH_INTERVAL (default 24 h, config.go:125) | a relevant kind 3/5/62 change (at most every max(1 s, 10 x build)), plus a full rebuild every wot_refresh_interval (1 h) |
 | where lists come from | crawls SEED_RELAYS (12 built-in relays) for kind 3 (main.go:55-66, 589, 648) | crawls its import seed relays for kind 3 (simple_in_memory.go:104, 145) | stored kind 3. Missing lists are fetched by author (kinds 0, 3, 10002) from acquire_relays; acquire = 1 is the default with wot = on (t91u) |

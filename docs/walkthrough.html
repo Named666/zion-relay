@@ -32,7 +32,7 @@ cc -o nob nob.c && ./nob          # build/main (+ ngload, ngws_bench_server)
 relay_url = wss://relay.example.com
 tls_cert_file = /etc/letsencrypt/live/relay.example.com/fullchain.pem
 tls_key_file  = /etc/letsencrypt/live/relay.example.com/privkey.pem</code></pre>
-<p>The relay's own signing key is generated as <code>nsec.key</code> beside the config, and <code>relay_self</code> is appended to the config, unless <code>relay_self</code> is already set. The shipped example file ends with the maintainer's <code>relay_self</code>; delete that line on a new install. Without TLS keys the relay serves plain <code>ws://</code> to loopback only, so it must sit behind nginx (<code>plain_allow_from</code>, <code>trusted_proxies</code>).</p>
+<p>The relay's own signing key is generated as <code>nsec.key</code> beside the config, and <code>relay_self</code> is appended to the config, unless <code>relay_self</code> is already set. The shipped example file leaves <code>relay_self</code> blank. Without TLS keys the relay serves plain <code>ws://</code> to loopback only, so it must sit behind nginx (<code>plain_allow_from</code>, <code>trusted_proxies</code>).</p>
 
 <h2 id="run">3. Run</h2>
 <pre><code>./build/main --port 7447 --db ./nostrogotho.sqlite --config ./nostrogotho.conf

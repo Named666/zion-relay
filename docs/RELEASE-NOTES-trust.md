@@ -18,7 +18,7 @@ sections 8-10.
 | key | default | changed in | note |
 |---|---|---|---|
 | `wot` | on | t82u | needs `owner`; refuses to start without one |
-| `wot_depth` / `wot_vouches` | 3 / 2 | t87u | range 0..6 |
+| `wot_depth` / `wot_vouches` | 3 / 2 | t87u, **t98u** | range 0..1000 (was 0..6); 6 generally covers the whole network |
 | `acquire` | 1 with wot on and no acquire line; else 0 | t91u | an explicit `acquire = 0` wins |
 | `acquire_firehose` | **0** (was 1) | **t92u** | the broad acquire_filter live and backfill streams are off |
 | `nip42` | 1 (lazy) | — | DMs need it; with `nip42 = 0` no DM is accepted |

@@ -11,7 +11,7 @@ estimate, with how it was made; **[S]** speculation or judgement.
 **Owner decisions of 2026-12-05 (t74u), applied below; the analysis is kept:**
 - **Web of trust is now in scope** and no longer just "not a wedge": see
   docs/WOT.md. **Built (branch trust1, 2026-12-12, XΞS t82u-t87u):** on by
-  default, one owner key, rings 0..6 (default 3) with a vouch threshold
+  default, one owner key, rings 0..1000 (default 3; 6 generally covers the network) with a vouch threshold
   (default 2), DMs only from people the recipient follows after AUTH (t92u), trust-first acquisition, one
   `ban_file` of npubs; haven / wot-relay keys map one to one (WOT.md 7).
 - **Push mirroring (strfry stream and router, haven blastr) is REQUIRED.**

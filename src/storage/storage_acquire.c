@@ -72,8 +72,9 @@ static const char *const acq_schema_sql =
     ") WITHOUT ROWID;"
     /* What of each author has been fetched from each upstream (XΞS t95u, t96u): everything it had for the times
      * (lo, t] is here. t is where the forward catch-up resumes, lo is the backfill cursor (the next page asks
-     * until = lo; the history is complete once lo <= the history floor). A rebuilt author list, a restart and
-     * a widened history all resume from these two numbers. */
+     * until = lo; the history is complete once lo <= the history floor). ghi / glo (0 = none) are a forward gap
+     * after downtime being walked: its top and its own page cursor; t rises to ghi only when the gap is walked.
+     * A rebuilt author list, a restart and a widened history all resume from these numbers. */
     "CREATE TABLE IF NOT EXISTS author_mark ("
     "    relay_id INTEGER NOT NULL REFERENCES relay_source(relay_id) ON DELETE CASCADE,"
     "    pubkey BLOB NOT NULL CHECK (length(pubkey) = 32),"

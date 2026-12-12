@@ -479,7 +479,7 @@ Specification: docs/WOT.md; decisions and references: docs/RELEASE-NOTES-trust.m
 - **Rings** (wot.c:1-44): ring 0 = owner (`owner` / `relay_pubkey`) and NIP-86
   admins; ring 1 = whom ring 0 follows (newest stored kind 3); ring N ≥ 2 = keys
   first reached at hop N, accepted when at least `wot_vouches` (2) accepted keys
-  follow them. `wot_depth` 0..6 (default 3; > 6 refused at start, main.c:216).
+  follow them. `wot_depth` 0..1000 (default 3; 6 generally covers the whole network, XΞS t98u); the build stops at the first ring that adds no one.
   A key is judged once, at its shortest hop.
 - **Snapshot**: an immutable hash table swapped under a read lock; admission is one
   O(1) probe. Rebuilt on a relevant kind 3 / 5 / 62, at most every

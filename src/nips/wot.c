@@ -11,7 +11,7 @@
  * ring, and their lists extend nothing. One pass per ring over the lists of
  * the previous ring's accepted keys; it stops early when a ring adds no
  * one. wot_depth caps the rounds, wot_vouches filters each one. Admission
- * by wot_depth (0..6):
+ * by wot_depth (0..1000; 6 generally covers the whole network, XΞS t98u):
  *   0  ring 0 only
  *   N  rings 0..N (default 3)
  * DMs (kinds 4, 1059, 21059) are not judged here: nip17.c admits them from
@@ -65,15 +65,16 @@
 #define FETCH_MAX    256                /* missing lists asked for per build */
 #define FETCH_RETRY_MS 30000            /* missing lists asked again (the acquirer drops repeats within 10 min) */
 #define POLL_MS      250
-#define HOP_MASK     0x7f
-#define RINGS        7                  /* rings 0..6: wot_depth max (XΞS t87u) */
-#define HAS_LIST     0x80
+#define HOP_MASK     0x7fff
+#define RINGS        (NG_WOT_MAX_DEPTH + 1)   /* rings 0..1000 (XΞS t98u: up to 1000; 6 generally covers the network) */
+#define HAS_LIST     0x8000
 
 /* ---- the snapshot: open addressing on the first 8 key bytes ------------ */
-typedef struct { uint8_t k[32]; uint8_t hop; } slot_t;      /* hop = level + 1 (0 = empty), | HAS_LIST */
+typedef struct { uint8_t k[32]; uint16_t hop; } slot_t;     /* hop = level + 1 (0 = empty), | HAS_LIST */
 typedef struct {
     slot_t *s;
     size_t cap, n, n_hop[RINGS + 1], lists, missing;
+    int top;                            /* the largest hop with keys (interest_authors stops there) */
     long long built_at;
     unsigned build_ms;
 } snap_t;
@@ -103,18 +104,19 @@ static bool snap_grow(snap_t *t) {
     return true;
 }
 
-/* Insert at hop (1..7 = ring 0..6) or lower an existing entry's hop. NULL on OOM. */
+/* Insert at hop (1..RINGS = ring 0..wot_depth) or lower an existing entry's hop. NULL on OOM. */
 static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
     slot_t *e = snap_find(t, k);
     if (e) {
-        if ((e->hop & HOP_MASK) > hop) { t->n_hop[e->hop & HOP_MASK]--; t->n_hop[hop]++; e->hop = (uint8_t) ((e->hop & HAS_LIST) | hop); }
+        if ((e->hop & HOP_MASK) > hop) { t->n_hop[e->hop & HOP_MASK]--; t->n_hop[hop]++; e->hop = (uint16_t) ((e->hop & HAS_LIST) | hop); }
         return e;
     }
     if ((t->n + 1) * 2 > t->cap && !snap_grow(t)) return NULL;
     size_t i = (size_t) h8(k) & (t->cap - 1);
     while (t->s[i].hop) i = (i + 1) & (t->cap - 1);
     memcpy(t->s[i].k, k, 32);
-    t->s[i].hop = (uint8_t) hop;
+    t->s[i].hop = (uint16_t) hop;
+    if (hop > t->top) t->top = hop;
     t->n++; t->n_hop[hop]++;
     return &t->s[i];
 }
@@ -211,7 +213,7 @@ void wot_stats(wot_stats_t *out) {
     pthread_rwlock_rdlock(&lock);
     if (cur) {
         out->in_graph = cur->n;
-        for (int l = 0; l < RINGS; l++) out->level[l] = cur->n_hop[l + 1];
+        for (int l = 0; l < 7; l++) out->level[l] = cur->n_hop[l + 1];   /* rings 0..6 */
         out->lists = cur->lists; out->missing = cur->missing; out->built_at = cur->built_at; out->build_ms = cur->build_ms;
         out->bytes = cur->cap * sizeof(slot_t);
     }
@@ -344,7 +346,7 @@ static snap_t *build(void) {
     b.t->missing = asked > b.t->lists ? asked - b.t->lists : 0;
     b.t->built_at = (long long) time(NULL);
     b.t->build_ms = (unsigned) (now_ms() - t0);
-    char rings[RINGS * 12] = "";
+    char rings[512] = "";                          /* rings 0..last_ring (a long chain is cut short) */
     for (int l = 0, at = 0; l <= b.last_ring && l < RINGS && at < (int) sizeof rings; l++)
         at += snprintf(rings + at, sizeof rings - (size_t) at, "%s%zu", l ? " " : "", b.t->n_hop[l + 1]);
     fprintf(stderr, "wot: depth %d, %zu in graph (rings %s) from %zu lists, %zu missing; "
@@ -538,13 +540,15 @@ static char *interest_authors(int max, int *count) {
     if (cur && cur->n) {
         size_t cap = (size_t) (cur->n < (size_t) max ? cur->n : (size_t) max) * 65 + 1, n = 0;   /* "hex,hex" */
         b = (char *) malloc(cap);
-        for (int hop = 1; b && hop <= depth() + 1 && hop <= RINGS && *count < max; hop++)
+        for (int hop = 1; b && hop <= depth() + 1 && hop <= cur->top && *count < max; hop++) {
+            if (!cur->n_hop[hop]) continue;     /* deep depths stay cheap: only rings with keys are scanned */
             for (size_t i = 0; i < cur->cap && *count < max; i++) {
                 if ((cur->s[i].hop & HOP_MASK) != hop) continue;
                 if (n) b[n++] = ',';
                 hex_encode(cur->s[i].k, 32, b + n); n += 64;
                 (*count)++;
             }
+        }
         if (b) b[n] = '\0';
     }
     pthread_rwlock_unlock(&lock);

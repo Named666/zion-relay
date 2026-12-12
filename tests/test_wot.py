@@ -13,7 +13,8 @@ C depth 0 (owner, admins; DMs by the recipient's follow list), depth 1, vouches 
 D configuration: owner as npub, wot on without an owner refuses to start
   (also --check-config), bad values
 E a large graph (NG_WOT_BIG=0 skips it): build time and memory
-F depth 6 (XΞS t87u): a chain of rings, hop 7 refused; the early stop"""
+F depth 6: a chain of rings, hop 7 refused; the early stop; depth 7 and 1000 start (XΞS t98u) and stop
+  at the last ring with keys"""
 import base64, hashlib, json, os, re, signal, sqlite3, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import BIN, Key, WS, Relay, check, npub, summary, until
@@ -273,15 +274,11 @@ def main():
     w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok); w.publish(follows(B, X.pk))
     check("D defaults: 2 vouches admit ring 2", ok(pub_until(w, lambda: X.ev("2 vouches"), ok)))
     w.close(); r.stop()
-    try:
-        Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 7\n" % O.pk)
-        check("D wot_depth = 7 refused with the maximum named", False)
-    except RuntimeError as e:
-        check("D wot_depth = 7 refused with the maximum named", "the maximum is 6" in str(e), str(e)[-300:])
-    open(conf, "w").write("wot = off\nwot_depth = 9\n")
+    # XΞS t98u (supersedes t87u's cap of 6): wot_depth goes up to 1000, nothing above 6 is refused
+    open(conf, "w").write("wot = off\nwot_depth = 1000\n")
     p = subprocess.run([BIN, "--config", conf, "--db", os.path.join(r.dir, "x.sqlite"), "--check-config"], capture_output=True, text=True, timeout=30)
-    check("D --check-config refuses wot_depth = 9", p.returncode != 0 and "the maximum is 6" in p.stderr, p.stderr[-300:])
-    for bad in ("wot_depth = -1", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
+    check("D --check-config accepts wot_depth = 1000 (t98u)", p.returncode == 0, p.stderr[-300:])
+    for bad in ("wot_depth = -1", "wot_depth = 1001", "owner = npub1notakey", "wot = maybe", "wot_refresh_interval = 5", "wot_roots = x"):
         try:
             Relay("wot = on\nacquire = 0\nowner = %s\n%s\n" % (O.pk, bad))
             check("D rejects " + bad, False)
@@ -314,6 +311,20 @@ def main():
     w.publish(follows(O, A.pk, B.pk)); pub_until(w, lambda: follows(A, X.pk), ok)   # ring 2: X has 1 vouch, rejected
     until(lambda: rings(r) == [1, 2, 0], 20)
     check("F a ring that adds no one stops the build (log ends at ring 2, not 6)", rings(r) == [1, 2, 0], str(rings(r)))
+    w.close(); r.stop()
+    # XΞS t98u: depth 1000 starts; the same chain admits hop 7 and the build stops after the last ring with keys
+    r = Relay("wot = on\nacquire = 0\nowner = %s\nwot_depth = 1000\nwot_vouches = 2\n" % npub(O.pk))
+    check("F wot_depth = 1000 starts (t98u)", "wot: depth 1000," in r.logtext(), r.logtext()[-300:])
+    w = WS(r.port)
+    w.publish(follows(O, *(k.pk for k in ring[1])))
+    for n in range(1, 8):
+        for k in ring[n]:
+            pub_until(w, lambda k=k, n=n: follows(k, *(x.pk for x in ring[n + 1])) if n + 1 < len(ring) else follows(k), ok)
+    check("F hop 7 publishes at depth 1000", ok(pub_until(w, lambda: ring[7][0].ev("hop 7"), ok)))
+    until(lambda: (rings(r) or [])[:8] == [1, 2, 2, 2, 2, 2, 2, 2], 20)
+    rs = rings(r)
+    check("F depth 1000: rings 0..7 = 1 2 x7, then the build stops (at most one empty ring logged)",
+          rs[:8] == [1, 2, 2, 2, 2, 2, 2, 2] and len(rs) <= 9, str(rs))
     w.close(); r.stop()
 
     # ---- E: a large graph -------------------------------------------------

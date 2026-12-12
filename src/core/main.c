@@ -212,10 +212,6 @@ static bool load_relay_key(void) {
 /* The web of trust is on by default and needs the owner key (docs/WOT.md):
  * without one, refuse (also --check-config) rather than run an open relay. */
 static bool wot_check(const ng_config_t *c) {
-    if (c->wot.depth > 6) {                /* XΞS t87u */
-        fprintf(stderr, "%s: wot_depth = %d: the maximum is 6 (each ring is one more hop from the owner)\n", config_path, c->wot.depth);
-        return false;
-    }
     if (!c->wot.enabled || c->info.pubkey[0]) return true;
     fprintf(stderr, "%s: the web of trust (wot = on, the default) needs the owner's key: set owner = <npub> or wot = off\n", config_path);
     return false;

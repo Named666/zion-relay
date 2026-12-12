@@ -383,7 +383,9 @@ static void test_duration_and_verified(void) {
         CHECK(ng_config_set(&d, "wot", "maybe") == NG_E_INVALID && d.wot.enabled == 0);
         CHECK(ng_config_set(&d, "wot", "on") == NG_OK && d.wot.enabled == 1);
         CHECK(ng_config_set(&d, "wot_depth", "0") == NG_OK && d.wot.depth == 0);
-        CHECK(ng_config_set(&d, "wot_depth", "6") == NG_OK && d.wot.depth == 6);   /* 7..: main refuses (t87u) */
+        CHECK(ng_config_set(&d, "wot_depth", "6") == NG_OK && d.wot.depth == 6);
+        CHECK(ng_config_set(&d, "wot_depth", "1000") == NG_OK && d.wot.depth == 1000);   /* XΞS t98u: up to 1000, not refused */
+        CHECK(ng_config_set(&d, "wot_depth", "1001") == NG_E_RANGE);
         CHECK(ng_config_set(&d, "wot_depth", "0") == NG_OK && d.wot.depth == 0);
         CHECK(ng_config_set(&d, "wot_vouches", "0") == NG_OK && d.wot.vouches == 0);
         CHECK(ng_config_set(&d, "wot_minimum_followers", "5") == NG_OK && d.wot.vouches == 5);

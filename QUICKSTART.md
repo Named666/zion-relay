@@ -28,9 +28,8 @@ curl -H "Accept: application/nostr+json" http://localhost:7447/   # NIP-11
 `--port 0` binds any free port and prints it in the startup line
 (`listening on :N`). Every runtime setting is a key in `nostrogotho.conf`
 (the shipped file lists and explains them). The relay key is generated as
-`nsec.key` beside the config unless `relay_self` is set: the shipped file's last
-line sets `relay_self` to the maintainer's relay key, so delete that line on a
-new install or the start fails with `nsec.key: No such file or directory`. Plain `ws://` is
+`nsec.key` beside the config (and `relay_self` is appended to it) unless
+`relay_self` is set; the shipped file leaves it blank. Plain `ws://` is
 served to loopback only; other clients get `426` until TLS is configured.
 
 ## Public Deployment

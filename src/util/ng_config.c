@@ -587,7 +587,7 @@ static const cfg_key_t keys[] = {
     { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
     { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
     { "wot",                K_ONOFF,   0, 0,                           F(wot.enabled) },
-    { "wot_depth",          K_INT,     0, 1000,                           F(wot.depth) },
+    { "wot_depth",          K_INT,     0, NG_WOT_MAX_DEPTH,               F(wot.depth) },
     { "wot_vouches",        K_INT,     0, 1000000,                     F(wot.vouches) },
     { "wot_minimum_followers", K_INT,  0, 1000000,                     F(wot.vouches) },     /* haven's name */
     { "wot_refresh_interval", K_DUR,   60, 30 * 86400,                 F(wot.refresh_interval) },
