@@ -819,8 +819,11 @@ static void start_streams(sess_t *s) {
         long long lookback = A.backfill_lookback_secs ? A.backfill_lookback_secs : start_s;
         s->bf.since = start_s - lookback;
         if (s->bf.since < 0) s->bf.since = 0;
-        s->bf.until = since; s->bf.reconcile_state = BF_ACTIVE;
-        persist_cursor(s, "backfill", &s->bf);
+        s->bf.until = since;
+        /* An empty range (an empty store: the live window already reaches back to the
+         * lookback) is not a job: its immediate EOSE would finish the backfill and lose
+         * the extension on_eose adds when the live window held more than one page. */
+        if (s->bf.since < s->bf.until) { s->bf.reconcile_state = BF_ACTIVE; persist_cursor(s, "backfill", &s->bf); }
     }
     s->bf_open = false; s->bf_pending = false;
     start_backfill_page(s);
