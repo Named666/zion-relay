@@ -23,7 +23,9 @@ what t92u changed and why.
 | `nip42` | 1 (lazy) | — | DMs need it; with `nip42 = 0` no DM is accepted |
 | `allow_kind4` | **0** (was accepted) | **t94u** | kind 4 refused, pointing to NIP-17 |
 | `acquire_interest_max` | **0** = no cap (was 2000) | **t94u** | positive = optional cap |
-| `acquire_max_subs_per_relay` / `acquire_authors_per_req` | **16** / **500** (were 5 / 200) | **t94u** | clamped by the upstream's NIP-11 and by CLOSED |
+| `acquire_max_subs_per_relay` / `acquire_authors_per_req` | **0** (= the upstream's NIP-11 max_subscriptions, else 200) / **500** (were 5 / 200; t94u's 16 was invented and is gone) | **t95u** | clamped by the upstream's NIP-11 and by CLOSED |
+| `acquire_history_secs` | **7 days**, 0 = all time (replaces the 24 h backfill window and `acquire_targeted_lookback_secs`) | **t95u** | one acquisition history |
+| `max_subscriptions` (server) | **200** (was 100) | **t95u** | strfry's maxSubsPerConnection |
 
 ## 1. Direct messages: only from people you follow, after AUTH (XΞS t92u)
 
@@ -641,3 +643,61 @@ What we do (src/core/acquire.c, tests/test_acquire_limits.py):
 4. The NIP-11 probe costs one extra connection per upstream per hour (`acquire_nip11 = 0` disables it and CLOSED learning remains).
 5. Defaults 16 REQs and 500 authors are my choice from the table above; raise or lower to taste.
 6. Kind 4 off may surprise NIP-04-only clients (8.2).
+
+## 9. t95u: strfry limits, per-author progress, one history setting, newly trusted authors (XΞS t95u)
+
+> "Cap filter at 500 events and each connection at 200 subscriptions or NIP-11 relay defined maximum subscriptions, maximum message length and maximum event limit. If you made up that 16 open requests then you must resolve that sir. Don't add things without good justification, keep things simple. We should definitely keep each author's fetch progress. The history should be configurable [...] one number [...] leave an option for "all time history" [...] When an author becomes trusted we can start gathering their events as well and serve them to requesting/subscribing clients. [...] kind 4 is deprecated and turned off by default." (XΞS, pt95u)
+
+Every item below is checked against the reference named with it.
+
+### 9.1 Limits, strfry-style
+
+| | reference | ours |
+|---|---|---|
+| events per filter | strfry `maxFilterLimit` = 500, clamped silently (strfry.conf:117, filters.h:209) | `max_limit` = 500 by default, clamped silently (storage_read.c:731, qcache.c:144), advertised in NIP-11 `limitation` as `max_limit` and `default_limit`. Already so; unchanged. |
+| subscriptions per connection | `maxSubsPerConnection` = 200 (strfry.conf:126) | `max_subscriptions` default **200** (was 100; ng_config.c), CLOSED "too many subscriptions" past it (relay_core.c:1051), advertised in NIP-11. |
+| filters per REQ | `maxReqFilterSize` = 200 | `max_filters` = 20 (existing, advertised; unchanged: each filter costs a store query, so our default is deliberately stricter). |
+| message size | `maxWebsocketPayloadSize` = 131072 | `max_message_length` = 5 MiB (existing, advertised; **kept different**: a large kind 3 follow list is a legitimate event of several hundred KB, and the WoT is built from them). |
+
+Outbound to an upstream (src/core/acquire.c): the subscription budget is the upstream's NIP-11 `max_subscriptions`, else strfry's 200 (`DEF_SUBS`); authors per REQ are cut to its `max_message_length` (else 131072, strfry); the event limit follows its `max_limit` (else 500). A CLOSED "too many subscriptions" still teaches the session a smaller number.
+
+**The invented 16 is gone.** `acquire_max_subs_per_relay` now defaults to 0, meaning the upstream's number; a positive value is an optional operator cap (1..10000). With every chunk under the upstream's number (a WoT of 5,000 authors is 10 chunks) **all REQs are open at once and nothing rotates**.
+
+**Constants removed** (each was mine, with no reference): the 16-REQ budget, `acquire_targeted_poll_secs` (60 s), the hourly NIP-11 refresh (the document is read once per connection), `T_MAX_SUBS` 32, the 65536 message-length fallback, the two lookback keys (9.3).
+**Constants kept, with the reason:** `DEF_SUBS` 200 and `DEF_MSG_LEN` 131072 (strfry's defaults, used only when the upstream states nothing); `acquire_authors_per_req` 500 (wot-relay main.go:515-551); `REQ_PAUSE_MS` 1000, one REQ a second, used only on the overflow path (haven import.go:153-156); `T_MAX_SUBS` 256, an array size above strfry's 200 (not a policy); `INFO_MAX` 128 KB, the read bound of the NIP-11 document (not a policy); the mark refresh of the live chunks equals the existing `acquire_cursor_overlap_secs` (60 s).
+
+**Rotation, kept only as the overflow path.** It runs only when the chunks outnumber what the upstream actually allows (a small NIP-11 `max_subscriptions`, an operator cap, or a CLOSED). The alternative, dropping authors, loses events; opening more REQs than the upstream allows gets us CLOSED or banned. So the overflow polls each chunk in turn at haven's 1 s pace. Deleting it would break "nothing dropped", so it stays; nothing else in the path is new.
+
+### 9.2 Per-author fetch progress (table `author_mark`)
+
+- One row per (upstream relay, author): `t`, the time up to which that upstream was asked for that author and everything it had was taken (acquisition schema 3, WITHOUT ROWID, foreign key to `relay_source`; storage.h `marks_get` / `marks_put`, through the single writer, synchronous=FULL like everything else; a v1/v2 database migrates on open).
+- A REQ chunk's `since` is the oldest mark among its authors minus the overlap (never older than the history); the lists are sorted by mark so newly added authors share chunks. A rebuilt list therefore **does not re-read history** of authors already fetched; only the new authors go back to the window.
+- Marks are written only when everything delivered has been accepted by the writer (the old cursors' gate), and a live chunk's marks are refreshed every `acquire_cursor_overlap_secs`. A refused or crashed batch never advances a mark.
+- Why per (relay, author) and not per author: an author asked of several upstreams would be marked complete by the first to answer and the others would never be asked for the past.
+- Tests: tests/test_storage_acquire.c (never = 0, raise-only, per relay, restart); tests/test_acquire_targeted.py (marks persisted; after W is followed the REQ with W starts at the window, the REQs without W resume from the marks).
+
+### 9.3 One acquisition history: `acquire_history_secs`
+
+- One number: how far back a first start, a first-time author and the backfill reach. **Default 7 days. 0 = all time** (clearest: "no limit", like `acquire_interest_max = 0`; the word "all" would need a second value type for one key). An all-time backfill pages in full pages at 1 REQ a second; an interrupted one restarts from the newest (marks move only when a chunk's catch-up ends).
+- `acquire_backfill_lookback_secs` (was 24 h) and `acquire_targeted_lookback_secs` (was 7 days) are deprecated aliases; setting either logs a warning at start-up; the last one set wins.
+- Tests that asserted the 24 h window (test_acquire_repair.py) now set `acquire_history_secs = 86400` explicitly; test_acquire_targeted.py also proves 0 reaches a 30-day-old note.
+- Not reached: authors that already have a mark do not get a *widened* history retroactively (their progress says they are caught up). To re-read, `DELETE FROM author_mark` (conf comment).
+
+### 9.4 Newly trusted authors
+
+When the WoT rebuild admits an author, the next refresh (`acquire_interest_refresh_secs`, 60 s) adds him to the per-upstream lists; his chunk starts at the window (his mark is 0) and the events come in through normal admission, are stored, and are served to REQs and live subscriptions like any stored event. Test: W is followed, his note and a 3-day-old note are fetched, and the REQs without W do not go back.
+
+### 9.5 Kind 4
+
+Unchanged: off by default (`allow_kind4 = 0`); per the owner, old clients are not our concern.
+
+### 9.6 Trade-offs and open questions (t95u)
+
+1. A chunk starts at the oldest mark among its authors, so one never-fetched author in a chunk re-reads that chunk's other authors back to his since. Sorting by mark makes new authors share the first chunks, bounding the waste to chunks that contain new authors.
+2. The marks table grows with authors x upstreams; stale rows are never deleted.
+3. A history widened later is not applied to authors that already have a mark (9.3).
+4. An interrupted all-time backfill restarts from the newest: paging goes newest to oldest and no mark is written before a chunk's catch-up completes.
+5. Every upstream is still asked for every author it is not named for (N times the load); NIP-65 routing narrows it where known (unchanged, t94u item 2).
+6. A skipped push is still final (t94u item 3); not changed.
+7. Live chunks cost one small writer job each (about 500 rows) every 60 s for the mark refresh.
+8. Superseded text above: the 16 / 5 REQ defaults in 8.3 and the references to `acquire_targeted_lookback_secs`, the hourly NIP-11 read and the poll interval are replaced by this section.

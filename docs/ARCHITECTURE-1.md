@@ -744,7 +744,7 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       store lacks asks every open upstream in one REQ "ngf" (ids, and
       authors with kinds [0,3,10002]; up to 100 each; <= 256 waiting; each
       item asked at most once per 10 min; closed at EOSE or after 15 s;
-      one REQ of acquire_max_subs_per_relay, now 16 by default). Fetched
+      one REQ of the upstream's subscription budget: its NIP-11 max_subscriptions, else 200; t95u). Fetched
       events take the normal ingestion path and reach the asking client on
       its still-open subscription (plain NIP-01). Coverage: that REQ's EOSE
       carries no NIP-67 "finish" while a fetch is pending (only a local

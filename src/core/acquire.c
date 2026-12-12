@@ -42,10 +42,18 @@
 #define SUB_LIVE       "ngl"
 #define SUB_BACK       "ngb"
 #define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
-#define T_MAX_SUBS     32
+#define T_MAX_SUBS     256          /* array size for the targeted REQs of one upstream (strfry's own limit is 200) */
 #define INFO_MAX       (128u * 1024)   /* NIP-11 document bytes read */
-#define INFO_TTL_MS    (3600LL * 1000) /* an upstream's limits are read again after this long */
-#define DEF_MSG_LEN    65536        /* max_message_length assumed when the upstream states none (the smallest seen: 65535) */
+/* What an upstream is assumed to take when its NIP-11 states nothing: strfry's defaults (strfry.conf
+ * maxSubsPerConnection 200, maxWebsocketPayloadSize 131072; its maxFilterLimit 500 is acquire_backfill_limit). */
+#define DEF_SUBS       200
+#define DEF_MSG_LEN    131072
+/* The least time between two REQ starts to one upstream while chunks rotate: haven's one second between
+ * requests ("avoid bombarding relays", import.go:153-156). */
+#define REQ_PAUSE_MS   1000
+#define TB_TEST(a, k)  (((a)[(k) >> 6] >> ((k) & 63)) & 1u)
+#define TB_SET(a, k)   ((a)[(k) >> 6] |= (uint64_t) 1 << ((k) & 63))
+#define TB_CLR(a, k)   ((a)[(k) >> 6] &= ~((uint64_t) 1 << ((k) & 63)))
 #define SUB_FETCH      "ngf"        /* on-demand fetch of what a local REQ missed (Phase D) */
 #define F_MAX_PENDING  256          /* ids / authors waiting for the next fetch REQ (each list) */
 #define F_PER_REQ      100          /* ids and authors per fetch REQ (each) */
@@ -110,22 +118,20 @@ typedef struct {
     int bf_pending_state;
     /* targeted subscriptions (Phase C): the authors of interest for this relay */
     char *t_list; int t_count;                   /* applied list: "hex","hex",... */
-    uint8_t t_fp[32];
-    int t_nsubs; unsigned t_open, t_eose;        /* chunk bitmasks */
-    long long t_req_wall, t_persist_ms;
+    uint8_t t_fp[32];                            /* of the list as the store gave it (order: nearest ring first) */
+    long long *t_mark;                           /* per author of t_list (sorted by it): fetched from this upstream up to, 0 = never */
+    int t_nsubs; uint64_t t_open[T_MAX_SUBS / 64], t_eose[T_MAX_SUBS / 64];   /* slot bitsets */
+    long long t_pause_ms;                        /* rotation: the next REQ may start from here */
     /* chunks of t_list (XΞS t94u): authors [c * t_per, (c + 1) * t_per). Up to the REQ slots they are all
      * open at once; more than that are polled in turn (t_rot). */
     int t_per, t_chunks, t_next, t_log;
     bool t_rot, t_relimit;
-    struct tslot { int chunk, n; long long since, until, t0, min; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
-    long long *c_since, *c_due_ms;               /* rotation: per chunk, the next poll's since and its earliest time */
+    struct tslot { int chunk, n; bool done; long long since, until, t0, min, mark_ms; } t_slot[T_MAX_SUBS];   /* chunk -1: idle */
     /* what the upstream takes (NIP-11 limitation, read at connect; 0 = not stated) */
     int lim_subs, lim_msg, lim_limit;
     bool lim_tried, hs_info, info_done;          /* asked / the handshake in flight is the NIP-11 GET / it finished */
-    long long lim_at_ms;
-    storage_cursor_t tcur; bool have_t;
     /* handed over by the writer (int_run), under int_mu */
-    char *t_new; int t_new_count; bool t_new_ready;
+    char *t_new; int t_new_count; bool t_new_ready; long long *t_new_marks; uint8_t t_new_fp[32];
     /* on-demand fetch: one REQ at a time (acquisition thread) */
     bool f_open; long long f_sent_ms;
     /* NIP-77 repair (acquisition thread): the local snapshot and initiator */
@@ -143,7 +149,6 @@ typedef struct {
 
 static ng_acquire_t A;
 static bool targeted_on;                         /* acquire_interest set and the filter names no authors */
-static int t_max_subs;                           /* REQs per relay left for targeted chunks */
 static pthread_mutex_t int_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t session_mu = PTHREAD_MUTEX_INITIALIZER; /* prepare/stop vs mirror metrics */
 static bool int_pending, int_closed;
@@ -159,8 +164,8 @@ static int n_mirror_sess;                        /* of them, mirror lines (after
 #define WHO(s) ((s)->acq ? "acquire" : "mirror")
 /* hinted relays proposed by int_run, taken by the acquisition thread (int_mu) */
 typedef struct {
-    int64_t relay_id; char url[256]; char *list; int count;
-    storage_cursor_t tcur, live, bf; bool have_t, have_live; int authors;
+    int64_t relay_id; char url[256]; char *list; int count; long long *marks; uint8_t fp[32];
+    storage_cursor_t live, bf; bool have_live; int authors;
 } hint_t;
 static hint_t hints[NG_ACQ_MAX_RELAYS];
 static int n_hints;
@@ -590,8 +595,15 @@ static void send_close(sess_t *s, const char *sub) {
     ws_send(s, WS_OP_TEXT, b, (size_t) n);
 }
 
+/* REQs an upstream takes at once: its NIP-11 max_subscriptions (or what a "too many" CLOSED showed), else
+ * strfry's 200; acquire_max_subs_per_relay is an optional cap (XΞS t95u: no number of ours). */
+static int sub_budget(const sess_t *s) {
+    int b = s->lim_subs > 0 ? s->lim_subs : DEF_SUBS;
+    return A.max_subs_per_relay > 0 && A.max_subs_per_relay < b ? A.max_subs_per_relay : b;
+}
+
 static void start_backfill_page(sess_t *s) {
-    if (A.backfill_jobs <= 0 || A.max_subs_per_relay < 2 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
+    if (A.backfill_jobs <= 0 || sub_budget(s) < 2 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
     s->bf_open = true; s->bf_page_n = 0; s->bf_page_min = 0;
     s->bf_req_until = s->bf.until;
     send_req(s, SUB_BACK, s->bf.since, s->bf.until, eff_limit(s));
@@ -636,6 +648,40 @@ static bool hint_url_ok(const char *url) {
         if (hl > l && !strcmp(t.host + hl - l, local[i])) return false;
     }
     return strchr(t.host, '.') != NULL;          /* a bare name resolves through the local search domain */
+}
+
+/* Writer thread: sort a relay's author list by progress mark, never fetched first, then oldest, the store's
+ * order within a tie; marks[i] follows the sorted order. On any failure the list stays and marks stay NULL
+ * (every author is then read from the window's start). */
+typedef struct { long long m; int i; } mk_t;
+static int mk_cmp(const void *a, const void *b) {
+    const mk_t *x = (const mk_t *) a, *y = (const mk_t *) b;
+    if (x->m != y->m) return x->m < y->m ? -1 : 1;
+    return x->i - y->i;
+}
+static void attach_marks(struct storage_context *st, int64_t relay_id, char **list, int count, long long **marks) {
+    *marks = NULL;
+    if (!st->marks_get || !*list || count <= 0 || strlen(*list) != (size_t) count * 67 - 1) return;
+    uint8_t *pk = (uint8_t *) malloc(32 * (size_t) count);
+    int64_t *mv = (int64_t *) malloc(sizeof(int64_t) * (size_t) count);
+    mk_t *o = (mk_t *) malloc(sizeof(mk_t) * (size_t) count);
+    char *nl = (char *) malloc((size_t) count * 67);
+    long long *nm = (long long *) malloc(sizeof(long long) * (size_t) count);
+    bool ok = pk && mv && o && nl && nm;
+    for (int i = 0; ok && i < count; i++) ok = hex_decode(*list + (size_t) i * 67 + 1, 32, pk + 32 * (size_t) i);
+    ok = ok && st->marks_get(relay_id, pk, count, mv) == NG_OK;
+    if (ok) {
+        for (int i = 0; i < count; i++) { o[i].m = mv[i]; o[i].i = i; }
+        qsort(o, (size_t) count, sizeof *o, mk_cmp);
+        for (int r = 0; r < count; r++) {
+            memcpy(nl + (size_t) r * 67, *list + (size_t) o[r].i * 67, 66);
+            nl[(size_t) r * 67 + 66] = r < count - 1 ? ',' : '\0';
+            nm[r] = mv[o[r].i];
+        }
+        free(*list); *list = nl; *marks = nm;
+        nl = NULL; nm = NULL;
+    }
+    free(pk); free(mv); free(o); free(nl); free(nm);
 }
 
 /* Writer thread: recompute author lists when configured and propose NIP-65
@@ -685,12 +731,22 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     }
     bool ok = !targeted_on || (st->interest && st->interest(roots, expand, interest_cap(), ids, n + nc, n_all, lists, counts) == NG_OK);
     free(wroots);
-    storage_cursor_t tc[NG_ACQ_MAX_RELAYS];
+    /* a changed list is sorted by the authors' progress marks (a list the session already has is left alone) */
+    long long *marks[NG_ACQ_MAX_RELAYS] = { 0 };
+    uint8_t fps[NG_ACQ_MAX_RELAYS][32];
+    for (int j = 0; ok && j < n + nc; j++) {
+        sha256((const uint8_t *) (lists[j] ? lists[j] : ""), lists[j] ? strlen(lists[j]) : 0, fps[j]);
+        bool same = false;
+        if (j < n) {
+            pthread_mutex_lock(&int_mu);
+            same = !memcmp(fps[j], sess[idx[j]].t_fp, 32);
+            pthread_mutex_unlock(&int_mu);
+        }
+        if (!same) attach_marks(st, ids[j], &lists[j], counts[j], &marks[j]);
+    }
     storage_cursor_t live[NG_ACQ_MAX_RELAYS], bf[NG_ACQ_MAX_RELAYS];
-    bool have_t[NG_ACQ_MAX_RELAYS], have_live[NG_ACQ_MAX_RELAYS];
+    bool have_live[NG_ACQ_MAX_RELAYS];
     for (int k = 0; ok && k < nc; k++) {
-        have_t[k] = st->cursor_get && st->cursor_get(ids[n + k], "targeted", &tc[k]) == NG_OK;
-        if (!have_t[k]) memset(&tc[k], 0, sizeof tc[k]);
         have_live[k] = st->cursor_get && st->cursor_get(ids[n + k], "live", &live[k]) == NG_OK &&
                        !memcmp(live[k].fingerprint, filter_fp, 32);
         if (!have_live[k]) memset(&live[k], 0, sizeof live[k]);
@@ -700,19 +756,20 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     pthread_mutex_lock(&int_mu);
     for (int j = 0; j < n; j++) {
         sess_t *s = &sess[idx[j]];
-        if (!ok || int_closed || s->retired || s->relay_id != ids[j]) { free(lists[j]); continue; }
-        free(s->t_new);
+        if (!ok || int_closed || s->retired || s->relay_id != ids[j]) { free(lists[j]); free(marks[j]); continue; }
+        free(s->t_new); free(s->t_new_marks);
         s->t_new = lists[j]; s->t_new_count = counts[j]; s->t_new_ready = true;
+        s->t_new_marks = marks[j]; memcpy(s->t_new_fp, fps[j], 32);
     }
-    for (int i = 0; i < n_hints; i++) free(hints[i].list);   /* not taken yet: superseded */
+    for (int i = 0; i < n_hints; i++) { free(hints[i].list); free(hints[i].marks); }   /* not taken yet: superseded */
     n_hints = 0;
     for (int k = 0; k < nc; k++) {
-        if (!ok || int_closed || (targeted_on && !counts[n + k])) { free(lists[n + k]); continue; }
+        if (!ok || int_closed || (targeted_on && !counts[n + k])) { free(lists[n + k]); free(marks[n + k]); continue; }
         hint_t *h = &hints[n_hints++];
         h->relay_id = ids[n + k];
         memcpy(h->url, curls[k], sizeof h->url);
         h->list = lists[n + k]; h->count = counts[n + k];
-        h->tcur = tc[k]; h->have_t = have_t[k]; h->authors = cauth[k];
+        h->marks = marks[n + k]; memcpy(h->fp, fps[n + k], 32); h->authors = cauth[k];
         h->live = live[k]; h->bf = bf[k]; h->have_live = have_live[k];
     }
     int_pending = false;
@@ -721,7 +778,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
 }
 
 static int targeted_idx(jstr_t sub) {            /* "ngtK" -> K, else -1 */
-    if (sub.len < 6 || sub.len > 7 || memcmp(sub.buf, "\"" SUB_TGT, 4) != 0 || sub.buf[sub.len - 1] != '"') return -1;
+    if (sub.len < 6 || sub.len > 8 || memcmp(sub.buf, "\"" SUB_TGT, 4) != 0 || sub.buf[sub.len - 1] != '"') return -1;
     int k = 0;
     for (size_t i = 4; i < sub.len - 1; i++) {
         if (sub.buf[i] < '0' || sub.buf[i] > '9') return -1;
@@ -730,18 +787,19 @@ static int targeted_idx(jstr_t sub) {            /* "ngtK" -> K, else -1 */
     return k < T_MAX_SUBS ? k : -1;
 }
 
-/* ---- what an upstream takes, and how the chunks use it (XΞS t94u) -------
- * REQs at once: acquire_max_subs_per_relay (default 16, under the 20 that
- * many relays allow), lowered to the upstream's NIP-11 max_subscriptions
- * (or to what a "too many" CLOSED showed), less the live / backfill REQs of
- * acquire_firehose and the on-demand fetch REQ; the rest are the slots of the
- * targeted chunks. Authors per REQ: acquire_authors_per_req, lowered so the
- * message fits max_message_length (65536 when not stated). */
-static int sess_budget(const sess_t *s) {
-    return s->lim_subs > 0 && s->lim_subs < A.max_subs_per_relay ? s->lim_subs : A.max_subs_per_relay;
-}
+/* ---- what an upstream takes, and how the chunks use it (XΞS t94u, t95u) -----
+ * REQs at once: sub_budget, less the live / backfill REQs of acquire_firehose and the on-demand fetch REQ;
+ * the rest are the slots of the targeted chunks. Authors per REQ: acquire_authors_per_req (500, wot-relay's
+ * batch), lowered so the message fits max_message_length (strfry's 131072 when not stated).
+ * Progress: t_mark is how far each author was fetched from this upstream (kept in the store, author_mark).
+ * The list arrives sorted by it, so authors never fetched share the first chunks, and a chunk starts at the
+ * oldest mark among its own authors (not before the history window): a rebuilt list re-reads nothing for
+ * authors already fetched, and an author who has just entered the web of trust is read back to the window.
+ * Chunks up to the slots are all open at once, live. Only past what the upstream takes (more chunks than
+ * REQs) do they rotate: each is polled in turn, one REQ start per REQ_PAUSE_MS, and marked when its poll ends;
+ * that is the one way to cover more authors than the upstream can hold open, instead of dropping them. */
 static int sess_slots(const sess_t *s) {
-    int b = sess_budget(s);
+    int b = sub_budget(s);
     int t = b - (A.firehose ? 1 + (A.backfill_jobs > 0 && b >= 2 ? 1 : 0) : 0) - (ng_atomic_load(&fetch_on) ? 1 : 0);
     return t < 0 ? 0 : t > T_MAX_SUBS ? T_MAX_SUBS : t;
 }
@@ -772,13 +830,14 @@ static void tslot_req(sess_t *s, int k) {
     n += snprintf(b + n, cap - (size_t) n, "\"limit\":%d}]", eff_limit(s));
     ws_send(s, WS_OP_TEXT, b, (size_t) n);
     free(b);
-    s->t_open |= 1u << k; s->t_eose &= ~(1u << k);
+    TB_SET(s->t_open, k); TB_CLR(s->t_eose, k);
     ng_atomic_fetch_add(&st_t_reqs, 1);
 }
 
 static void tslot_start(sess_t *s, int k, int chunk, long long since) {
-    s->t_slot[k].chunk = chunk; s->t_slot[k].since = since < 0 ? 0 : since; s->t_slot[k].until = 0;
-    s->t_slot[k].t0 = wall_s(); s->t_slot[k].n = 0; s->t_slot[k].min = 0;
+    struct tslot *ts = &s->t_slot[k];
+    ts->chunk = chunk; ts->since = since < 0 ? 0 : since; ts->until = 0;
+    ts->t0 = wall_s(); ts->n = 0; ts->min = 0; ts->mark_ms = 0; ts->done = false;
     tslot_req(s, k);
 }
 
@@ -787,75 +846,100 @@ static void tslot_close(sess_t *s, int k) {
     send_close(s, sub);
 }
 
-static long long targeted_since(const sess_t *s) {
-    long long since = s->have_t && !memcmp(s->tcur.fingerprint, s->t_fp, 32)
-                    ? s->tcur.since - A.cursor_overlap_secs : wall_s() - A.targeted_lookback_secs;
-    return since < 0 ? 0 : since;
+static long long hist_floor(void) {
+    long long f = A.history_secs ? wall_s() - A.history_secs : 0;
+    return f < 0 ? 0 : f;
 }
 
-/* Rotation: every idle slot takes the next chunk that is due (not asked for acquire_targeted_poll_secs). */
+/* Where a chunk starts: the oldest mark of its authors (never fetched: the window's start), less the overlap, not before the window. */
+static long long chunk_since(const sess_t *s, int c) {
+    long long floor = hist_floor(), since = LLONG_MAX;
+    int from = c * s->t_per, to = from + s->t_per < s->t_count ? from + s->t_per : s->t_count;
+    for (int i = from; i < to; i++) {
+        long long m = s->t_mark && s->t_mark[i] > 0 ? s->t_mark[i] - A.cursor_overlap_secs : 0;
+        if (m < floor) m = floor;
+        if (m < since) since = m;
+    }
+    return since == LLONG_MAX ? floor : since;
+}
+
+typedef struct { int64_t relay_id, t; int n; uint8_t pk[]; } mark_job_t;
+static void mark_run(struct storage_context *st, void *arg, bool in_tx) {
+    mark_job_t *j = (mark_job_t *) arg;
+    if (in_tx && st->marks_put) (void) st->marks_put(j->relay_id, j->pk, j->n, j->t);
+    free(j);
+}
+
+/* The authors of chunk c are fetched up to t: here at once, in the store through the writer. */
+static void chunk_mark(sess_t *s, int c, long long t) {
+    int from = c * s->t_per, to = from + s->t_per < s->t_count ? from + s->t_per : s->t_count;
+    if (to <= from) return;
+    if (s->t_mark) for (int i = from; i < to; i++) if (t > s->t_mark[i]) s->t_mark[i] = t;
+    mark_job_t *j = (mark_job_t *) malloc(sizeof(*j) + 32 * (size_t) (to - from));
+    if (!j) return;                              /* the next refresh writes it */
+    j->relay_id = s->relay_id; j->t = t; j->n = to - from;
+    for (int i = from; i < to; i++)
+        if (!hex_decode(s->t_list + (size_t) i * 67 + 1, 32, j->pk + 32 * (size_t) (i - from))) { free(j); return; }
+    if (!ngb_writer_meta(mark_run, j)) free(j);
+}
+
+/* Rotation: the next chunk not open goes to an idle slot, when the pause since the last REQ start has passed. */
 static void targeted_assign(sess_t *s, long long now) {
-    if (!s->t_rot || !s->c_since) return;
+    if (!s->t_rot || now < s->t_pause_ms) return;
     for (int k = 0; k < s->t_nsubs; k++) {
         if (s->t_slot[k].chunk >= 0) continue;
         for (int tries = 0; tries < s->t_chunks; tries++) {
             int c = s->t_next;
             s->t_next = (s->t_next + 1) % s->t_chunks;
-            if (s->c_due_ms[c] > now) continue;
             bool busy = false;
             for (int j = 0; j < s->t_nsubs; j++) if (s->t_slot[j].chunk == c) busy = true;
             if (busy) continue;
-            tslot_start(s, k, c, s->c_since[c] - A.cursor_overlap_secs);
-            break;
+            tslot_start(s, k, c, chunk_since(s, c));
+            s->t_pause_ms = now + REQ_PAUSE_MS;
+            return;
         }
     }
 }
 
 static void start_targeted(sess_t *s) {
-    s->t_open = s->t_eose = 0; s->t_nsubs = 0; s->t_rot = false;
-    free(s->c_since); free(s->c_due_ms); s->c_since = s->c_due_ms = NULL;
+    memset(s->t_open, 0, sizeof s->t_open); memset(s->t_eose, 0, sizeof s->t_eose);
+    s->t_nsubs = 0; s->t_rot = false;
     for (int k = 0; k < T_MAX_SUBS; k++) s->t_slot[k].chunk = -1;
     if (!s->t_list || !s->t_count) return;
     int slots = sess_slots(s);
     if (slots <= 0) {
         ng_atomic_fetch_add(&st_t_dropped, (unsigned long long) s->t_count);
-        fprintf(stderr, "acquire: %s: no REQ left for %d authors of interest (acquire_max_subs_per_relay %d%s)\n", s->url,
-                s->t_count, A.max_subs_per_relay, s->lim_subs ? ", the upstream's max_subscriptions" : "");
+        fprintf(stderr, "acquire: %s: no REQ left for %d authors of interest (%d REQs%s)\n", s->url,
+                s->t_count, sub_budget(s), s->lim_subs ? ", the upstream's max_subscriptions" : "");
         return;
     }
     s->t_per = sess_per(s);
     s->t_chunks = (s->t_count + s->t_per - 1) / s->t_per;
     s->t_rot = s->t_chunks > slots;
     s->t_nsubs = s->t_rot ? slots : s->t_chunks;
-    long long since = targeted_since(s);
-    s->t_req_wall = wall_s();
     int sig = s->t_count ^ (s->t_chunks << 20) ^ (slots << 12) ^ s->t_per;
     if (sig != s->t_log) {
         s->t_log = sig;
         char lim[96];
         snprintf(lim, sizeof lim, "NIP-11 max_subscriptions %d, max_message_length %d, max_limit %d", s->lim_subs, s->lim_msg, s->lim_limit);
-        fprintf(stderr, "acquire: %s: %d authors of interest, all asked: %d REQ(s) of up to %d, %s (%s; 0 = not stated)\n", s->url, s->t_count,
-                s->t_chunks, s->t_per,
-                s->t_rot ? "polled in turn through the slots, each chunk at least every acquire_targeted_poll_secs" : "all open at once",
-                lim);
+        fprintf(stderr, "acquire: %s: %d authors of interest, all asked: %d REQ(s) of up to %d, %s (%s; 0 = not stated, then %d / %d / %d)\n", s->url,
+                s->t_count, s->t_chunks, s->t_per,
+                s->t_rot ? "more than the upstream holds open: polled in turn, one REQ a second" : "all open at once",
+                lim, DEF_SUBS, DEF_MSG_LEN, A.backfill_limit);
         if (s->t_rot) fprintf(stderr, "acquire: %s: %d chunks, %d REQ slot(s)\n", s->url, s->t_chunks, slots);
     }
     if (s->t_rot) {
-        s->c_since = (long long *) malloc((size_t) s->t_chunks * sizeof(long long));
-        s->c_due_ms = (long long *) calloc((size_t) s->t_chunks, sizeof(long long));
-        if (!s->c_since || !s->c_due_ms) { free(s->c_since); free(s->c_due_ms); s->c_since = s->c_due_ms = NULL; s->t_nsubs = 0; return; }
-        for (int c = 0; c < s->t_chunks; c++) s->c_since[c] = since;
-        s->t_next = 0;
+        s->t_next = 0; s->t_pause_ms = 0;
         targeted_assign(s, mono_ms());
     } else {
-        for (int k = 0; k < s->t_nsubs; k++) tslot_start(s, k, k, since);
+        for (int k = 0; k < s->t_nsubs; k++) tslot_start(s, k, k, chunk_since(s, k));
     }
 }
 
 /* A page of a chunk ended (EOSE). A full page means older events wait: the next page ends where this
  * one began (until is inclusive: the oldest second is asked again, deduplicated; a whole page in one
- * second steps past it). A short page ends the history: a live chunk goes on as a plain REQ, a rotating
- * one is done until its next poll. */
+ * second steps past it). A short page ends the history: a live chunk goes on as a plain REQ (the tick
+ * marks it), a rotating one is done: the tick marks it once its events are stored and frees the slot. */
 static void targeted_eose(sess_t *s, int k) {
     if (k >= s->t_nsubs || s->t_slot[k].chunk < 0) return;
     struct tslot *ts = &s->t_slot[k];
@@ -874,23 +958,35 @@ static void targeted_eose(sess_t *s, int k) {
             tslot_start(s, k, ts->chunk, ts->t0 - A.cursor_overlap_secs);
             return;
         }
-        s->t_eose |= 1u << k;
+        TB_SET(s->t_eose, k);
         return;
     }
-    s->c_since[ts->chunk] = ts->t0;
-    s->c_due_ms[ts->chunk] = mono_ms() + (long long) A.targeted_poll_secs * 1000;
     tslot_close(s, k);
-    s->t_open &= ~(1u << k);
-    ts->chunk = -1;
-    targeted_assign(s, mono_ms());
+    TB_CLR(s->t_open, k);
+    ts->done = true;
 }
 
 /* After a CLOSED, or a new slot count: restart what is not open. */
 static void targeted_resume(sess_t *s, long long now) {
     for (int k = 0; k < s->t_nsubs; k++) {
-        if ((s->t_open & (1u << k)) || s->t_slot[k].chunk < 0) continue;
-        int c = s->t_slot[k].chunk;
-        tslot_start(s, k, c, s->t_rot ? s->c_since[c] - A.cursor_overlap_secs : targeted_since(s));
+        if (TB_TEST(s->t_open, k) || s->t_slot[k].chunk < 0 || s->t_slot[k].done) continue;
+        tslot_start(s, k, s->t_slot[k].chunk, chunk_since(s, s->t_slot[k].chunk));
+    }
+    targeted_assign(s, now);
+}
+
+/* Once what came is stored (nothing in flight): a finished poll is marked and frees its slot; a live chunk
+ * is marked up to now, each acquire_cursor_overlap_secs (a restart re-reads at most that much). */
+static void targeted_marks(sess_t *s, long long now) {
+    long long every = A.cursor_overlap_secs > 1 ? (long long) A.cursor_overlap_secs * 1000 : 1000;
+    for (int k = 0; k < s->t_nsubs; k++) {
+        struct tslot *ts = &s->t_slot[k];
+        if (ts->chunk < 0) continue;
+        if (ts->done) { chunk_mark(s, ts->chunk, ts->t0); ts->chunk = -1; ts->done = false; }
+        else if (!s->t_rot && TB_TEST(s->t_eose, k) && TB_TEST(s->t_open, k) && (!ts->mark_ms || now - ts->mark_ms >= every)) {
+            chunk_mark(s, ts->chunk, wall_s());
+            ts->mark_ms = now;
+        }
     }
     targeted_assign(s, now);
 }
@@ -924,9 +1020,9 @@ static void take_hints(long long now) {
             if (sess[i].dyn) dyn_live++;
         }
         if (slot < 0 && n_sess - n_mirror_sess < A.max_connections && n_sess < N_SESS) slot = n_sess;
-        if (dup || slot < 0 || dyn_live >= A.hinted_relays) { free(h->list); continue; }
+        if (dup || slot < 0 || dyn_live >= A.hinted_relays) { free(h->list); free(h->marks); continue; }
         sess_t *s = &sess[slot];
-        free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new); free(s->c_since); free(s->c_due_ms);
+        free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new); free(s->t_mark); free(s->t_new_marks);
         if (s->fbody_owned) free((void *) s->fbody);
         memset(s, 0, offsetof(sess_t, refused));  /* refused: atomic, a late OK may still touch it */
         ng_atomic_store(&s->refused, false);
@@ -934,11 +1030,10 @@ static void take_hints(long long now) {
         s->dyn = true; s->acq = true; s->mi = -1;
         s->fbody = filter_body; memcpy(s->ffp, filter_fp, 32);
         if (slot == n_sess) n_sess++;
-        if (!parse_url(s)) { s->retired = true; free(h->list); continue; }
+        if (!parse_url(s)) { s->retired = true; free(h->list); free(h->marks); continue; }
         s->relay_id = h->relay_id;
         s->t_list = h->list; s->t_count = h->count;
-        sha256((const uint8_t *) (h->list ? h->list : ""), h->list ? strlen(h->list) : 0, s->t_fp);
-        s->tcur = h->tcur; s->have_t = h->have_t;
+        memcpy(s->t_fp, h->fp, 32); s->t_mark = h->marks;
         s->live = h->live; s->bf = h->bf; s->have_live = h->have_live;
         s->next_connect_ms = now; s->sec_start_ms = now;
         if (targeted_on)
@@ -951,20 +1046,19 @@ static void take_hints(long long now) {
 
 /* A new list from the writer: re-subscribe only when it changed. */
 static void take_targeted(sess_t *s) {
-    char *nl = NULL; int nc = 0;
-    pthread_mutex_lock(&int_mu);
-    if (s->t_new_ready) { nl = s->t_new; nc = s->t_new_count; s->t_new = NULL; s->t_new_ready = false; }
-    else { pthread_mutex_unlock(&int_mu); return; }
-    pthread_mutex_unlock(&int_mu);
+    char *nl = NULL; int nc = 0; long long *nm = NULL;
     uint8_t fp[32];
-    sha256((const uint8_t *) (nl ? nl : ""), nl ? strlen(nl) : 0, fp);
-    if (!memcmp(fp, s->t_fp, 32) && (s->t_list != NULL) == (nl != NULL)) { free(nl); return; }
-    if (s->dyn && (!nl || !nc)) { free(nl); retire(s, "no author of interest names it any more"); return; }
-    for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) {
-        char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k); send_close(s, sub);
-    }
-    free(s->t_list);
-    s->t_list = nl; s->t_count = nc; memcpy(s->t_fp, fp, 32);
+    pthread_mutex_lock(&int_mu);
+    if (s->t_new_ready) {
+        nl = s->t_new; nc = s->t_new_count; nm = s->t_new_marks; memcpy(fp, s->t_new_fp, 32);
+        s->t_new = NULL; s->t_new_marks = NULL; s->t_new_ready = false;
+    } else { pthread_mutex_unlock(&int_mu); return; }
+    pthread_mutex_unlock(&int_mu);
+    if (!memcmp(fp, s->t_fp, 32) && (s->t_list != NULL) == (nl != NULL)) { free(nl); free(nm); return; }
+    if (s->dyn && (!nl || !nc)) { free(nl); free(nm); retire(s, "no author of interest names it any more"); return; }
+    for (int k = 0; k < s->t_nsubs; k++) if (TB_TEST(s->t_open, k)) tslot_close(s, k);
+    free(s->t_list); free(s->t_mark);
+    s->t_list = nl; s->t_count = nc; s->t_mark = nm; memcpy(s->t_fp, fp, 32);
     start_targeted(s);
 }
 
@@ -972,10 +1066,10 @@ static void start_streams(sess_t *s) {
     if (s->t_list) start_targeted(s);
     if (!streams_on(s)) return;                  /* targeted only or push only */
     long long since = start_live(s);
-    if (!s->have_live && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 && s->bf.reconcile_state == BF_NONE) {
+    if (!s->have_live && A.backfill_jobs > 0 && sub_budget(s) >= 2 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
         memcpy(s->bf.fingerprint, s->ffp, 32);
-        long long lookback = A.backfill_lookback_secs ? A.backfill_lookback_secs : start_s;
+        long long lookback = A.history_secs ? A.history_secs : start_s;
         s->bf.since = start_s - lookback;
         if (s->bf.since < 0) s->bf.since = 0;
         s->bf.until = since;
@@ -1350,7 +1444,7 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
     bool live = jl_tok_eq(sub, SUB_LIVE), back = jl_tok_eq(sub, SUB_BACK);
     bool fetch = !live && !back && s->f_open && jl_tok_eq(sub, SUB_FETCH);
     int tk = live || back || fetch ? -1 : targeted_idx(sub);
-    if (!live && !back && !fetch && (tk < 0 || !(s->t_open & (1u << tk)))) return;
+    if (!live && !back && !fetch && (tk < 0 || !TB_TEST(s->t_open, tk))) return;
     if (fetch) ng_atomic_fetch_add(&st_f_events, 1);
     double ca = 0;
     if (!jl_get_num(jl_str_n(obj, olen), "$.created_at", &ca)) ca = 0;
@@ -1393,7 +1487,7 @@ static void on_eose(sess_t *s, jstr_t sub) {
     if (tk >= 0) { targeted_eose(s, tk); return; }
     if (jl_tok_eq(sub, SUB_LIVE)) {
         s->live_eose = true;
-        if (s->live_hist_n >= eff_limit(s) && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2) {
+        if (s->live_hist_n >= eff_limit(s) && A.backfill_jobs > 0 && sub_budget(s) >= 2) {
             /* the live window held more than one page: backfill the rest */
             long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs : 0;
             if (floor < 0) floor = 0;
@@ -1438,11 +1532,11 @@ static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
     if (jl_tok_eq(sub, SUB_BACK)) s->bf_open = false;
     if (jl_tok_eq(sub, SUB_FETCH)) { s->f_open = false; ng_atomic_fetch_add(&st_closed, 1); return; }   /* no resubscribe */
     int tk = targeted_idx(sub);
-    if (tk >= 0) s->t_open &= ~(1u << tk);
+    if (tk >= 0) TB_CLR(s->t_open, tk);
     if (tk >= 0 && sublimit_reason(reason)) {
         /* "too many subscriptions": the upstream takes no more than we have open (NIP-11 did not say, or said more) */
         int open = (s->live_open ? 1 : 0) + (s->bf_open ? 1 : 0) + (s->f_open ? 1 : 0);
-        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) open++;
+        for (int k = 0; k < s->t_nsubs; k++) if (TB_TEST(s->t_open, k)) open++;
         if (open >= 1 && (!s->lim_subs || open < s->lim_subs)) {
             s->lim_subs = open < 2 ? 2 : open;
             s->t_relimit = true;
@@ -1623,7 +1717,7 @@ static void sess_reset(sess_t *s) {
     s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
     s->paused = s->paused_rate = false;
     s->live_open = s->bf_open = s->bf_pending = false;
-    s->t_open = s->t_eose = 0; s->t_nsubs = 0;
+    memset(s->t_open, 0, sizeof s->t_open); memset(s->t_eose, 0, sizeof s->t_eose); s->t_nsubs = 0;
     s->authed = false; s->auth_id[0] = '\0';
 }
 
@@ -1665,7 +1759,7 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     sha256((const uint8_t *) seed, strlen(seed), rnd);
     ws_base64(rnd, 16, s->key);
     /* an acquire upstream's limits first (NIP-11), then the WebSocket on a second connection */
-    s->hs_info = s->acq && A.nip11 && (!s->lim_tried || mono_ms() - s->lim_at_ms > INFO_TTL_MS);
+    s->hs_info = s->acq && A.nip11 && !s->lim_tried;
     s->info_done = false;
     send_handshake(s, s->hs_info);
     s->last_rx_ms = mono_ms();
@@ -1677,7 +1771,7 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
  * One GET with Accept: application/nostr+json and Connection: close, then the
  * socket is closed and the WebSocket opens on a new one. Content-Length or
  * chunked bodies; anything else (a redirect, an HTML page, no JSON) leaves
- * the limits unknown and the conservative defaults apply. Read again after an hour. */
+ * the limits unknown and strfry's defaults apply. Read once per upstream session (a restart reads it again). */
 static bool hdr_name(const char *l, const char *e, const char *name) {
     size_t n = strlen(name);
     if ((size_t) (e - l) < n) return false;
@@ -1737,7 +1831,7 @@ static bool info_feed(sess_t *s) {
         int r = chunked_body(body, avail, &doc, &dl);
         if (r == 0) return s->rlen < INFO_MAX + HS_MAX;
     }                                            /* else: no usable document */
-    s->lim_tried = true; s->lim_at_ms = mono_ms();
+    s->lim_tried = true;
     bool had = doc != NULL;
     if (doc) {
         int ll = 0, lo = jl_get(jl_str_n(doc, dl), "$.limitation", &ll);   /* paths are one level deep */
@@ -1879,7 +1973,7 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
         return so;
     }
     if (info_phase) {                            /* no answer (closed, silent): defaults, do not ask again soon, WebSocket next */
-        s->hs_info = false; s->lim_tried = true; s->lim_at_ms = mono_ms();
+        s->hs_info = false; s->lim_tried = true;
         s->next_connect_ms = mono_ms();
         return so;
     }
@@ -1933,9 +2027,7 @@ static void tick_sess(sess_t *s, long long now) {
         /* something was not stored: replay both streams from the durable cursors */
         if (s->live_open) send_close(s, SUB_LIVE);
         if (s->bf_open) send_close(s, SUB_BACK);
-        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) {
-            char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k); send_close(s, sub);
-        }
+        for (int k = 0; k < s->t_nsubs; k++) if (TB_TEST(s->t_open, k)) tslot_close(s, k);
         s->bf_pending = false;
         start_streams(s);
         return;
@@ -1955,25 +2047,10 @@ static void tick_sess(sess_t *s, long long now) {
     }
     if (s->t_relimit) {                          /* the slot count changed: start the chunks again */
         s->t_relimit = false;
-        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) tslot_close(s, k);
+        for (int k = 0; k < s->t_nsubs; k++) if (TB_TEST(s->t_open, k)) tslot_close(s, k);
         start_targeted(s);
     }
-    /* targeted: every chunk past its EOSE, nothing outstanding or refused
-     * (own timer: a list change must not use up the live stream's turn) */
-    unsigned all = s->t_nsubs ? (s->t_nsubs >= 32 ? ~0u : (1u << s->t_nsubs) - 1) : 0;
-    long long covered_t = 0;                     /* the time every chunk is covered up to, 0 = not yet */
-    if (s->t_rot && s->c_since) {                /* rotation: the oldest chunk's last poll */
-        covered_t = s->c_since[0];
-        for (int c = 1; c < s->t_chunks; c++) if (s->c_since[c] < covered_t) covered_t = s->c_since[c];
-    } else if (all && (s->t_eose & all) == all && (s->t_open & all) == all) covered_t = wall_s();
-    if (infl == 0 && covered_t > 0 && now - s->t_persist_ms >= PERSIST_MS && covered_t > s->tcur.since) {
-        s->t_persist_ms = now;
-        memcpy(s->tcur.fingerprint, s->t_fp, 32);
-        s->tcur.since = covered_t;
-        s->tcur.last_eose_at = s->tcur.last_success_at = wall_s();
-        s->have_t = true;
-        persist_cursor(s, "targeted", &s->tcur);
-    }
+    if (infl == 0) targeted_marks(s, now);       /* progress marks (XΞS t95u) */
     if (infl != 0 || now - s->last_persist_ms < PERSIST_MS) return;
     s->last_persist_ms = now;
     /* After the live EOSE (with a complete first page, else the backfill
@@ -2183,7 +2260,7 @@ static bool acq_prepare(void) {
     start_s = wall_s();
     restart_since = storage_latest_created_at();
     if (restart_since <= 0) {
-        restart_since = start_s - (A.backfill_lookback_secs ? A.backfill_lookback_secs : start_s);
+        restart_since = start_s - (A.history_secs ? A.history_secs : start_s);
         if (restart_since < 0) restart_since = 0;
     }
     if (!st->begin_batch()) return false;
@@ -2214,15 +2291,12 @@ static bool acq_prepare(void) {
         else memset(&s->live, 0, sizeof(s->live));
         if (st->cursor_get(s->relay_id, "backfill", &s->bf) != NG_OK || memcmp(s->bf.fingerprint, filter_fp, 32) != 0)
             memset(&s->bf, 0, sizeof(s->bf));
-        s->have_t = st->cursor_get(s->relay_id, "targeted", &s->tcur) == NG_OK;
-        if (!s->have_t) memset(&s->tcur, 0, sizeof(s->tcur));
         n_sess++;
     }
     if (!st->commit_batch()) return false;
     n_static = n_sess;
-    /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
+    /* targeted REQs: the budget of each upstream is its own (sub_budget); the on-demand fetch REQ needs one of them */
     if (!A.firehose) A.backfill_jobs = 0;
-    t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
     wot_targeted = !A.interest[0] && ng_cfg()->wot.enabled && nip_plugin_interest_authors();
     targeted_on = A.interest[0] != '\0' || wot_targeted;
     if (targeted_on && strstr(filter_body, "\"authors\"")) {
@@ -2230,23 +2304,20 @@ static bool acq_prepare(void) {
         fprintf(stderr, "acquire: acquire_filter names authors: targeted subscriptions off\n");
         targeted_on = false; wot_targeted = false; interest_gen_seen = 0;
     }
-    /* the on-demand fetch REQ takes one, leaving targeted at least one */
-    ng_atomic_store(&fetch_on, A.fetch_misses && t_max_subs >= (targeted_on ? 2 : 1));
-    if (ng_atomic_load(&fetch_on)) t_max_subs--;
-    else if (A.fetch_misses)
+    int cap = A.max_subs_per_relay > 0 ? A.max_subs_per_relay : DEF_SUBS;
+    ng_atomic_store(&fetch_on, A.fetch_misses && cap >= (targeted_on ? 2 : 1));
+    if (A.fetch_misses && !ng_atomic_load(&fetch_on))
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for on-demand fetches: off\n");
     if (wot_targeted && !ng_atomic_load(&fetch_on))
         fprintf(stderr, "acquire: no on-demand fetch REQ: the web of trust can fetch only follow lists newer than "
-                        "acquire_targeted_lookback_secs (set acquire_fetch_misses = 1)\n");
-    if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
-    if (targeted_on && t_max_subs <= 0)
-        fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
+                        "acquire_history_secs (set acquire_fetch_misses = 1)\n");
     if (targeted_on)
         fprintf(stderr, "acquire: authors of interest: %s; REQs of up to %d authors (fewer where an upstream's max_message_length asks), "
-                        "%d REQ(s) at once per upstream (lower where its NIP-11 max_subscriptions is lower); more chunks than REQs are polled in "
-                        "turn (a chunk at most every %d s), none dropped\n",
+                        "as many REQs at once as the upstream takes (its NIP-11 max_subscriptions, else %d%s); history %s; "
+                        "progress kept per author\n",
                 A.interest_max > 0 ? "capped by acquire_interest_max" : "all of them (acquire_interest_max = 0)", A.authors_per_req,
-                t_max_subs, A.targeted_poll_secs);
+                DEF_SUBS, A.max_subs_per_relay > 0 ? ", at most acquire_max_subs_per_relay" : "",
+                A.history_secs ? "acquire_history_secs" : "all time (acquire_history_secs = 0)");
     fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s%s\n", n_sess, filter_body,
             wot_targeted ? ", by author for the web of trust (trust first)" : targeted_on ? ", targeted by author interest" : "",
             A.firehose ? ", firehose" : "");
@@ -2459,13 +2530,13 @@ void acquire_stop(void) {
         struct timespec pause = { 0, 1000000L }; nanosleep(&pause, NULL);
     }
     pthread_mutex_lock(&int_mu);
-    for (int k = 0; k < n_hints; k++) free(hints[k].list);
+    for (int k = 0; k < n_hints; k++) { free(hints[k].list); free(hints[k].marks); }
     n_hints = 0;
     for (int i = 0; i < n_sess; i++) {
         free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
         sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;
         free(sess[i].t_list); free(sess[i].t_new); sess[i].t_list = sess[i].t_new = NULL;
-        free(sess[i].c_since); free(sess[i].c_due_ms); sess[i].c_since = sess[i].c_due_ms = NULL;
+        free(sess[i].t_mark); free(sess[i].t_new_marks); sess[i].t_mark = sess[i].t_new_marks = NULL;
         if (sess[i].fbody_owned) free((void *) sess[i].fbody);
         sess[i].fbody = NULL; sess[i].fbody_owned = false;
     }

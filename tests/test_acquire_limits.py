@@ -2,7 +2,7 @@
 """Targeted fetch bounded by what the upstream takes (XΞS t94u): no cap on the authors of interest by
 default (acquire_interest_max = 0; a positive value is the optional cap); the upstream's NIP-11
 limitation is read when connecting (max_subscriptions, max_message_length, max_limit) and the author
-chunks are packed into it: chunks that outnumber the REQ slots are polled in turn, never dropped; a
+chunks are packed into it: chunks that outnumber the REQ slots are polled in turn (one REQ a second), never dropped; a
 page the upstream clamps (max_limit) is paged by until; an upstream that refuses a REQ with "too many
 subscriptions" lowers the slot count. The upstreams here are nostrogotho relays with small limits."""
 import os, sys, time
@@ -38,7 +38,7 @@ def acquirer(up, extra, n_follow=40):
     follows = [Key() for _ in range(n_follow)]
     conf = (f"acquire = 1\nacquire_fetch_misses = 0\nacquire_relay = {up.url}\nacquire_firehose = 0\nacquire_hinted_relays = 0\n"
             f"acquire_interest = {R.pk}\nacquire_interest_refresh_secs = 1\nacquire_reconnect_min_ms = 100\n"
-            f"acquire_targeted_poll_secs = 1\nacquire_nip11 = 1\n" + extra)
+            f"acquire_nip11 = 1\n" + extra)
     c = Relay(conf)
     w = WS(c.port); m = w.publish(R.ev("", 3, [["p", k.pk] for k in follows], now - 100)); assert m and m[2], m; w.close()
     return c, R, follows

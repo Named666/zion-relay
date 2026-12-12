@@ -216,7 +216,7 @@ def nip11():
     check("created_at_lower_limit = 0 (off) is left out, not sent as 0",
           "created_at_lower_limit" not in d.get("limitation", {}), d.get("limitation"))
     lim = d.get("limitation", {})
-    check("limitation reflects runtime limits", lim.get("max_subscriptions") == 100 and lim.get("max_event_tags") == 5000
+    check("limitation reflects runtime limits", lim.get("max_subscriptions") == 200 and lim.get("max_event_tags") == 5000
           and lim.get("max_content_length") == 256 << 10 and lim.get("max_limit") == 500 and lim.get("default_limit") == 500
           and lim.get("auth_required") is False and lim.get("created_at_upper_limit") == 900, lim)
     check("supported_nips does not claim NIP-26", 26 not in d.get("supported_nips", []), d.get("supported_nips"))

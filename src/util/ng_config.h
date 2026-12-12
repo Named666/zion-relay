@@ -137,12 +137,12 @@ typedef struct {
     const char *filter;         /* acquire_filter: dynamically sized NIP-01 JSON */
     bool filter_owned;          /* true for config-local allocation; snapshots clone it */
     int max_connections;        /* acquire_max_connections: upstream sockets (and relays) */
-    int max_subs_per_relay;     /* acquire_max_subs_per_relay: open upstream REQs per relay */
+    int max_subs_per_relay;     /* acquire_max_subs_per_relay: optional cap on open REQs per relay (0 = none: the upstream's NIP-11 max_subscriptions, strfry's 200 when it states none) */
     int queue_max;              /* acquire_queue_max: remote events waiting for the writer */
     size_t max_bytes_per_sec;   /* acquire_max_bytes_per_sec: inbound per relay, 0 = unlimited */
     int backfill_limit;         /* acquire_backfill_limit: "limit" of one backfill page */
     int backfill_jobs;          /* acquire_backfill_jobs: concurrent backfill jobs per relay */
-    int backfill_lookback_secs; /* acquire_backfill_lookback_secs: first-start history (0 = timestamp 0) */
+    int history_secs;           /* acquire_history_secs: how far back acquisition reaches (XΞS t95u); 0 = all time */
     int reconnect_min_ms;       /* acquire_reconnect_min_ms: first reconnect delay */
     int reconnect_max_ms;       /* acquire_reconnect_max_ms: backoff cap */
     int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: restart since = newest stored created_at - overlap */
@@ -153,8 +153,6 @@ typedef struct {
     int interest_refresh_secs;  /* acquire_interest_refresh_secs: recompute the per-relay author lists */
     int authors_per_req;        /* acquire_authors_per_req: authors in one targeted REQ (also bounded by the upstream's max_message_length) */
     int nip11;                  /* acquire_nip11: 1 (default) = read an upstream's NIP-11 limits (one extra GET per connect, at most hourly) */
-    int targeted_poll_secs;     /* acquire_targeted_poll_secs: when targeted chunks outnumber the REQ slots, the least time between two polls of a chunk */
-    int targeted_lookback_secs; /* acquire_targeted_lookback_secs: first since of a new author set */
     char tls_ca_file[256];      /* acquire_tls_ca_file: PEM CA bundle for wss:// ("" = the system bundle) */
     int tls_insecure;           /* acquire_tls_insecure: 1 = do not verify upstream certificates (tests only) */
     int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams discovered in NIP-65 lists (default 8, 0 = off) */

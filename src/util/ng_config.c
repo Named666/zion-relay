@@ -19,7 +19,7 @@ static void limits_defaults(ng_limits_t *l) {
     l->max_event_size = (size_t) 512 << 10;
     l->max_content_length = (size_t) 256 << 10;
     l->max_event_tags = 5000;
-    l->max_subscriptions = 100;
+    l->max_subscriptions = 200;       /* strfry maxSubsPerConnection (XΞS t95u) */
     l->max_filters = 20;
     l->max_subid_length = 100;
     l->max_limit = 500;
@@ -136,13 +136,13 @@ void ng_config_defaults(ng_config_t *cfg) {
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
     snprintf(cfg->policy.ban_file, sizeof(cfg->policy.ban_file), "%s", "bans.txt");     /* NIP-86 banpubkey writes it; missing = no bans */
     cfg->acquire.max_connections = 8;
-    cfg->acquire.max_subs_per_relay = 16;    /* under the 20 many relays allow (primal, offchain.pub: strfry max_subscriptions 20); lowered to an upstream's NIP-11 max_subscriptions */
+    cfg->acquire.max_subs_per_relay = 0;     /* XΞS t95u: no cap of ours; the upstream's NIP-11 max_subscriptions, else strfry's 200 */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
     cfg->acquire.backfill_limit = 500;
     cfg->acquire.backfill_jobs = 1;
-    cfg->acquire.backfill_lookback_secs = 86400;
+    cfg->acquire.history_secs = 7 * 86400;   /* XΞS t95u: one acquisition history (was 24 h backfill + 7 d targeted); 0 = all time */
     cfg->acquire.filter = NG_DEFAULT_ACQUIRE_FILTER;
     cfg->acquire.reconnect_min_ms = 1000;
     cfg->acquire.reconnect_max_ms = 300000;
@@ -150,9 +150,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.interest_max = 0;           /* XΞS t94u: no cap by default */
     cfg->acquire.interest_refresh_secs = 60;
     cfg->acquire.authors_per_req = 500;      /* wot-relay's batch; strfry takes 2047 authors in a filter, any upstream at least 977 in 65535 bytes */
-    cfg->acquire.targeted_poll_secs = 60;
     cfg->acquire.nip11 = 1;
-    cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 0;                 /* XΞS t92u: by author (trust first), no broad stream unless asked */
     cfg->acquire.fetch_misses = 1;
     snprintf(cfg->acquire.relays, sizeof cfg->acquire.relays, "%s", NG_DEFAULT_ACQUIRE_RELAYS);
@@ -554,12 +552,13 @@ static const cfg_key_t keys[] = {
     { "acquire_relay",      K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
     { "acquire_filter",     K_DYNSTR, 0, NG_ACQUIRE_FILTER_MAX,       F(acquire.filter) },
     { "acquire_max_connections",   K_INT, 1, NG_ACQ_MAX_RELAYS,     F(acquire.max_connections) },
-    { "acquire_max_subs_per_relay", K_INT, 1, 64,                   F(acquire.max_subs_per_relay) },
+    { "acquire_max_subs_per_relay", K_INT, 0, 10000,                F(acquire.max_subs_per_relay) },
     { "acquire_queue_max",  K_INT,     1, (size_t) 1 << 20,            F(acquire.queue_max) },
     { "acquire_max_bytes_per_sec", K_SIZE, 0, (size_t) 1 << 32,     F(acquire.max_bytes_per_sec) },
     { "acquire_backfill_limit", K_INT, 1, 5000,                        F(acquire.backfill_limit) },
     { "acquire_backfill_jobs", K_INT,  0, 16,                          F(acquire.backfill_jobs) },
-    { "acquire_backfill_lookback_secs", K_INT, 0, INT_MAX,             F(acquire.backfill_lookback_secs) },
+    { "acquire_history_secs", K_INT,   0, INT_MAX,                     F(acquire.history_secs) },
+    { "acquire_backfill_lookback_secs", K_INT, 0, INT_MAX,             F(acquire.history_secs) },
     { "acquire_reconnect_min_ms", K_INT, 10, 3600000,                  F(acquire.reconnect_min_ms) },
     { "acquire_reconnect_max_ms", K_INT, 10, 86400000,                 F(acquire.reconnect_max_ms) },
     { "acquire_cursor_overlap_secs", K_INT, 0, 86400,                  F(acquire.cursor_overlap_secs) },
@@ -567,9 +566,8 @@ static const cfg_key_t keys[] = {
     { "acquire_interest_max", K_INT,   0, 1 << 30,                       F(acquire.interest_max) },
     { "acquire_interest_refresh_secs", K_INT, 1, 86400,                 F(acquire.interest_refresh_secs) },
     { "acquire_authors_per_req", K_INT, 1, 2000,                         F(acquire.authors_per_req) },
-    { "acquire_targeted_poll_secs", K_INT, 1, 86400,                    F(acquire.targeted_poll_secs) },
     { "acquire_nip11",      K_INT,     0, 1,                             F(acquire.nip11) },
-    { "acquire_targeted_lookback_secs", K_INT, 0, 365 * 86400,          F(acquire.targeted_lookback_secs) },
+    { "acquire_targeted_lookback_secs", K_INT, 0, INT_MAX,              F(acquire.history_secs) },
     { "acquire_tls_ca_file", K_STR,    0, sizeof(((ng_acquire_t *) 0)->tls_ca_file), F(acquire.tls_ca_file) },
     { "acquire_tls_insecure", K_INT,   0, 1,                             F(acquire.tls_insecure) },
     { "acquire_hinted_relays", K_INT,  0, NG_ACQ_MAX_RELAYS,             F(acquire.hinted_relays) },
@@ -604,6 +602,8 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         if (strcmp(keys[i].key, key) == 0) { k = &keys[i]; break; }
     if (!k) return NG_E_UNKNOWN;
+    if (!strcmp(key, "acquire_backfill_lookback_secs") || !strcmp(key, "acquire_targeted_lookback_secs"))
+        fprintf(stderr, "config: %s is deprecated, use acquire_history_secs (one acquisition history, XΞS t95u)\n", key);
     char *field = (char *) cfg + k->off;
     size_t v = 0;
     switch (k->kind) {

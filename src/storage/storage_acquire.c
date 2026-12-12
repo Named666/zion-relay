@@ -17,7 +17,7 @@
 #include "storage.h"
 #include "storage_internal.h"
 
-#define ACQ_SCHEMA_VERSION 2      /* 2: relay_source.retry_at */
+#define ACQ_SCHEMA_VERSION 3      /* 2: relay_source.retry_at; 3: author_mark */
 
 static const char *const acq_schema_sql =
     /* An upstream relay by canonical URL; relay_id is local and opaque.
@@ -70,6 +70,14 @@ static const char *const acq_schema_sql =
     "    reconcile_state INTEGER NOT NULL DEFAULT 0,"
     "    PRIMARY KEY (relay_id, stream_id)"
     ") WITHOUT ROWID;"
+    /* How far each author has been fetched from each upstream (XΞS t95u): everything the upstream had of
+     * the author up to t is here. A rebuilt author list resumes from it instead of from the history window. */
+    "CREATE TABLE IF NOT EXISTS author_mark ("
+    "    relay_id INTEGER NOT NULL REFERENCES relay_source(relay_id) ON DELETE CASCADE,"
+    "    pubkey BLOB NOT NULL CHECK (length(pubkey) = 32),"
+    "    t INTEGER NOT NULL,"
+    "    PRIMARY KEY (relay_id, pubkey)"
+    ") WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS acquisition_job ("
     "    job_id INTEGER PRIMARY KEY,"
     "    kind INTEGER NOT NULL,"
@@ -121,7 +129,6 @@ bool ngdb_acq_schema(void) {
             sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
             return false;
         }
-        return true;
     }
     char ver[96];
     snprintf(ver, sizeof(ver), "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '%d');", ACQ_SCHEMA_VERSION);
@@ -262,6 +269,33 @@ ng_status_t ngdb_cursor_put(int64_t relay_id, const char *stream_id, const stora
     sqlite3_bind_int(st, 8, c->reconcile_state);
     sqlite3_bind_int64(st, 9, c->until);
     return step_done(st);
+}
+
+ng_status_t ngdb_marks_get(int64_t relay_id, const uint8_t *pks, int n, int64_t *out) {
+    sqlite3_stmt *st = ngdb_ps(PS_MARK_GET);
+    if (!st) return NG_E_IO;
+    for (int i = 0; i < n; i++) {
+        sqlite3_bind_int64(st, 1, relay_id);
+        sqlite3_bind_blob(st, 2, pks + 32 * (size_t) i, 32, SQLITE_STATIC);
+        int rc = sqlite3_step(st);
+        out[i] = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+        sqlite3_reset(st);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) return NG_E_IO;
+    }
+    return NG_OK;
+}
+
+ng_status_t ngdb_marks_put(int64_t relay_id, const uint8_t *pks, int n, int64_t t) {
+    sqlite3_stmt *st = ngdb_ps(PS_MARK_PUT);
+    if (!st) return NG_E_IO;
+    for (int i = 0; i < n; i++) {
+        sqlite3_bind_int64(st, 1, relay_id);
+        sqlite3_bind_blob(st, 2, pks + 32 * (size_t) i, 32, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, t);
+        ng_status_t r = step_done(st);
+        if (r != NG_OK) return r;
+    }
+    return NG_OK;
 }
 
 ng_status_t ngdb_relay_status(int64_t relay_id, int64_t now, bool connected, const char *error) {

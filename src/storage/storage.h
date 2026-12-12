@@ -381,6 +381,11 @@ typedef struct storage_context {
     ng_status_t (*cursor_get)(int64_t relay_id, const char *stream_id, storage_cursor_t *out);
     ng_status_t (*cursor_put)(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
     ng_status_t (*relay_status)(int64_t relay_id, int64_t now, bool connected, const char *error);
+    /* Per-author fetch progress (XΞS t95u): marks_get fills out[i] with the time up to which relay_id was
+     * asked for author pks[32 * i] and everything it had was taken (0: never); marks_put raises the
+     * mark of n authors to t. Writer thread. */
+    ng_status_t (*marks_get)(int64_t relay_id, const uint8_t *pks, int n, int64_t *out);
+    ng_status_t (*marks_put)(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
 
     /* Social projections (Phase C; writer thread, inside its batch).
      * project_step: apply up to max queued changes, advancing the

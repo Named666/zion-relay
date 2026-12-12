@@ -65,7 +65,7 @@ int main(void) {
 
     /* fresh database: tables + version */
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 3);
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('relay_source','author_relay',"
              "'event_source','fetch_cursor','acquisition_job','projection_outbox','projection_checkpoint')") == 7);
 
@@ -118,6 +118,30 @@ int main(void) {
     /* backoff: second failure at 401 -> 401 + 60 << 2; a connection clears it */
     CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 2") == 401 + 240);
     CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 1") == 0);
+
+    /* per-author progress marks (t95u): never = 0, raised only, per relay, kept over a restart */
+    {
+        uint8_t pk[3 * 32]; memset(pk, 0, sizeof pk); pk[0] = 1; pk[32] = 2; pk[64] = 3;
+        int64_t m[3] = { 9, 9, 9 };
+        CHECK(s.begin_batch());
+        CHECK(s.marks_get(r[0], pk, 3, m) == NG_OK && m[0] == 0 && m[1] == 0 && m[2] == 0);
+        CHECK(s.marks_put(r[0], pk, 2, 1000) == NG_OK);
+        CHECK(s.marks_put(r[0], pk + 32, 1, 900) == NG_OK);           /* lower: ignored */
+        CHECK(s.marks_put(r[0], pk + 64, 1, 1500) == NG_OK);
+        CHECK(s.marks_put(r[1], pk, 1, 77) == NG_OK);
+        CHECK(s.marks_get(r[0], pk, 3, m) == NG_OK && m[0] == 1000 && m[1] == 1000 && m[2] == 1500);
+        CHECK(s.marks_get(r[1], pk, 3, m) == NG_OK && m[0] == 77 && m[1] == 0 && m[2] == 0);
+        CHECK(s.marks_put(999999, pk, 1, 5) == NG_E_IO);               /* unknown relay: foreign key */
+        CHECK(s.commit_batch());
+        CHECK(q1("SELECT count(*) FROM author_mark") == 4);
+    }
+    s.deinit();
+    CHECK(open_db());
+    {
+        uint8_t pk[32]; memset(pk, 0, sizeof pk); pk[0] = 3;
+        int64_t m = 0;
+        CHECK(s.begin_batch() && s.marks_get(r[0], pk, 1, &m) == NG_OK && m == 1500 && s.commit_batch());
+    }
     s.deinit();
 
     /* restart: idempotent migration, data kept */
@@ -149,12 +173,12 @@ int main(void) {
     s.deinit();
 
     /* migration of a database from before these tables */
-    exec_rw("DROP TABLE event_source; DROP TABLE fetch_cursor; DROP TABLE author_relay; DROP TABLE acquisition_job;"
+    exec_rw("DROP TABLE author_mark; DROP TABLE event_source; DROP TABLE fetch_cursor; DROP TABLE author_relay; DROP TABLE acquisition_job;"
             "DROP TABLE projection_outbox; DROP TABLE projection_checkpoint; DROP TABLE relay_source;"
             "DELETE FROM meta WHERE k = 'acq_schema';");
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'event_source'") == 0);
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 3);
     CHECK(q1("SELECT count(*) FROM event_source") == 0 && q1("SELECT count(*) FROM event") == 2);
     s.deinit();
 
@@ -162,7 +186,7 @@ int main(void) {
     exec_rw("INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES ('wss://v1.example', 1, 1);"
             "ALTER TABLE relay_source DROP COLUMN retry_at; UPDATE meta SET v = '1' WHERE k = 'acq_schema';");
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 3);
     CHECK(q1("SELECT retry_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
     s.deinit();
 

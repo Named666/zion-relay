@@ -168,7 +168,7 @@ static void test_load(void) {
 
 static void test_limits_and_info(void) {
     ng_config_t c, d; ng_config_defaults(&c);
-    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 100 && !strcmp(c.info.name, "Nostrogotho Relay") &&
+    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 200 && !strcmp(c.info.name, "Nostrogotho Relay") &&
           !strcmp(c.info.description, "A Nostr DSHT Relay.") && !strcmp(c.info.version, "0.01") &&
           !strcmp(c.info.software, "https://github.com/Named666/nostrogotho"));
     CHECK(ng_config_set(&c, "max_event_size", "256K") == NG_OK && c.limits.max_event_size == 256 << 10);
@@ -259,11 +259,18 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "acquire_authors_per_req", "2001") == NG_E_RANGE);
     {   /* no cap by default (XΞS t94u); 0 = none, a positive value is the optional cap */
         ng_config_t d; ng_config_defaults(&d);
-        CHECK(d.acquire.interest_max == 0 && d.acquire.authors_per_req == 500 && d.acquire.max_subs_per_relay == 16);
+        CHECK(d.acquire.interest_max == 0 && d.acquire.authors_per_req == 500 && d.acquire.max_subs_per_relay == 0 && d.acquire.history_secs == 7 * 86400);
         CHECK(ng_config_set(&d, "acquire_interest_max", "0") == NG_OK && d.acquire.interest_max == 0);
         CHECK(ng_config_set(&d, "acquire_interest_max", "250000") == NG_OK && d.acquire.interest_max == 250000);
         CHECK(ng_config_set(&d, "acquire_interest_max", "-1") == NG_E_RANGE);
-        CHECK(ng_config_set(&d, "acquire_targeted_poll_secs", "0") == NG_E_RANGE);
+        /* one history number (XΞS t95u); the two old names set it */
+        CHECK(ng_config_set(&d, "acquire_history_secs", "0") == NG_OK && d.acquire.history_secs == 0);
+        CHECK(ng_config_set(&d, "acquire_history_secs", "86400") == NG_OK && d.acquire.history_secs == 86400);
+        CHECK(ng_config_set(&d, "acquire_targeted_lookback_secs", "3600") == NG_OK && d.acquire.history_secs == 3600);
+        CHECK(ng_config_set(&d, "acquire_backfill_lookback_secs", "7200") == NG_OK && d.acquire.history_secs == 7200);
+        CHECK(ng_config_set(&d, "acquire_history_secs", "-1") == NG_E_RANGE);
+        CHECK(ng_config_set(&d, "acquire_targeted_poll_secs", "1") == NG_E_UNKNOWN);
+        CHECK(ng_config_set(&d, "acquire_max_subs_per_relay", "0") == NG_OK && ng_config_set(&d, "acquire_max_subs_per_relay", "-1") == NG_E_RANGE);
     }
     CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }

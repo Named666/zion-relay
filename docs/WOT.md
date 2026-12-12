@@ -46,6 +46,7 @@ from haven or wot-relay.
 | R22 | DMs (kind 4, 1059, 21059) to any user X only over a NIP-42 AUTH-ed connection whose key X's stored kind 3 follows (kind 4: signed by that key); the WoT does not decide DMs; same with wot = off | XΞS t92u | kept (RELEASE-NOTES-trust.md 1) |
 | R23 | A DM naming more than one recipient other than the sender (nonstandard) only from a trusted sender: owner, admin, allowed author, NIP-43 member, and with wot = on anyone the snapshot accepts (wot_depth / wot_vouches); with wot = off the owner / admins / allowed / members. Each recipient must still follow the sender | XΞS t94u | new (RELEASE-NOTES-trust.md 8.1) |
 | R24 | Kind 4 (NIP-04) is refused unless allow_kind4 = 1 (default 0) | XΞS t94u | new (RELEASE-NOTES-trust.md 8.2) |
+| R26 | An author who enters the web of trust is fetched from the next refresh on, back to the one acquisition history (acquire_history_secs, default 7 days, 0 = all time), from his own progress mark, and served like any stored author; authors already fetched are not read again | XΞS t95u | new (RELEASE-NOTES-trust.md 9) |
 | R25 | A mirror push skips events whose author is banned or no longer admitted by the web of trust, checked when the row is reached; pulled events go through the normal admission | XΞS t94u | new (RELEASE-NOTES-trust.md 8.4) |
 
 ## 3. Cut list (and add-backs)

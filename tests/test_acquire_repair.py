@@ -23,8 +23,9 @@ def has(relay, eid, secs):
         time.sleep(0.3)
 
 def catcher(up, extra=""):
+    # acquire_history_secs = 86400: the one history setting (default 7 days) back at the 24 h these cases were written for
     return Relay(f"acquire = 1\nacquire_firehose = 1\nacquire_relay = {up.url}\nacquire_hinted_relays = 0\nacquire_cursor_overlap_secs = 60\n"
-                 f"stats_log_secs = 1\n{extra}")
+                 f"acquire_history_secs = 86400\nstats_log_secs = 1\n{extra}")
 
 def published(up, ev):
     w = WS(up.port); m = w.publish(ev); w.close(); return m and m[2]
@@ -35,7 +36,7 @@ first = k.ev("before", 1, [], now - 30)
 check("upstream: first event", published(up, first))
 c = catcher(up, "acquire_repair_secs = 1\nacquire_repair_window_secs = 345600\n")
 check("live stream delivers the first event", has(c, first["id"], 30))
-late = k.ev("backdated", 1, [], now - 2 * 86400)            # before the live since: acquisition starts 24 h back (57652c4, intended: XΞS t90u)
+late = k.ev("backdated", 1, [], now - 2 * 86400)            # before the live since: acquisition starts acquire_history_secs (24 h here) back (57652c4, XΞS t90u, t95u)
 old = k.ev("out of window", 1, [], now - 10 * 86400)         # outside the repair window (4 days here)
 dm = k.ev("cipher", 4, [["p", Key().pk]], now - 2 * 86400 + 100)
 for e in (late, old, dm): published(up, e)
@@ -55,7 +56,7 @@ up = Relay("sync_enabled = 1\n")
 published(up, first)
 c = catcher(up)
 has(c, first["id"], 30)
-late2 = k.ev("backdated 2", 1, [], now - 2 * 86400 + 200)   # older than the 24 h acquisition window
+late2 = k.ev("backdated 2", 1, [], now - 2 * 86400 + 200)   # older than the acquisition history (24 h here)
 published(up, late2)
 check("repair off (default): the backdated event is not fetched", not has(c, late2["id"], 4))
 c.stop(); up.stop()
