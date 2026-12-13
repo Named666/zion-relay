@@ -2898,13 +2898,13 @@ bool acquire_start(void) {
 void acquire_stop(void) {
     pthread_mutex_lock(&session_mu);
     bool was_started = started;
-    bool had_sessions = n_sess > 0;
     if (started) {
         pthread_mutex_lock(&wake_mu); wake_ok = false; pthread_mutex_unlock(&wake_mu);
         ng_atomic_store(&stopping, true);
         us_wakeup_loop(loop);
         pthread_join(th, NULL);
     }
+    bool had_sessions = n_sess > 0;              /* after the join: take_hints (acquisition thread) grows n_sess */
     started = false;
     for (int i = 0; i < n_mir; i++) {            /* the last settled cursors, before the writer stops */
         if (was_started) push_persist(&mir[i], mono_ms(), true);
