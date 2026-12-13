@@ -134,9 +134,36 @@ bool ring_key_parse(const char *s, size_t len, uint8_t out[32]) {
     return len == 63 && ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, out);
 }
 
-void ring_public_token(const uint8_t node_pubkey[32], uint8_t out[32]) {
-    static const uint8_t public_view[32];                      /* database_id 0: the public Nostr network */
-    ring_node_token(public_view, node_pubkey, out);
+void ring_public_database_id(uint8_t out[32]) {
+    static const char label[] = "nip666:database:public-v1";
+    sha256((const uint8_t *) label, sizeof label - 1, out);
+}
+
+void ring_relay_token(const uint8_t key[32], const char *url, uint8_t out[32]) {
+    static const char dom[] = "nip666:relay:v1";
+    uint8_t db[32];
+    ring_public_database_id(db);
+    hash_parts(dom, sizeof dom - 1, db, 32, key, 32, url, strlen(url), out);
+}
+
+typedef struct { int tier, demand, i; } slot_t;
+static int cmp_slot(const void *a, const void *b) {
+    const slot_t *x = (const slot_t *) a, *y = (const slot_t *) b;
+    if (x->tier != y->tier) return x->tier < y->tier ? -1 : 1;
+    if (x->demand != y->demand) return x->demand > y->demand ? -1 : 1;
+    return x->i < y->i ? -1 : x->i > y->i;
+}
+
+int ring_slot_order(const int *tier, const int *demand, int n, int *out) {
+    int k = 0;
+    slot_t *s = n > 0 ? (slot_t *) malloc(sizeof *s * (size_t) n) : NULL;
+    if (!s) return 0;
+    for (int i = 0; i < n; i++)
+        if (tier[i] >= 0 && demand[i] > 0) { s[k].tier = tier[i]; s[k].demand = demand[i]; s[k].i = i; k++; }
+    qsort(s, (size_t) k, sizeof *s, cmp_slot);
+    for (int i = 0; i < k; i++) out[i] = s[i].i;
+    free(s);
+    return k;
 }
 
 int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int want, int *out) {

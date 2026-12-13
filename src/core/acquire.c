@@ -714,12 +714,14 @@ static void attach_marks(struct storage_context *st, int64_t relay_id, char **li
     free(pk); free(mv); free(o); free(nl); free(nm);
 }
 
-/* ---- the ring (XΞS t98u, docs/ARCHITECTURE.md 9.1) ------------------------------------------------------
+/* ---- the ring (XΞS t98u, t99u; docs/ARCHITECTURE.md 9.1) ----------------------------------------------
  * Writer thread. Members: the relays we know whose NIP-11 names a relay key (relay_source.node_key, from the
- * NIP-11 read at connect or a probe). One member per key. Each author of interest is asked of the
- * acquire_ring_replicas members responsible for his pubkey (ring.c: the successor list, nearest latency ring
- * first), among the relays we hold a session with (or propose this round), as well as of his NIP-65 relays.
- * Members that would serve him but are not connected are the demand that ranks the hinted proposals. */
+ * NIP-11 read at connect or a probe), one per relay (canonical URL) at ring_relay_token(key, url). Each author
+ * of interest is asked of his NIP-65 relays and, up to acquire_ring_replicas in all, of the members that
+ * succeed his pubkey (ring.c: nearest latency ring first) among the relays we hold a session with (or propose
+ * this round). Members a lookup over every usable member would add but that are not connected are the
+ * demand: counted while placing (so every author of interest counts, follows included, NIP-65 first), it
+ * ranks the next round's hinted proposals, nearest latency ring first. */
 #define RING_MAX_MEMBERS 4096
 typedef struct {
     ring_t rg;
@@ -727,28 +729,26 @@ typedef struct {
     int *tier_all;                               /* per member: latency tier when usable, else -1 (demand) */
     int *tier_sess;                              /* per member: tier when it is one of ids[] and not down, else -1 */
     int *sess_of;                                /* per member: index into ids[], -1 none */
-    int *demand;                                 /* per member not a session: authors it would serve */
+    int *demand;                                 /* per member: authors it would serve (last round's count) */
+    int *dnew;                                   /* per member: this round's count (ring_place) */
+    int n_sess_usable;                           /* members with tier_sess >= 0 */
     int unkeyed[NG_ACQ_MAX_RELAYS], n_unkeyed;   /* configured upstreams (ids index) that are not members */
+    bool live[NG_ACQ_MAX_RELAYS];                /* per ids index: the session is not down (proposals: true) */
     int want;
 } ring_plan_t;
 
-static void ring_plan_free(ring_plan_t *P) {
-    ring_free(&P->rg);
-    free(P->m); free(P->tier_all); free(P->tier_sess); free(P->sess_of); free(P->demand);
-    memset(P, 0, sizeof *P);
+/* last round's demand by relay_id, sorted by id (writer thread) */
+static struct dem { int64_t id; int n; } *dem_last;
+static int n_dem_last;
+static int dem_cmp(const void *a, const void *b) {
+    int64_t x = ((const struct dem *) a)->id, y = ((const struct dem *) b)->id;
+    return x < y ? -1 : x > y;
 }
 
-static const storage_ring_member_t *dup_m;      /* writer thread: the members dup_cmp orders */
-static const int *dup_live;
-static int dup_cmp(const void *a, const void *b) {
-    int x = *(const int *) a, y = *(const int *) b;
-    int c = memcmp(dup_m[x].key, dup_m[y].key, 32);
-    if (c) return c;
-    if (dup_live[x] != dup_live[y]) return dup_live[y] - dup_live[x];       /* a live session first */
-    if (dup_m[x].up != dup_m[y].up) return dup_m[y].up - dup_m[x].up;       /* then one not backing off */
-    int rx = dup_m[x].rtt_ms < 0 ? INT_MAX : dup_m[x].rtt_ms, ry = dup_m[y].rtt_ms < 0 ? INT_MAX : dup_m[y].rtt_ms;
-    if (rx != ry) return rx < ry ? -1 : 1;                                   /* then the nearest */
-    return dup_m[x].relay_id < dup_m[y].relay_id ? -1 : dup_m[x].relay_id > dup_m[y].relay_id;
+static void ring_plan_free(ring_plan_t *P) {
+    ring_free(&P->rg);
+    free(P->m); free(P->tier_all); free(P->tier_sess); free(P->sess_of); free(P->demand); free(P->dnew);
+    memset(P, 0, sizeof *P);
 }
 
 /* Load the members and build the ring; live[j]: session j of ids[0, n) is usable (not down). false: no ring. */
@@ -760,43 +760,38 @@ static bool ring_plan_build(struct storage_context *st, ring_plan_t *P, const in
     if (!P->m) return false;
     int got = st->ring_members((int64_t) wall_s(), RING_RTT_STALE_S, RING_MAX_MEMBERS, P->m);
     if (got <= 0) { ring_plan_free(P); return false; }
-    int *ix = (int *) malloc(sizeof(int) * (size_t) got), *lv = (int *) calloc((size_t) got, sizeof(int));
     uint8_t (*tok)[32] = (uint8_t (*)[32]) malloc(32 * (size_t) got);
     int *own = (int *) malloc(sizeof(int) * (size_t) got);
     P->tier_all = (int *) malloc(sizeof(int) * (size_t) got);
     P->tier_sess = (int *) malloc(sizeof(int) * (size_t) got);
     P->sess_of = (int *) malloc(sizeof(int) * (size_t) got);
     P->demand = (int *) calloc((size_t) got, sizeof(int));
-    bool ok = ix && lv && tok && own && P->tier_all && P->tier_sess && P->sess_of && P->demand;
-    for (int i = 0; ok && i < got; i++) {
-        ix[i] = i; P->sess_of[i] = -1;
-        for (int j = 0; j < n; j++) if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; lv[i] = live[j]; }
+    P->dnew = (int *) calloc((size_t) got, sizeof(int));
+    bool ok = tok && own && P->tier_all && P->tier_sess && P->sess_of && P->demand && P->dnew;
+    for (int i = 0; ok && i < got; i++) {        /* one member per relay: same key, own position (t99u) */
+        bool lv = false;
+        P->sess_of[i] = -1;
+        for (int j = 0; j < n; j++) if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; lv = live[j]; }
+        bool usable = P->sess_of[i] >= 0 ? lv : P->m[i].up;
+        int t = ring_tier(P->m[i].rtt_ms);
+        P->tier_all[i] = usable ? t : -1;
+        P->tier_sess[i] = usable && P->sess_of[i] >= 0 ? t : -1;
+        if (P->tier_sess[i] >= 0) P->n_sess_usable++;
+        struct dem k = { P->m[i].relay_id, 0 }, *d = dem_last ? (struct dem *) bsearch(&k, dem_last, (size_t) n_dem_last, sizeof k, dem_cmp) : NULL;
+        if (d) P->demand[i] = d->n;
+        ring_relay_token(P->m[i].key, P->m[i].url, tok[i]);
+        own[i] = i;
     }
-    int u = 0;
-    if (ok) {                                    /* one member per key */
-        dup_m = P->m; dup_live = lv;
-        qsort(ix, (size_t) got, sizeof(int), dup_cmp);
-        for (int i = 0; i < got; i++) {
-            int a = ix[i];
-            bool first = !u || memcmp(P->m[own[u - 1]].key, P->m[a].key, 32);
-            int t = ring_tier(P->m[a].rtt_ms);
-            P->tier_all[a] = P->tier_sess[a] = -1;
-            if (!first) { P->sess_of[a] = -1; continue; }
-            bool usable = P->sess_of[a] >= 0 ? lv[a] != 0 : P->m[a].up;
-            if (usable) P->tier_all[a] = t;
-            if (usable && P->sess_of[a] >= 0) P->tier_sess[a] = t;
-            ring_public_token(P->m[a].key, tok[u]);
-            own[u++] = a;
-        }
-    }
-    ok = ok && u > 0 && ring_build(&P->rg, (const uint8_t (*)[32]) tok, own, (size_t) u);
+    ok = ok && ring_build(&P->rg, (const uint8_t (*)[32]) tok, own, (size_t) got);
     P->n_m = got;
+    for (int j = 0; j < n; j++) P->live[j] = live[j];
+    for (int j = n; j < NG_ACQ_MAX_RELAYS; j++) P->live[j] = true;
     for (int j = 0; ok && j < n_all; j++) {      /* configured upstreams that are not ring members */
         bool mem = false;
         for (int i = 0; i < got && !mem; i++) mem = P->sess_of[i] == j;
         if (!mem && live[j]) P->unkeyed[P->n_unkeyed++] = j;
     }
-    free(ix); free(lv); free(tok); free(own);
+    free(tok); free(own);
     if (!ok) { ring_plan_free(P); return false; }
     return true;
 }
@@ -806,37 +801,49 @@ static void ring_plan_sessions(ring_plan_t *P, const int64_t *ids, int from, int
     for (int i = 0; i < P->n_m; i++) {
         if (P->sess_of[i] >= 0 || P->tier_all[i] < 0) continue;
         for (int j = from; j < to; j++)
-            if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; P->tier_sess[i] = P->tier_all[i]; break; }
+            if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; P->tier_sess[i] = P->tier_all[i]; P->n_sess_usable++; break; }
     }
 }
 
-/* Demand: for each root (64-hex runs in roots), the members a lookup over every usable member picks that
- * are not sessions. */
-static void ring_plan_demand(ring_plan_t *P, const char *roots) {
-    int picks[16];
-    for (const char *p = roots; p && *p; ) {
-        size_t h = 0;
-        while (p[h] && ((p[h] >= '0' && p[h] <= '9') || (p[h] >= 'a' && p[h] <= 'f'))) h++;
-        uint8_t pk[32];
-        if (h == 64 && hex_decode(p, 32, pk)) {
-            int g = ring_lookup(&P->rg, pk, P->tier_all, P->want, picks);
-            for (int i = 0; i < g; i++) if (P->sess_of[picks[i]] < 0) P->demand[picks[i]]++;
-        }
-        p += h ? h : 1;
-    }
+/* Keep this round's demand for the next round's proposals. */
+static void ring_plan_keep_demand(const ring_plan_t *P) {
+    int k = 0;
+    struct dem *d = (struct dem *) malloc(sizeof *d * (size_t) (P->n_m ? P->n_m : 1));
+    if (!d) return;
+    for (int i = 0; i < P->n_m; i++) if (P->dnew[i] > 0) { d[k].id = P->m[i].relay_id; d[k].n = P->dnew[i]; k++; }
+    qsort(d, (size_t) k, sizeof *d, dem_cmp);
+    free(dem_last); dem_last = d; n_dem_last = k;
 }
 
-/* storage_place_fn: the author's responsible members among the sessions, nearest latency ring first; short of
- * acquire_ring_replicas, configured upstreams without a ring key make up the rest (spread by the pubkey).
- * 0 when no session is a usable member: the author then goes where he went without the ring. */
-static int ring_place(const uint8_t pk[32], void *arg, int *out, int max) {
+/* storage_place_fn: the author's NIP-65 relays (placed, n_placed) count towards R (t99u); the ring tops up with
+ * the members succeeding his pubkey among the sessions, nearest latency ring first, skipping relays he already
+ * has; configured upstreams without a ring key make up the rest (spread by the pubkey). 0 when no session is a
+ * usable member: the author then goes where he went without the ring. Also counts the demand: the members a
+ * lookup over every usable member would add that are not sessions. */
+static int ring_place(const uint8_t pk[32], void *arg, const bool *placed, int n_placed, int *out, int max) {
     ring_plan_t *P = (ring_plan_t *) arg;
-    int want = P->want < max ? P->want : max, picks[16];
-    int g = ring_lookup(&P->rg, pk, P->tier_sess, want, picks), k = 0;
-    for (int i = 0; i < g; i++) out[k++] = P->sess_of[picks[i]];
-    if (!k) return 0;
+    for (int j = 0; j < max && j < NG_ACQ_MAX_RELAYS; j++)
+        if (placed[j] && !P->live[j]) n_placed--;                    /* a NIP-65 session that is down does not count */
+    int need = P->want - n_placed, picks[48], k = 0;
+    if (need <= 0 || !P->n_sess_usable) return 0;
+    int ask = need + n_placed < 48 ? need + n_placed : 48;
+    int g = ring_lookup(&P->rg, pk, P->tier_all, ask, picks);
+    for (int i = 0, took = 0; i < g && took < need; i++) {           /* demand */
+        int j = P->sess_of[picks[i]];
+        if (j >= 0 && placed[j]) continue;
+        took++;
+        if (j < 0) P->dnew[picks[i]]++;
+    }
+    g = ring_lookup(&P->rg, pk, P->tier_sess, ask, picks);
+    for (int i = 0; i < g && k < need && k < max; i++) {
+        int j = P->sess_of[picks[i]];
+        if (!placed[j]) out[k++] = j;
+    }
     unsigned start = ((unsigned) pk[30] << 8 | pk[31]);
-    for (int i = 0; i < P->n_unkeyed && k < want; i++) out[k++] = P->unkeyed[(start + (unsigned) i) % (unsigned) P->n_unkeyed];
+    for (int i = 0; i < P->n_unkeyed && k < need && k < max; i++) {
+        int j = P->unkeyed[(start + (unsigned) i) % (unsigned) P->n_unkeyed];
+        if (!placed[j]) out[k++] = j;
+    }
     return k;
 }
 
@@ -922,23 +929,23 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     /* the ring (XΞS t98u): members that would serve the roots but are not connected come first */
     ring_plan_t P;
     bool ring = targeted_on && roots[0] && ring_plan_build(st, &P, ids, slive, n, n_all);
-    if (ring) ring_plan_demand(&P, roots);
     int nc = 0;
     char (*curls)[256] = NULL;
     int cauth[NG_ACQ_MAX_RELAYS];
     bool cring[NG_ACQ_MAX_RELAYS];
     if (slots > 0 && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
-        while (ring && nc < slots) {
-            int best = -1;
-            for (int i = 0; i < P.n_m; i++)
-                if (P.demand[i] > 0 && P.sess_of[i] < 0 && (best < 0 || P.demand[i] > P.demand[best])) best = i;
-            if (best < 0) break;
-            int d = P.demand[best];
-            P.demand[best] = 0;
-            if (!hint_url_ok(P.m[best].url)) continue;
-            ids[n + nc] = P.m[best].relay_id;
-            memcpy(curls[nc], P.m[best].url, 256);
-            cauth[nc] = d; cring[nc++] = true;
+        int *order = ring ? (int *) malloc(sizeof(int) * (size_t) P.n_m) : NULL;
+        if (order) {                             /* nearest latency ring first, then most demand (t99u) */
+            for (int i = 0; i < P.n_m; i++) if (P.sess_of[i] >= 0) P.demand[i] = 0;
+            int no = ring_slot_order(P.tier_all, P.demand, P.n_m, order);
+            for (int o = 0; o < no && nc < slots; o++) {
+                int best = order[o];
+                if (!hint_url_ok(P.m[best].url)) continue;
+                ids[n + nc] = P.m[best].relay_id;
+                memcpy(curls[nc], P.m[best].url, 256);
+                cauth[nc] = P.demand[best]; cring[nc++] = true;
+            }
+            free(order);
         }
         int64_t cids[NG_ACQ_MAX_RELAYS];
         int base = nc, got = st->hinted ? st->hinted(roots, expand, interest_cap(), (int64_t) wall_s(), ids, n + nc,
@@ -953,7 +960,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     if (ring) { ring_plan_sessions(&P, ids, n, n + nc); ring_plan_log(&P); }
     bool ok = !targeted_on || (st->interest && st->interest(roots, expand, interest_cap(), ids, n + nc, n_all,
                                                             ring ? ring_place : NULL, &P, lists, counts) == NG_OK);
-    if (ring) ring_plan_free(&P);
+    if (ring) { if (ok) ring_plan_keep_demand(&P); ring_plan_free(&P); }
     if (targeted_on && A.ring_replicas > 0 && A.hinted_relays > 0 && A.nip11) ring_probe_queue(st, ids, n + nc);
     free(wroots);
     /* a changed list is sorted by the authors' progress marks (a list the session already has is left alone) */

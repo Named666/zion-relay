@@ -114,13 +114,29 @@ int main(void) {
         CHECK(ring_key_parse(up, 64, got) && !memcmp(got, npk, 32), "NIP-11 self: 64 uppercase nhex");
         CHECK(ng_config_encode_npub(nhex, np) && ring_key_parse(np, strlen(np), got) && !memcmp(got, npk, 32), "NIP-11 self: npub");
         np[10] = np[10] == 'q' ? 'p' : 'q';
-        CHECK(!ring_key_parse(np, strlen(np), got), "npub with a badk checksum refused");
-        CHECK(!ring_key_parse(nhex, 63, got) && !ring_key_parse("zz", 2, got) && !ring_key_parse("", 0, got), "short / non-nhex keys refused");
+        CHECK(!ring_key_parse(np, strlen(np), got), "npub with a bad checksum refused");
+        CHECK(!ring_key_parse(nhex, 63, got) && !ring_key_parse("zz", 2, got) && !ring_key_parse("", 0, got), "short / non-hex keys refused");
         char badk[65]; memcpy(badk, nhex, 65); badk[5] = 'g';
-        CHECK(!ring_key_parse(badk, 64, got), "64 chars with a non-nhex digit refused");
-        uint8_t zero[32] = { 0 }, t1[32], t2[32];
-        ring_public_token(npk, t1); ring_node_token(zero, npk, t2);
-        CHECK(!memcmp(t1, t2, 32), "public token = node token with database_id 0");
+        CHECK(!ring_key_parse(badk, 64, got), "64 chars with a non-hex digit refused");
+        /* the public database_id and relay positions (t99u): fixed vectors (Python hashlib) */
+        uint8_t pdb[32], want_db[32], t1[32], t2[32], wk[32], want_t[32];
+        ring_public_database_id(pdb);
+        hex_decode("0bcef1dfb1ca8204047736f53a3fb2e22f743a4bfa82bc4e539ca0e11a07b174", 32, want_db);
+        CHECK(!memcmp(pdb, want_db, 32), "public database_id = SHA-256(\"nip666:database:public-v1\")");
+        memset(wk, 0x22, 32);
+        ring_relay_token(wk, "wss://relay.example", t1);
+        hex_decode("bd0f308c4334e6a2bc6f137d23150c58421f1fd6979d6388deef2436feea2c8f", 32, want_t);
+        CHECK(!memcmp(t1, want_t, 32), "relay token = SHA-256(\"nip666:relay:v1\" || db || key || url) vector");
+        ring_relay_token(wk, "wss://other.example", t2);
+        CHECK(memcmp(t1, t2, 32) != 0, "two relays with the same key: distinct positions (the URL)");
+        ring_node_token(pdb, wk, t2);
+        CHECK(memcmp(t1, t2, 32) != 0, "relay domain differs from the federation node token (separate lookup domains)");
+        {   /* discovered-slot order: nearest ring first, then demand, then index; no demand / unusable skipped */
+            int st[6] = { 2, 0, 0, -1, 3, 1 }, sd[6] = { 9, 1, 5, 7, 4, 0 }, so[6];
+            int ns = ring_slot_order(st, sd, 6, so);
+            CHECK(ns == 4 && so[0] == 2 && so[1] == 1 && so[2] == 0 && so[3] == 4,
+                  "slot order: <36 ms (most demand first), then <216, then global; no demand / unusable skipped");
+        }
 
         /* replication: 6 members at 0x10 .. 0x60, all tier 0 */
         uint8_t mt[6][32]; int mo[6] = { 0, 1, 2, 3, 4, 5 }, tier[6] = { 0, 0, 0, 0, 0, 0 }, out[8];

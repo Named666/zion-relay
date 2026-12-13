@@ -396,16 +396,17 @@ ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, c
         const char *rel = (const char *) sqlite3_column_text(st, 1);
         if (!hex || strlen(hex) != 64) continue;
         bool placed = false, got[NG_ACQ_MAX_RELAYS] = { false };
+        int n_got = 0;
         for (const char *p = rel; p && *p; ) {
             long long id = 0;
             while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
             for (int i = 0; i < n_rel; i++)
-                if (relay_ids[i] == id && !got[i]) { ok = ok && sb_add(&sb[i], hex); placed = got[i] = true; }
+                if (relay_ids[i] == id && !got[i]) { ok = ok && sb_add(&sb[i], hex); placed = got[i] = true; n_got++; }
             if (*p == ',') p++; else break;
         }
         uint8_t pk[32];
-        int pl[NG_ACQ_MAX_RELAYS], np = place && hex_decode(hex, 32, pk) ? place(pk, place_arg, pl, n_rel) : 0;
-        for (int k = 0; k < np; k++)              /* the ring: his responsible relays as well (XΞS t98u) */
+        int pl[NG_ACQ_MAX_RELAYS], np = place && hex_decode(hex, 32, pk) ? place(pk, place_arg, got, n_got, pl, n_rel) : 0;
+        for (int k = 0; k < np; k++)              /* the ring tops his NIP-65 relays up to R (XΞS t98u, t99u) */
             if (pl[k] >= 0 && pl[k] < n_rel && !got[pl[k]]) { ok = ok && sb_add(&sb[pl[k]], hex); placed = got[pl[k]] = true; }
         if (!placed) for (int i = 0; i < n_all && i < n_rel; i++) ok = ok && sb_add(&sb[i], hex);
     }

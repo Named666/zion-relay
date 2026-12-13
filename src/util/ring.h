@@ -63,8 +63,11 @@ bool ring_from_hex(const char *hex, uint8_t out[32]);
 /* ---- the acquisition ring (XΞS t98u, docs/ARCHITECTURE.md 9.1) ----------
  * Nostr relays do not run Chord. Our ring is a consistent-hash view computed
  * locally over the relays we know whose NIP-11 names a relay key ("self",
- * else "pubkey"; 64 hex or npub). Each sits at ring_node_token(public view,
- * key): database_id = 32 zero bytes names the public Nostr network. A key k
+ * else "pubkey"; 64 hex or npub). One member per relay (canonical URL), at
+ * ring_relay_token(key, url) = SHA-256("nip666:relay:v1" || database_id ||
+ * key || url) with the public database_id (ring_public_database_id): the URL
+ * gives two relays that state the same key (one operator's pubkey) their own
+ * positions, as Chord hashes each node's address (XΞS t99u). A key k
  * (an author's raw pubkey) is looked up as in Chord (Stoica et al. 2001):
  * its successor and the next members clockwise, "want" distinct ones (the
  * successor list, our replication factor). Latency rings (CHORD-DSHT.html 4):
@@ -77,8 +80,16 @@ bool ring_from_hex(const char *hex, uint8_t out[32]);
 int ring_tier(int rtt_ms);
 /* A relay key as NIP-11 may give it: 64 hex (either case) or npub1...; false otherwise. */
 bool ring_key_parse(const char *s, size_t len, uint8_t out[32]);
-/* The ring position of a relay key in the public view (database_id = 0). */
-void ring_public_token(const uint8_t node_pubkey[32], uint8_t out[32]);
+/* The database_id of the public Nostr network: SHA-256("nip666:database:public-v1"). The design's
+ * database_id is the 32 bytes a federation shares to scope its ring (CHORD-DSHT.html 3); the public network
+ * is the one dataset every relay is part of, so it gets one fixed, named, domain-separated value that no
+ * federation picking a random id can collide with (t99u; not 32 zero bytes). */
+void ring_public_database_id(uint8_t out[32]);
+/* A relay's ring position: SHA-256("nip666:relay:v1" || public database_id || key || canonical url). */
+void ring_relay_token(const uint8_t key[32], const char *url, uint8_t out[32]);
+/* Discovered-slot order (t99u): the indexes i with tier[i] >= 0 and demand[i] > 0, nearest latency ring
+ * first (tier ascending), then most demand, then lowest index; written to out, returns how many. */
+int ring_slot_order(const int *tier, const int *demand, int n, int *out);
 /* Up to want distinct owners responsible for k, nearest latency ring first:
  * tier_of[owner] is that owner's tier, or -1 when it may not be chosen. The
  * owners are written to out in choice order; returns how many. */

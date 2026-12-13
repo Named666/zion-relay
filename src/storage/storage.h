@@ -99,8 +99,10 @@ typedef struct {
 typedef struct { int64_t t, lo, ghi, glo; } storage_mark_t;   /* ghi > 0: a forward gap walk under way, from ghi down to glo */
 /* A ring member (XΞS t98u): a known relay whose NIP-11 names a relay key. */
 typedef struct { int64_t relay_id; uint8_t key[32]; int rtt_ms; bool up; char url[256]; } storage_ring_member_t;
-/* The acquirer's ring placement of one author (raw pubkey): relay indexes written to out (at most max). */
-typedef int (*storage_place_fn)(const uint8_t pk[32], void *arg, int *out, int max);
+/* The acquirer's ring placement of one author (raw pubkey): placed[i] = relay i already has him from his
+ * NIP-65 evidence (n_placed of them; they count towards the ring's R, t99u); more relay indexes written to
+ * out (at most max). */
+typedef int (*storage_place_fn)(const uint8_t pk[32], void *arg, const bool *placed, int n_placed, int *out, int max);
 
 /* storage_context_t - Abstract storage backend interface
  * 
@@ -408,7 +410,7 @@ typedef struct storage_context {
      * error (rolled back to before the step). interest: per relay, the
      * authors of interest (roots + their follows) whose relay evidence
      * names it, or relays [0, n_all) when none does; lists[i] malloc'd.
-     * place (may be NULL): the ring's extra relays for an author (indexes into relay_ids, at most max);
+     * place (may be NULL): the ring's relays for an author beyond his NIP-65 ones (indexes into relay_ids);
      * the author goes to his NIP-65 relays and these; only when neither names one, to [0, n_all).
      * hinted: relays (not in exclude) where authors say they write (NIP-65),
      * all known authors when roots_csv is empty; wss:// only, not backing off after failures
