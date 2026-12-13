@@ -120,7 +120,7 @@ check("the NIP-65-learned wss:// relay was probed (NIP-11 GET) before any sessio
 check("the probed member serves its arc as a hinted session", "ring member responsible for" in log and h.url in log and current(h))
 check("u5 (no key) asked only for X (his NIP-65 relay)", current(u["u5"]) == {X.pk}, len(current(u["u5"])))
 load_on = {n: len(current(uh[n])) for n in uh}
-# Per-upstream load depends on the random arcs (6 members, no virtual nodes: Chord paper 6.3); the bound that
+# Per-upstream load depends on the random arcs (6 members, no virtual nodes: Chord paper 6.2); the bound that
 # holds every run is per author: max(3, his NIP-65 relays) upstreams, not all 7.
 check("each author asked of at most max(3, |NIP-65|) upstreams (ring on)",
       all(len(got[a.pk]) <= max(3, len(NIP65.get(a.pk, ()))) for a in authors), load_on)

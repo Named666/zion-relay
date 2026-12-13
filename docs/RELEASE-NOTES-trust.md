@@ -410,8 +410,8 @@ tests/test_dm.py "part:"):
 | query cache | cache_unsafe: a result with a DM is never cached for others | nip17.c, relay_core.c:653 |
 | kind 5 | author deletes own kind 4; **p user** deletes a wrap (NIP-59); nobody else (test: non-participant kind 5 deletes nothing) | src/nips/nip09.c:126-160 |
 | projections, search | kinds 4 / 1059 are not projected (only 1, 3, 6, 7, 16, 10002: src/storage/storage_sqlite.c:239-266) and kind-less search is withheld per row | |
-| acquire / mirror pull | DM kinds are cut from the filters (never imported) | src/core/acquire.c:2043 |
-| **mirror push** | **was a leak: push_row sent every stored event the filter matched, DMs included, to a third-party relay. Now skips kinds 4 / 1059 / 21059** (counted in mirror_skipped_total) | src/core/acquire.c:1150-1157 |
+| acquire / mirror pull | DM kinds are cut from the filters (never imported) | src/core/acquire.c:2050 |
+| **mirror push** | **was a leak: push_row sent every stored event the filter matched, DMs included, to a third-party relay. Now skips kinds 4 / 1059 / 21059** (counted in mirror_skipped_total) | src/core/acquire.c:1157-1164 |
 | operator tools (segment export, backup, sqlite file) | not network reads; whoever holds the database holds the DMs (kind 4 sender and recipient in the clear, wraps' recipient) | |
 
 **Shared fate of a nonstandard multi-p wrap.** A p user may delete the wrap
@@ -461,13 +461,13 @@ that the targeted (by-author) acquire REQs ask for. Nothing else.
   projections work, not introduced here.)
 - **What it costs.** The list is split per upstream (by NIP-65 outbox where
   known, otherwise every static upstream), then sliced into REQs of
-  `acquire_authors_per_req` = 200 authors (ng_config.c:152, acquire.c:911), at
-  most t_max_subs REQs per upstream (acquire.c:960-968). **Those REQ limits are
+  `acquire_authors_per_req` = 200 authors (ng_config.c:152, acquire.c:918), at
+  most t_max_subs REQs per upstream (acquire.c:967-975). **Those REQ limits are
   the real ceiling, and today they are lower than 2000**: with the firehose off,
   t_max_subs = acquire_max_subs_per_relay (5) minus the fetch REQ (1) = **4**
-  (acquire.c:2163, 1946-1953), so **at most 4 x 200 = 800 authors per upstream**.
+  (acquire.c:2170, 1946-1953), so **at most 4 x 200 = 800 authors per upstream**.
   The other 1200 are dropped at the tail of each upstream's list with a log line
-  ("authors of interest over the REQ budget", acquire.c:962-966) and counted in
+  ("authors of interest over the REQ budget", acquire.c:969-973) and counted in
   targeted_dropped. With the firehose on it is 2 x 200 = 400. So raising
   acquire_interest_max alone does nothing; it takes acquire_max_subs_per_relay
   or acquire_authors_per_req too. REQ size: 200 authors = 13.4 KB per REQ
@@ -510,7 +510,7 @@ that the targeted (by-author) acquire REQs ask for. Nothing else.
 - **Why it authenticates as the relay key.** `auth` on a mirror line answers
   the upstream's NIP-42 challenge with the relay's own key
   (nostrogotho.conf "auth answers the upstream's NIP-42 challenge with the
-  relay's own key (relay_secret_key_file, required)"; src/core/acquire.c:1265
+  relay's own key (relay_secret_key_file, required)"; src/core/acquire.c:1272
   signs kind 22242; :2001 refuses a mirror auth line with no key). A push has no
   user behind it: events come from many authors and the process has one
   identity. Upstreams that require AUTH to write (paid, team, haven-style
@@ -537,7 +537,7 @@ that the targeted (by-author) acquire REQs ask for. Nothing else.
   - *Bans:* a banned key's older stored events are pushed. Same as above: the
     ban stops admission, not history.
   - *Acquire:* events that came from an upstream are not pushed back to it
-    (from_relay, acquire.c:887); a URL cannot be both an acquire relay and a
+    (from_relay, acquire.c:894); a URL cannot be both an acquire relay and a
     pull line (config error, test_mirror).
   - *NIP-77:* push does not use negentropy, it uses the cursor; ARCHITECTURE
     section 7 lists negentropy for push as an open item. Repair (acquire_repair)
@@ -781,8 +781,8 @@ latency bound lookups via latency rings (36ms, 72ms, 216ms, global)."
 
 | design (ARCHITECTURE-1.md 7.2, CHORD-DSHT.html §3, "Latency rings") | built | why |
 |---|---|---|
-| node token SHA-256("nip666:node:v1" ‖ database_id ‖ node key) | same, database_id = 32 zero bytes (ring.c:137) | one public dataset; a private federation keeps its own id |
-| key = raw author pubkey; owner = clockwise successor | same (ring.c:142, from ring_successor) | — |
+| node token SHA-256("nip666:node:v1" ‖ database_id ‖ node key) | t98u: same, database_id = 32 zero bytes; **t99u: see 13** | one public dataset; a private federation keeps its own id |
+| key = raw author pubkey; owner = clockwise successor | same (ring.c:169, from ring_successor) | — |
 | shard lookup at last(B, S), B = 8 | point lookup at the pubkey | a relay serves whole authors; shards add nothing to a REQ (question 3) |
 | R = 3 distinct peers clockwise | acquire_ring_replicas, default 3, 0..16 | the pilot's R; Chord's successor list (r nearest successors) for fault tolerance |
 | tiers < 36 / < 72 / < 216 ms / global (unknown, stale), nested views, widen outward | same thresholds and nesting (ring.c:118, 142) | test vectors 35/36/72/216/unknown match the page's |
@@ -797,7 +797,8 @@ latency bound lookups via latency rings (36ms, 72ms, 216ms, global)."
    (configured and hinted upstreams) and from probes. self wins over pubkey; self that does not parse
    falls back to pubkey. A document with neither clears the key (no longer a member); a failed GET keeps it.
 2. **One member per key.** Relays sharing a key (one operator's pubkey on several relays) count once: a live
-   session first, then not backing off, then lower RTT, then lower relay_id. (question 1)
+   session first, then not backing off, then lower RTT, then lower relay_id. (question 1; superseded in 13:
+   one member per relay)
 3. **Placement.** Author → his NIP-65 write relays ∪ the R members a lookup over the *sessions* gives.
    Configured upstreams without a key top up to R (chosen by the pubkey, so load spreads). No usable member:
    the old rule (every configured upstream). Not every upstream any more: that is the load win.
@@ -841,7 +842,7 @@ relay is learned from NIP-65 and probed.
 | ring on, R = 3 | 49 | 6–10 for keyed relays, 1 for the unkeyed one (X's NIP-65 relay only) |
 | ring off (0) | 96 | 16 each |
 
-### 12.5 Open questions
+### 12.5 Open questions (answered by the owner in t99u, see 13)
 
 1. Duplicate keys: should relays sharing an operator pubkey count as one member (now) or as one member per
    URL (token over key ‖ URL)?
@@ -862,3 +863,80 @@ relay is learned from NIP-65 and probed.
 - test_ring 48 checks; test_storage_acquire 127 checks.
 - depgraph --check clean; nob_win.c compiles.
 - relay-tester (native) ws and wss: FAIL 0, UNTESTED 1, NOT_IMPLEMENTED 26 of 107, the same as t94u.
+
+## 13. Ring answers: one member per relay, a named public database_id, NIP-65 counts towards R (XΞS t99u)
+
+Owner: "relays have a self pubkey, so it shouldn't matter if two relays share an operator, they are two different
+relays / if a relay doesn't define `self` then fallback to `pubkey` / Lookup per author pubkey / 32 zero bytes as
+the public database_id is wrong / acquire_interest should start with the Chord-DSHT most local ring first /
+NIP-65 relays count towards R / That's fine".
+
+| question (12.5) | answer | built | reference |
+|---|---|---|---|
+| 1. duplicate keys | two relays, two members | no per-key dedup; a member is a relay_source row; position over key ‖ canonical URL (ring.c:142, acquire.c:755) | Chord (Stoica et al. 2001, 4.2) gives each node its own identifier by hashing its address; two nodes never share one. A shared operator key is not a shared node. |
+| 2. self or pubkey | self, else pubkey | unchanged (ring.c:125, acquire.c NIP-11 read) | NIP-11: `self` is the relay's own key, `pubkey` the operator's. strfry states pubkey only, so strfry relays join through it. |
+| 3. lookup granularity | per author pubkey | unchanged (ring.c:169) | design last(B, S) shards: same membership, coarser placement; a REQ is per author. |
+| 4. public database_id | not 32 zero bytes | SHA-256("nip666:database:public-v1") (ring.c:137) | below |
+| 5. most local ring first | nearest ring first | discovered slots by (latency ring, demand, index) (ring.c:157, acquire.c:940); demand now counts every author of interest including follows | CHORD-DSHT.html "Latency rings": start at the lowest tier, widen outward |
+| 6. NIP-65 towards R | yes | the author's live NIP-65 write relays fill R first; ring successors top up; keyless configured upstreams last (acquire.c:823) | NIP-65 outbox clients (gossip, NDK, welshman) ask a few write relays per author; the design says "preserve signed NIP-65 preference priority" |
+| 7. keyless upstreams | fine | they take only top-ups and their own NIP-65 authors | wot-relay / haven ask every relay for everyone; that remains acquire_ring_replicas = 0 |
+
+### 13.1 The public database_id
+
+The design gives database_id one job: the 32 bytes a federation shares so that its nodes land on one ring
+(CHORD-DSHT.html 3, "Use one ring per database_id"; ARCHITECTURE-1.md 7.2, "All identifiers must be scoped to
+the same database_id"). A private federation picks a random one. The public network needs a fixed value that
+no random federation id equals and that names itself: **public database_id = SHA-256("nip666:database:public-v1")**
+= 0bcef1df…a07b174 (test_ring.c vector). 32 zero bytes was wrong because it is a value a misconfigured or empty
+id also produces, and it says nothing about what it scopes.
+
+Relay positions use their own domain string: **token = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖
+canonical URL)**. ARCHITECTURE-1.md 7.1 keeps external relay discovery apart from NIP-666 node identity, so an
+ordinary relay never sits at the position a NIP-666 node with the same key would take
+(SHA-256("nip666:node:v1" ‖ database_id ‖ key), unchanged in ring.c:35). The URL is the canonical form (storage_relay_url_canon, storage_acquire.c:220) stored
+in relay_source (lower-case host, default port dropped), so a position is stable across restarts.
+
+### 13.2 Placement and request count
+
+Per author: S = his NIP-65 write relays among the sessions (all of them are asked, as before); the live ones
+count towards R; if |S_live| < R, the ring successors among the sessions not in S add R - |S_live|, then the
+keyless configured upstreams. A NIP-65 relay that is down does not count, so the ring covers for it.
+
+Pairs asked per author = max(R, |S|) instead of |S ∪ successors(R)| (t98u). The saving is the overlap that
+used to be added on top: between 0 and R per author with NIP-65 relays. Authors without NIP-65 relays (the
+majority for a fresh relay) are unchanged at R.
+
+tests/test_acquire_ring.py (16 authors; X names the keyless u5, Y names the member u0, W names u1, u2, u3;
+u4 has u2's key; h learned from NIP-65 and probed):
+
+| | author-relay pairs asked | note |
+|---|---|---|
+| ring on, R = 3 | 48 (= 16 × 3) | W asked of exactly his 3; X: u5 + 2 successors; Y: u0 + 2 |
+| ring off (0) | 83 | 13 authors on all 6 upstreams + 5 NIP-65 pairs |
+
+Per-upstream load depends on the random arcs (6 members, no virtual nodes; Chord paper 6.2 uses O(log N)
+virtual nodes per node to even it out); the test therefore checks the per-author bound, not a per-upstream one.
+The t98u numbers (49 vs 96) had one NIP-65 author and R on top.
+
+### 13.3 Demand: follows count
+
+t98u counted demand by a separate lookup over the roots only (the acquire_interest seeds). It is now counted
+inside the placement callback, which the interest query calls for every author it selects, follows included,
+at no extra query. It is kept by relay_id and used by the next refresh (one refresh late: a probed relay's key
+is only known one refresh after its NIP-11 GET anyway).
+
+### 13.4 Tests
+
+- test_ring: 52 checks (public database_id and relay token vectors from Python hashlib, same key at two URLs,
+  relay vs node domain, slot order).
+- test_acquire_ring: 18 checks (above), main, ASan+UBSan, TSan.
+- test_storage_acquire unchanged and passing.
+
+### 13.5 Open questions
+
+1. Virtual nodes: per-upstream load in a small ring is uneven (one relay can hold most arcs). Chord's remedy
+   is several positions per node (token over key ‖ URL ‖ i). Worth it once there are many members, or never
+   (outbox load is per author anyway)?
+2. A relay that changes its URL (redirect, new domain) gets a new position. Acceptable?
+3. tests/test_acquire_reload.py is not in the suite list and fails on trust1 before this change (ab88d56 too);
+   see the report.

@@ -89,10 +89,10 @@
 <p>So an interrupted all-time backfill or gap resumes at the last stored page. Tests: <code>tests/test_acquire_resume.py</code> (kill mid-backfill, kill mid-gap, equal timestamps, widened history).</p>
 <h2 id="ring">4a. The ring (Chord view of known relays)</h2>
 <ul>
-<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>); one member per key. Key and RTT are stored in <code>relay_source</code> by the writer.</li>
-<li>Position: <code>ring_node_token</code> with database_id = 32 zero bytes (<code>src/util/ring.c</code>).</li>
+<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>); one member per relay (two relays sharing a key are two members). Key and RTT are stored in <code>relay_source</code> by the writer.</li>
+<li>Position: <code>ring_relay_token</code> = SHA-256("nip666:relay:v1" || public database_id || key || canonical URL); public database_id = SHA-256("nip666:database:public-v1") (<code>src/util/ring.c</code>).</li>
 <li>Lookup: <code>ring_lookup</code> walks clockwise from the author's successor in the &lt;36 ms view, then &lt;72, &lt;216 and global, until it has <code>acquire_ring_replicas</code> (3) distinct relays.</li>
-<li>Placement: among the sessions; configured relays without a key make up the count; with no usable member the old routing applies.</li>
+<li>Placement: the author's NIP-65 write relays count towards R; ring successors among the sessions top up; configured relays without a key come last; with no usable member and no NIP-65 relay the old routing applies.</li>
 <li>Churn: a session whose connect failed, or a relay backing off, is skipped at the next refresh.</li>
 </ul>
 <p>Details and decisions: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>
@@ -128,7 +128,7 @@
 <li>Interop runs use strfry and relay-tester over ws and wss.</li>
 </ul>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at c609d0d (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>

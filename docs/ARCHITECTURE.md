@@ -415,12 +415,12 @@ is refused.
 
 ## 9. Acquisition (acquire.c)
 
-One thread (acquire.c:2521) holds every outbound session: acquisition upstreams
+One thread (acquire.c:2528) holds every outbound session: acquisition upstreams
 (`acquire_relays`, at most `acquire_max_connections`, default 8), relays
 hinted by authors' NIP-65 lists (`acquire_hinted_relays`) and mirror lines
 (section 7). It never blocks the writer: received events go through the normal
 pipeline (verify, plugins, WoT, writer) and its own bookkeeping is queued to the
-writer as jobs that run inside a batch (`int_run`, acquire.c:892).
+writer as jobs that run inside a batch (`int_run`, acquire.c:899).
 
 **On by default with wot.** `acquire` is 1 when `wot = on` and no `acquire` line
 is set (t91u). What is fetched, in order (docs/RELEASE-NOTES-trust.md 2):
@@ -443,7 +443,7 @@ acquire.c:48-54):
   showed, else 200; `acquire_max_subs_per_relay` is an optional lower cap
   (`sub_budget`, acquire.c:622).
 - Authors per REQ: `acquire_authors_per_req` (500), fitted to its
-  `max_message_length` (else 131072 bytes) at 67 bytes an author (`sess_per`, acquire.c:1035).
+  `max_message_length` (else 131072 bytes) at 67 bytes an author (`sess_per`, acquire.c:1042).
 - Events per page: `acquire_backfill_limit` (500), clamped by its `max_limit`.
 - When the author chunks exceed the REQ slots, chunks rotate: one REQ start per
   second (haven's pause), each chunk polled in turn.
@@ -466,7 +466,7 @@ everything that upstream had for the times `(lo, t]` is stored.
   committed (in-flight = 0), so a kill resumes at the last stored page and never
   restarts from the newest events (XΞS t96u). Equal timestamps: after a full page the next page
   asks `until` = the page's oldest second (`until - 1` when the whole page was
-  one second; acquire.c:1240-1253), so no second is skipped (events beyond `limit` in one second stay unreachable, as
+  one second; acquire.c:1247-1260), so no second is skipped (events beyond `limit` in one second stay unreachable, as
   with every NIP-01 pager).
 - A newly trusted author starts with no mark and is read back to the floor.
 
@@ -474,7 +474,7 @@ Tests: tests/test_acquire_resume.py (kill mid-backfill, mid-gap, equal
 timestamps, widened history), tests/test_wot_fetch.py, tests/test_acquire_limits.py,
 tests/test_acquire_targeted.py, tests/test_acquire_repair.py, tests/test_storage_acquire.c.
 
-### 9.1 The ring: a Chord view of the relays we know (XΞS t98u)
+### 9.1 The ring: a Chord view of the relays we know (XΞS t98u, t99u)
 
 The design (docs/ARCHITECTURE-1.md 7.2, docs/CHORD-DSHT.html `3 and "Latency rings") places nodes and keys on
 one 256-bit ring: node token = SHA-256("nip666:node:v1" || database_id || node key), a key belongs to its
@@ -485,14 +485,14 @@ to decide **whom to ask for each author**; nothing is published and no relay nee
 
 | piece | where | what |
 |---|---|---|
-| members | storage_acquire.c:437 (ring_members), acquire.c:755 (ring_plan_build) | every relay_source row whose NIP-11 named a key: `self`, else `pubkey`; 64 hex (either case) or npub (ring.c:125). One member per key (a live session first, then not backing off, lower RTT, lower relay_id). |
-| position | ring.c:137 | `ring_public_token(key)` = ring_node_token with database_id = 32 zero bytes (the public network) |
-| lookup | ring.c:142 | `ring_lookup(ring, author pubkey, tier per member, R)`: walk clockwise from the successor in the < 36 ms view, then < 72, < 216, global, until R distinct members; tier -1 = not eligible |
-| latency | ring.c:118, acquire.c:2074 | tier of the TCP connect time (from the connect call's return, after DNS, to on_open), persisted on every connect and probe (relay_source.rtt_ms, rtt_at); older than 2 days = global |
-| placement | acquire.c:832 (ring_place), storage_project.c:408 | each author of interest goes to his NIP-65 relays **and** the R members a lookup over the sessions returns; configured upstreams without a key top the count up (spread by the pubkey); no usable member at all: the old routing (every configured upstream) |
-| demand | acquire.c:815, 931 | a lookup over every usable member; members picked that are not connected rank first for the hinted slots ("ring member responsible for N authors"), then NIP-65 write relays as before |
-| probes | acquire.c:867, 2372 | one NIP-11 GET at a time, 2 s apart, ≤ 16 per refresh, to wss:// relays (hint_url_ok) not measured for a day; a failure backs the relay off like a failed connect |
-| churn | acquire.c:2024-2100 (`down`), storage_acquire.c:437 (`up`) | a session whose last connect failed, or a relay backing off, is not eligible: its arc falls to the successors at the next refresh (`acquire_interest_refresh_secs`); it returns when it connects |
+| members | storage_acquire.c:437 (ring_members), acquire.c:755 (ring_plan_build) | every relay_source row whose NIP-11 named a key: `self`, else `pubkey`; 64 hex (either case) or npub (ring.c:125). **One member per relay** (canonical URL): relays sharing a key (one operator's pubkey on several relays) are distinct members at distinct positions (XΞS t99u: "they are two different relays"). |
+| position | ring.c:137, 142 | `ring_relay_token(key, url)` = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖ canonical URL); public database_id = SHA-256("nip666:database:public-v1") (`ring_public_database_id`). Chord hashes each node's address; the design scopes every token to a database_id (CHORD-DSHT.html 3, ARCHITECTURE-1.md 7.2) and keeps external relays apart from NIP-666 node tokens (7.1), hence the own domain string |
+| lookup | ring.c:169 | `ring_lookup(ring, author pubkey, tier per member, R)`: walk clockwise from the successor in the < 36 ms view, then < 72, < 216, global, until R distinct members; tier -1 = not eligible |
+| latency | ring.c:118, acquire.c:2081 | tier of the TCP connect time (from the connect call's return, after DNS, to on_open), persisted on every connect and probe (relay_source.rtt_ms, rtt_at); older than 2 days = global |
+| placement | acquire.c:823 (ring_place), storage_project.c:408 | each author of interest goes to his NIP-65 write relays first; the live ones **count towards R**; the ring successors among the sessions top him up to R, configured upstreams without a key last (spread by the pubkey). More than R NIP-65 relays: all asked, no ring pick. No usable member and no NIP-65 relay: the old routing (every configured upstream) |
+| demand | acquire.c:823, 809, 940; ring.c:157 | counted during placement for every author of interest (follows of acquire_interest seeds included): ring picks that are not sessions. The next refresh fills the discovered slots from it, **nearest latency ring first** (< 36, < 72, < 216 ms, global), then most demand (`ring_slot_order`); NIP-65 hints take the slots left ("ring member responsible for N authors") |
+| probes | acquire.c:874, 2372 | one NIP-11 GET at a time, 2 s apart, ≤ 16 per refresh, to wss:// relays (hint_url_ok) not measured for a day; a failure backs the relay off like a failed connect |
+| churn | acquire.c:2031-2107 (`down`), storage_acquire.c:437 (`up`) | a session whose last connect failed, or a relay backing off, is not eligible: its arc falls to the successors at the next refresh (`acquire_interest_refresh_secs`); it returns when it connects |
 
 `acquire_ring_replicas` (default 3, the design pilot's R; 0..16; 0 = no ring, no probes). Probes also need
 `acquire_nip11 = 1` and `acquire_hinted_relays > 0`. Writes (key, RTT, backoff) are writer jobs; the
@@ -502,12 +502,13 @@ a relay serves whole authors, so there is nothing to gain from shard granularity
 RELEASE-NOTES-trust.md 12).
 
 Tests: tests/test_ring.c (tiers at 35/36/71/72/215/216 ms, key forms, successor list, wrap, a member down,
-nearest-ring-first, 5000 random lookups against a (tier, clockwise distance) reference),
+nearest-ring-first, 5000 random lookups against a (tier, clockwise distance) reference, public database_id and
+relay token vectors, same key at two URLs, slot order),
 tests/test_storage_acquire.c (schema v6, members, probe candidates, v5 → v6),
-tests/test_acquire_ring.py (16 authors over 6 keyed relays: each REQ'd from exactly the 3 successors a
-Python computation gives; npub / uppercase / pubkey fallback; no key = no member; a NIP-65-learned wss://
-relay probed and connected for its arc; a member stopped: its authors move; ring off: 96 author-relay pairs
-instead of 49).
+tests/test_acquire_ring.py (16 authors over 6 keyed relays, two of them sharing one key: each REQ'd from
+his NIP-65 relays topped up to 3 by the successors a Python computation gives; npub / uppercase / pubkey
+fallback; no key = no member; a NIP-65-learned wss:// relay probed and connected for its arc; a member
+stopped: its authors move; ring off: 83 author-relay pairs instead of 48).
 
 ## 10. Trust, DMs and bans (summary)
 

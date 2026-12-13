@@ -114,13 +114,13 @@
 <li>Events per page: 500, clamped by its <code>max_limit</code>.</li>
 <li>One REQ start per second while chunks rotate.</li>
 <li>Reconnect backoff: 1 s doubling to 5 min.</li>
-<li>Authors asked: only those whose NIP-65 list names it or whom the ring makes it responsible for (3 relays per author by default).</li>
+<li>Authors asked: only those whose NIP-65 list names it or whom the ring makes it responsible for (3 relays per author by default, NIP-65 relays included).</li>
 <li>Ring probes: one NIP-11 GET (Accept: application/nostr+json) per relay per day at most, one at a time, 2 s apart; nothing is published.</li>
 <li>Inbound rate: 4 Mihttps://github.com/Named666/nostrogotho/blob/Chord-DSHT/s.</li>
 </ul>
 <p>Paging is by <code>until</code>. After a full page, the next page asks <code>until</code> = the oldest second of that page, so no second is skipped. Progress <code>(lo, t]</code> plus gap <code>(glo, ghi]</code> per (upstream, author) is written after the page commits. Mirror push follows the commit order (seq) and never echoes an event back to its source; NIP-70 events are never pushed.</p>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at c609d0d (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>
