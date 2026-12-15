@@ -1826,10 +1826,11 @@ static void on_eose(sess_t *s, jstr_t sub) {
         s->live_eose = true;
         if (s->live_hist_n >= eff_limit(s) && A.backfill_jobs > 0 && sub_budget(s) >= 2) {
             /* the live window held more than one page: backfill the rest */
+            long long lookback = A.history_secs ? A.history_secs : start_s;   /* 0 = all time */
             long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs
-                                           : start_s - A.backfill_lookback_secs;
+                                           : start_s - lookback;
             if (floor < 0) floor = 0;
-            long long first_contact_floor = start_s - A.backfill_lookback_secs;
+            long long first_contact_floor = start_s - lookback;
             if (first_contact_floor < 0) first_contact_floor = 0;
             if (floor < first_contact_floor) floor = first_contact_floor;
             if (s->bf.reconcile_state == BF_ACTIVE) {
@@ -2673,11 +2674,6 @@ static bool acq_prepare(void) {
     int n = 0;
     (void) ng_acquire_check(&A, &n);
     start_s = wall_s();
-    restart_since = storage_latest_created_at();
-    if (restart_since <= 0) {
-        restart_since = start_s - (A.history_secs ? A.history_secs : start_s);
-        if (restart_since < 0) restart_since = 0;
-    }
     if (!st->begin_batch()) return false;
     for (int i = 0; i < n && i < NG_ACQ_MAX_RELAYS; i++) {
         sess_t *s = &sess[n_sess];
