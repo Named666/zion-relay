@@ -1,8 +1,9 @@
 /* ring.c (Phase E keyspace): interval math with wraparound, Chord successor
- * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), token and
- * tag-key derivations against fixed SHA-256 vectors, virtual shard ranges,
+ * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), the tag-key
+ * derivation against a fixed SHA-256 vector, virtual shard ranges,
  * split consistency and a brute-force cross-check; the acquisition ring (t98u):
- * latency tiers, NIP-11 key parsing, successor lists, churn, nearest-ring-first lookups. */
+ * latency tiers, NIP-11 key parsing, position = the key (t101u), successor lists, churn,
+ * nearest-ring-first lookups. */
 #include "../src/util/ring.c"
 #include <stdio.h>
 
@@ -45,14 +46,17 @@ int main(void) {
     key(k, 0x10, 0); CHECK(ring_in_interval(k, c, a), "wrapping interval holds 0x10");
     key(k, 0x50, 0); CHECK(!ring_in_interval(k, c, a), "wrapping interval excludes 0x50");
     CHECK(ring_in_interval(k, a, a), "lo == hi: the whole ring (single node)");
-    /* duplicates refused */
-    uint8_t dup[2][32]; int down[2] = { 1, 2 }; key(dup[0], 7, 7); key(dup[1], 7, 7);
-    ring_t rd; CHECK(!ring_build(&rd, (const uint8_t (*)[32]) dup, down, 2), "duplicate token refused");
+    /* duplicates: one owner per coordinate, the first given (t101u: relays stating one key) */
+    uint8_t dup[3][32]; int down[3] = { 1, 2, 3 }; key(dup[0], 7, 7); key(dup[1], 9, 9); key(dup[2], 7, 7);
+    ring_t rd; CHECK(ring_build(&rd, (const uint8_t (*)[32]) dup, down, 3) && rd.n == 2, "duplicate token: one position");
+    key(k, 7, 7);
+    CHECK(rd.owner[ring_successor(&rd, k)] == 1, "duplicate token: the first given owns it");
+    { uint8_t d2[2][32]; int o2[2] = { 3, 1 }; memcpy(d2[0], dup[2], 32); memcpy(d2[1], dup[0], 32); ring_t rd2;
+      CHECK(ring_build(&rd2, (const uint8_t (*)[32]) d2, o2, 2) && rd2.n == 1 && rd2.owner[0] == 3, "duplicate token: input order decides, not the owner value");
+      ring_free(&rd2); }
+    ring_free(&rd);
     /* derivations */
-    uint8_t db[32], pk[32], t[32]; char hex[65];
-    memset(db, 0x11, 32); memset(pk, 0x22, 32);
-    ring_node_token(db, pk, t); hex_encode(t, 32, hex);
-    CHECK(strcmp(hex, "ab6759c16fc9168d4c9b8e703ddd5a1aa81522c3336241d4b0bf976f162ecb7d") == 0, "node token vector %s", hex);
+    uint8_t t[32]; char hex[65];
     ring_tag_key("t", "nostr", t); hex_encode(t, 32, hex);
     CHECK(strcmp(hex, "a689fdf408287d9e1d61f356b3717ec9f95efd5b65188bff810e39465b649240") == 0, "tag key vector %s", hex);
     uint8_t back[32];
@@ -118,19 +122,29 @@ int main(void) {
         CHECK(!ring_key_parse(nhex, 63, got) && !ring_key_parse("zz", 2, got) && !ring_key_parse("", 0, got), "short / non-hex keys refused");
         char badk[65]; memcpy(badk, nhex, 65); badk[5] = 'g';
         CHECK(!ring_key_parse(badk, 64, got), "64 chars with a non-hex digit refused");
-        /* the public database_id and relay positions (t99u): fixed vectors (Python hashlib) */
-        uint8_t pdb[32], want_db[32], t1[32], t2[32], wk[32], want_t[32];
-        ring_public_database_id(pdb);
-        hex_decode("0bcef1dfb1ca8204047736f53a3fb2e22f743a4bfa82bc4e539ca0e11a07b174", 32, want_db);
-        CHECK(!memcmp(pdb, want_db, 32), "public database_id = SHA-256(\"nip666:database:public-v1\")");
-        memset(wk, 0x22, 32);
-        ring_relay_token(wk, "wss://relay.example", t1);
-        hex_decode("bd0f308c4334e6a2bc6f137d23150c58421f1fd6979d6388deef2436feea2c8f", 32, want_t);
-        CHECK(!memcmp(t1, want_t, 32), "relay token = SHA-256(\"nip666:relay:v1\" || db || key || url) vector");
-        ring_relay_token(wk, "wss://other.example", t2);
-        CHECK(memcmp(t1, t2, 32) != 0, "two relays with the same key: distinct positions (the URL)");
-        ring_node_token(pdb, wk, t2);
-        CHECK(memcmp(t1, t2, 32) != 0, "relay domain differs from the federation node token (separate lookup domains)");
+        /* a relay's position is its key itself (t101u): self, else pubkey, else owner; hex or npub, same 32 bytes */
+        {
+            uint8_t ks[32], kp[32], ko[32], p1[32], p2[32];
+            char hs[65], hp[65], ho[65], ns[64], no[64];
+            memset(ks, 0x11, 32); memset(kp, 0x22, 32); memset(ko, 0x33, 32);
+            hex_encode(ks, 32, hs); hex_encode(kp, 32, hp); hex_encode(ko, 32, ho);
+            CHECK(ng_config_encode_npub(hs, ns) && ng_config_encode_npub(ho, no), "npub encode");
+            CHECK(ring_member_key(hs, NULL, NULL, p1) && ring_member_key(ns, NULL, NULL, p2) && !memcmp(p1, p2, 32) && !memcmp(p1, ks, 32),
+                  "npub and hex give the same position: the raw 32-byte key, no hash");
+            CHECK(ring_member_key(hs, hp, ho, p1) && !memcmp(p1, ks, 32), "self beats pubkey and owner");
+            CHECK(ring_member_key(NULL, hp, no, p1) && !memcmp(p1, kp, 32), "pubkey beats owner");
+            CHECK(ring_member_key(NULL, NULL, no, p1) && !memcmp(p1, ko, 32), "owner (npub) alone: its key");
+            CHECK(ring_member_key("not-a-key", "", ho, p1) && !memcmp(p1, ko, 32), "invalid self / pubkey fall through to owner");
+            CHECK(!ring_member_key(NULL, NULL, NULL, p1) && !ring_member_key("x", "zz", "npub1nope", p1),
+                  "no valid key: no position (the relay is not admitted)");
+            uint8_t mk[2][32]; int mo2[2] = { 0, 1 }; ring_t mr;
+            memcpy(mk[0], ks, 32); memcpy(mk[1], kp, 32);
+            CHECK(ring_build(&mr, (const uint8_t (*)[32]) mk, mo2, 2) && !memcmp(mr.tok[0], ks, 32) && !memcmp(mr.tok[1], kp, 32),
+                  "ring tokens are the keys as given");
+            uint8_t au[32]; memset(au, 0x15, 32);
+            CHECK(mr.owner[ring_successor(&mr, au)] == 1, "author pubkey 0x15.. looked up against relay keys directly: 0x22.. succeeds it");
+            ring_free(&mr);
+        }
         {   /* discovered-slot order: nearest ring first, then demand, then index; no demand / unusable skipped */
             int st[6] = { 2, 0, 0, -1, 3, 1 }, sd[6] = { 9, 1, 5, 7, 4, 0 }, so[6];
             int ns = ring_slot_order(st, sd, 6, so);

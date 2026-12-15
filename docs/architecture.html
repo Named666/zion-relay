@@ -89,10 +89,10 @@
 <p>So an interrupted all-time backfill or gap resumes at the last stored page. Tests: <code>tests/test_acquire_resume.py</code> (kill mid-backfill, kill mid-gap, equal timestamps, widened history).</p>
 <h2 id="ring">4a. The ring (Chord view of known relays)</h2>
 <ul>
-<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>); one member per relay (two relays sharing a key are two members). Key and RTT are stored in <code>relay_source</code> by the writer.</li>
-<li>Position: <code>ring_relay_token</code> = SHA-256("nip666:relay:v1" || public database_id || key || canonical URL); public database_id = SHA-256("nip666:database:public-v1") (<code>src/util/ring.c</code>).</li>
+<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>, else <code>owner</code>; hex or npub). A relay with no valid key is not trusted and is no member. One member per key: relays stating the same key share one position and only one of them (not backing off, lowest relay id) is used. Key and RTT are stored in <code>relay_source</code> by the writer.</li>
+<li>Position: the relay's public key itself, the raw 32 bytes (npub and hex give the same position); no hash, no URL (<code>src/util/ring.c</code>, XΞS t101u).</li>
 <li>Lookup: <code>ring_lookup</code> walks clockwise from the author's successor in the &lt;36 ms view, then &lt;72, &lt;216 and global, until it has <code>acquire_ring_replicas</code> (3) distinct relays.</li>
-<li>Placement: the author's NIP-65 write relays count towards R; ring successors among the sessions top up; configured relays without a key come last; with no usable member and no NIP-65 relay the old routing applies.</li>
+<li>Placement: the author's NIP-65 write relays count towards R; ring successors among the sessions top up; a relay without a key is never a ring pick; with no usable member and no NIP-65 relay the old routing applies.</li>
 <li>Churn: a session whose connect failed, or a relay backing off, is skipped at the next refresh.</li>
 </ul>
 <p>Details and decisions: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>

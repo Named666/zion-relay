@@ -940,3 +940,71 @@ is only known one refresh after its NIP-11 GET anyway).
 2. A relay that changes its URL (redirect, new domain) gets a new position. Acceptable?
 3. tests/test_acquire_reload.py is not in the suite list and fails on trust1 before this change (ab88d56 too);
    see the report.
+
+## 14. Ring position = the relay's public key (XΞS t101u)
+
+XΞS t101u: "Each relay should be a member of the chord ring, but the ring position should be the exact relay
+`self`, `pubkey`, `owner` converted to the right format from the npub. If no hex public key or npub is
+provided, we should not trust the relay and not admit it to the routing list because it's not a valid member
+without a public key. This is a requirement for Chord lookup. We will not use SHA-256 to represent relay ring
+membership, only public keys. This is to preserve trust and reduce spam. The npub is already technically 256
+bits (32 bytes)."
+
+| item | before (t99u) | now |
+|---|---|---|
+| position | SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖ canonical URL) | the key's 32 bytes; `ring_relay_token`, `ring_public_database_id` and the unused federation `ring_node_token` removed (ring.c) |
+| key fields | `self`, else `pubkey` | `self`, else `pubkey`, else `owner` (`ring_member_key`, ring.c:137): the first that parses as 64 hex or npub; an invalid one falls through |
+| no key | no member; configured ones topped authors up to R last | no member and never a ring pick (no keyless top-up). Configured keyless upstreams stay connected: they get the authors whose NIP-65 lists name them, and every author the ring cannot place (no usable member, no live NIP-65 relay) as without the ring |
+| same key on two relays | two members (URL in the hash) | one position, one member: the first in ring_members order (not backing off first, then lowest relay_id); the others are never ring picks (log: "relays sharing a member's key") |
+| author lookup | author pubkey vs relay tokens | author pubkey vs relay keys, directly (both are 32-byte x-only keys) |
+
+### 14.1 Judgment calls
+
+1. **Two relays, one key.** With the key as the position they would sit at the same point, and `ring_build`
+   refused duplicate tokens, which would have turned the whole ring off. Options were: both at one point
+   (consecutive successors: one key holder takes up to R slots of every author in its arc), or one member per
+   key. Chord has one node per identifier, and t101u makes the key the identity ("to preserve trust and reduce
+   spam"): one key = one member, so N relays under one key cannot crowd an arc. The other relays keep their
+   sessions and NIP-65 routing. The member fails over: when it backs off, ring_members orders the next relay
+   with that key first. t99u's "two relays sharing an operator are two different relays" holds when each
+   states its own `self`; relays that state only their operator's `pubkey` now count once. URL hashing is not
+   reintroduced to split them.
+2. **Keyless configured upstreams.** t101u is about ring membership and the routing list, so they are removed
+   from ring placement (the top-up), not disconnected: the operator configured them, and they still serve the
+   no-ring path above and NIP-65 evidence. Dropping the connection was not the only coherent reading.
+
+### 14.2 `owner` and NIP-11
+
+NIP-11 (nostr-protocol/nips master, 11.md) defines `pubkey` ("administrative contact pubkey") and `self`
+("relay's own pubkey"); it has no `owner` field. We read NIP-11 with json_lite at the top level (`$.self`,
+`$.pubkey`, now `$.owner`, acquire.c:2193). `owner` is read only because XΞS named it; a relay that states
+it is accepted, none is required to. Our own NIP-11 document emits `pubkey` and `self` (nip11.c).
+
+### 14.3 Against the Chord paper
+
+Chord (Stoica et al. 2001, 4.2) gives each node an m-bit identifier by hashing its IP address with SHA-1 (and
+keys likewise), so identifiers are uniform and a node cannot choose where it sits. Here the identifier is the
+key. Honest Nostr keys are random secp256k1 x-only points, so the spread is the same as hashed; the difference
+is choice: an operator can grind keys until one sits just clockwise of a target author's pubkey and becomes his
+successor (each ~2^k key generations buys k leading bits of closeness). R successors, the author's own NIP-65
+relays counting first, and reads that are only public REQs bound what such a relay gains: it can withhold, not
+forge (events are signed). Virtual nodes (13.5 question 1) would need derived positions (a hash of key ‖ i), so
+they are out under t101u. A relay that changes URL now keeps its position (13.5 question 2).
+
+### 14.4 Also in this change
+
+7be711b (XΞS, "WOT") did not compile on top of trust1: it used `A.backfill_lookback_secs` (the field is
+`history_secs`; acquire_backfill_lookback_secs is a deprecated alias of acquire_history_secs) and removed the
+`restart_since` declaration but not its initialisation. Fixed in a separate commit with 0 = all time, as the
+targeted backfill already reads it; the commit's live-cursor logic is unchanged.
+
+### 14.5 Tests
+
+- test_ring: npub and hex give the same position, self > pubkey > owner, invalid fields fall through, no key = no
+  position, ring tokens are the keys, author pubkey looked up against relay keys directly, duplicate keys = one
+  position (first given, by input order).
+- test_acquire_ring: 7 configured upstreams (u6 states only `owner`; u0 states self, pubkey and owner; u2 a bad
+  self, a pubkey and an owner), u2 and u4 share a key (one member), expected placement from the raw keys,
+  a section where one keyed member and one keyless upstream serve R = 3 (the keyless one takes no top-up). The
+  fake upstream's view now honours CLOSE (an emptied list closes its subscriptions without a new REQ). Ring on
+  48 author-relay pairs, ring off 96.

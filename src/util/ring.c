@@ -32,11 +32,6 @@ static void hash_parts(const void *a, size_t al, const void *b, size_t bl, const
     if (buf != stackbuf) free(buf);
 }
 
-void ring_node_token(const uint8_t database_id[32], const uint8_t node_pubkey[32], uint8_t out[32]) {
-    static const char dom[] = "nip666:node:v1";
-    hash_parts(dom, sizeof dom - 1, database_id, 32, node_pubkey, 32, NULL, 0, out);
-}
-
 void ring_tag_key(const char *name, const char *value, uint8_t out[32]) {
     static const char dom[] = "nip666:tag:v1";
     size_t nl = strlen(name);
@@ -47,8 +42,12 @@ void ring_tag_key(const char *name, const char *value, uint8_t out[32]) {
     free(nz);
 }
 
-typedef struct { uint8_t t[32]; int o; } pair_t;
-static int cmp_pair(const void *a, const void *b) { return ring_cmp(((const pair_t *) a)->t, ((const pair_t *) b)->t); }
+typedef struct { uint8_t t[32]; int o; size_t i; } pair_t;
+static int cmp_pair(const void *a, const void *b) {
+    const pair_t *x = (const pair_t *) a, *y = (const pair_t *) b;
+    int c = ring_cmp(x->t, y->t);
+    return c ? c : x->i < y->i ? -1 : x->i > y->i;            /* equal tokens: input order */
+}
 
 bool ring_build(ring_t *r, const uint8_t (*tokens)[32], const int *owners, size_t n) {
     memset(r, 0, sizeof *r);
@@ -57,14 +56,15 @@ bool ring_build(ring_t *r, const uint8_t (*tokens)[32], const int *owners, size_
     r->tok = (uint8_t (*)[32]) malloc(n * 32);
     r->owner = (int *) malloc(n * sizeof(int));
     if (!p || !r->tok || !r->owner) { free(p); ring_free(r); return false; }
-    for (size_t i = 0; i < n; i++) { memcpy(p[i].t, tokens[i], 32); p[i].o = owners[i]; }
+    for (size_t i = 0; i < n; i++) { memcpy(p[i].t, tokens[i], 32); p[i].o = owners[i]; p[i].i = i; }
     qsort(p, n, sizeof *p, cmp_pair);
+    size_t k = 0;
     for (size_t i = 0; i < n; i++) {
-        if (i && ring_cmp(p[i].t, p[i - 1].t) == 0) { free(p); ring_free(r); return false; }
-        memcpy(r->tok[i], p[i].t, 32); r->owner[i] = p[i].o;
+        if (i && ring_cmp(p[i].t, p[i - 1].t) == 0) continue;  /* one owner per position: the first given */
+        memcpy(r->tok[k], p[i].t, 32); r->owner[k++] = p[i].o;
     }
     free(p);
-    r->n = n;
+    r->n = k;
     return true;
 }
 
@@ -134,16 +134,10 @@ bool ring_key_parse(const char *s, size_t len, uint8_t out[32]) {
     return len == 63 && ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, out);
 }
 
-void ring_public_database_id(uint8_t out[32]) {
-    static const char label[] = "nip666:database:public-v1";
-    sha256((const uint8_t *) label, sizeof label - 1, out);
-}
-
-void ring_relay_token(const uint8_t key[32], const char *url, uint8_t out[32]) {
-    static const char dom[] = "nip666:relay:v1";
-    uint8_t db[32];
-    ring_public_database_id(db);
-    hash_parts(dom, sizeof dom - 1, db, 32, key, 32, url, strlen(url), out);
+bool ring_member_key(const char *self, const char *pubkey, const char *owner, uint8_t out[32]) {
+    const char *f[3] = { self, pubkey, owner };
+    for (int i = 0; i < 3; i++) if (f[i] && ring_key_parse(f[i], strlen(f[i]), out)) return true;
+    return false;
 }
 
 typedef struct { int tier, demand, i; } slot_t;

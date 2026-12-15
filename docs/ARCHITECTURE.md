@@ -474,23 +474,24 @@ Tests: tests/test_acquire_resume.py (kill mid-backfill, mid-gap, equal
 timestamps, widened history), tests/test_wot_fetch.py, tests/test_acquire_limits.py,
 tests/test_acquire_targeted.py, tests/test_acquire_repair.py, tests/test_storage_acquire.c.
 
-### 9.1 The ring: a Chord view of the relays we know (XΞS t98u, t99u)
+### 9.1 The ring: a Chord view of the relays we know (XΞS t98u, t99u, t101u)
 
 The design (docs/ARCHITECTURE-1.md 7.2, docs/CHORD-DSHT.html `3 and "Latency rings") places nodes and keys on
 one 256-bit ring: node token = SHA-256("nip666:node:v1" || database_id || node key), a key belongs to its
 clockwise successor, R distinct successors replicate it, and lookups use nested latency views
 (RTT < 36 / < 72 / < 216 ms, then global with unknown or stale RTT), widening outward; RTT steers lookups,
 never placement. Ordinary Nostr relays do not run Chord, so the acquirer builds that view locally and uses it
-to decide **whom to ask for each author**; nothing is published and no relay needs to cooperate.
+to decide **whom to ask for each author**; nothing is published and no relay needs to cooperate. As built, a
+relay's position is its public key itself, not a hash (XΞS t101u, below).
 
 | piece | where | what |
 |---|---|---|
-| members | storage_acquire.c:437 (ring_members), acquire.c:755 (ring_plan_build) | every relay_source row whose NIP-11 named a key: `self`, else `pubkey`; 64 hex (either case) or npub (ring.c:125). **One member per relay** (canonical URL): relays sharing a key (one operator's pubkey on several relays) are distinct members at distinct positions (XΞS t99u: "they are two different relays"). |
-| position | ring.c:137, 142 | `ring_relay_token(key, url)` = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖ canonical URL); public database_id = SHA-256("nip666:database:public-v1") (`ring_public_database_id`). Chord hashes each node's address; the design scopes every token to a database_id (CHORD-DSHT.html 3, ARCHITECTURE-1.md 7.2) and keeps external relays apart from NIP-666 node tokens (7.1), hence the own domain string |
-| lookup | ring.c:169 | `ring_lookup(ring, author pubkey, tier per member, R)`: walk clockwise from the successor in the < 36 ms view, then < 72, < 216, global, until R distinct members; tier -1 = not eligible |
+| members | storage_acquire.c:437 (ring_members), acquire.c:763 (ring_plan_build), acquire.c:2193 | every relay_source row whose NIP-11 named a key: `self`, else `pubkey`, else `owner` (the first that parses; `owner` is not a NIP-11 field and is read only if a relay states it); 64 hex (either case) or npub (ring.c:125, 137). **No valid key: not trusted, no member**, and the ring never routes an author to it (XΞS t101u). **One member per key**: relays that state the same key share one position; the first in ring_members order (not backing off first, then lowest relay_id) is the member, the others are never chosen by the ring (logged as "relays sharing a member's key"). |
+| position | ring.c:52, acquire.c:780 | the member's key itself, the raw 32 bytes (an npub decodes to the same 32 bytes as its hex): no hash, no URL, no database_id (XΞS t101u: "We will not use SHA-256 to represent relay ring membership, only public keys"). Chord (Stoica et al. 2001) hashes each node's address with SHA-1 to spread identifiers uniformly; Nostr keys are random x-only secp256k1 points, so honest keys are uniform already, but a key is chosen by its operator: anyone can grind a key to sit just after a target author's pubkey and take his arc (one ~2^k-try search buys k leading bits of closeness). A relay that changes URL keeps its position; one that changes key moves |
+| lookup | ring.c:163 | `ring_lookup(ring, author pubkey, tier per member, R)`: walk clockwise from the successor in the < 36 ms view, then < 72, < 216, global, until R distinct members; tier -1 = not eligible |
 | latency | ring.c:118, acquire.c:2081 | tier of the TCP connect time (from the connect call's return, after DNS, to on_open), persisted on every connect and probe (relay_source.rtt_ms, rtt_at); older than 2 days = global |
-| placement | acquire.c:823 (ring_place), storage_project.c:408 | each author of interest goes to his NIP-65 write relays first; the live ones **count towards R**; the ring successors among the sessions top him up to R, configured upstreams without a key last (spread by the pubkey). More than R NIP-65 relays: all asked, no ring pick. No usable member and no NIP-65 relay: the old routing (every configured upstream) |
-| demand | acquire.c:823, 809, 940; ring.c:157 | counted during placement for every author of interest (follows of acquire_interest seeds included): ring picks that are not sessions. The next refresh fills the discovered slots from it, **nearest latency ring first** (< 36, < 72, < 216 ms, global), then most demand (`ring_slot_order`); NIP-65 hints take the slots left ("ring member responsible for N authors") |
+| placement | acquire.c:829 (ring_place), storage_project.c:408 | each author of interest goes to his NIP-65 write relays first; the live ones **count towards R**; the ring successors among the sessions top him up to R. A relay without a key is never a ring pick (t101u; before t101u keyless configured upstreams topped up last). More than R NIP-65 relays: all asked, no ring pick. No usable member and no NIP-65 relay: the old routing (every configured upstream, keyed or not: they stay connected) |
+| demand | acquire.c:829, 815, 941; ring.c:151 | counted during placement for every author of interest (follows of acquire_interest seeds included): ring picks that are not sessions. The next refresh fills the discovered slots from it, **nearest latency ring first** (< 36, < 72, < 216 ms, global), then most demand (`ring_slot_order`); NIP-65 hints take the slots left ("ring member responsible for N authors") |
 | probes | acquire.c:874, 2372 | one NIP-11 GET at a time, 2 s apart, ≤ 16 per refresh, to wss:// relays (hint_url_ok) not measured for a day; a failure backs the relay off like a failed connect |
 | churn | acquire.c:2031-2107 (`down`), storage_acquire.c:437 (`up`) | a session whose last connect failed, or a relay backing off, is not eligible: its arc falls to the successors at the next refresh (`acquire_interest_refresh_secs`); it returns when it connects |
 
@@ -501,14 +502,16 @@ per author; at most 4096 members). Point lookups on the author key, not the desi
 a relay serves whole authors, so there is nothing to gain from shard granularity here (open question in
 RELEASE-NOTES-trust.md 12).
 
-Tests: tests/test_ring.c (tiers at 35/36/71/72/215/216 ms, key forms, successor list, wrap, a member down,
-nearest-ring-first, 5000 random lookups against a (tier, clockwise distance) reference, public database_id and
-relay token vectors, same key at two URLs, slot order),
+Tests: tests/test_ring.c (tiers at 35/36/71/72/215/216 ms, key forms, npub and hex = the same position,
+self > pubkey > owner, no key = no position, tokens = the keys, duplicate keys = one position (first given),
+successor list, wrap, a member down, nearest-ring-first, 5000 random lookups against a (tier, clockwise
+distance) reference, slot order),
 tests/test_storage_acquire.c (schema v6, members, probe candidates, v5 → v6),
-tests/test_acquire_ring.py (16 authors over 6 keyed relays, two of them sharing one key: each REQ'd from
-his NIP-65 relays topped up to 3 by the successors a Python computation gives; npub / uppercase / pubkey
-fallback; no key = no member; a NIP-65-learned wss:// relay probed and connected for its arc; a member
-stopped: its authors move; ring off: 83 author-relay pairs instead of 48).
+tests/test_acquire_ring.py (16 authors over 7 configured relays, 6 keyed, two of those sharing one key (one
+member): each REQ'd from his NIP-65 relays topped up to 3 by the successors a Python computation over the raw
+keys gives; self beats pubkey and owner, npub / uppercase, pubkey beats owner, owner only; no key = no member;
+a NIP-65-learned wss:// relay probed and connected for its arc; a member stopped: its authors move; ring off:
+96 author-relay pairs instead of 48; a keyless configured upstream stays connected but takes no ring top-up).
 
 ## 10. Trust, DMs and bans (summary)
 

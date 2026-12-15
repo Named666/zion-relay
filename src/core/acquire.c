@@ -721,7 +721,10 @@ static void attach_marks(struct storage_context *st, int64_t relay_id, char **li
 
 /* ---- the ring (XΞS t98u, t99u; docs/ARCHITECTURE.md 9.1) ----------------------------------------------
  * Writer thread. Members: the relays we know whose NIP-11 names a relay key (relay_source.node_key, from the
- * NIP-11 read at connect or a probe), one per relay (canonical URL) at ring_relay_token(key, url). Each author
+ * NIP-11 read at connect or a probe), each at its key itself (XΞS t101u; no hash, no URL). Relays stating the
+ * same key share the position: the first in ring_members order (up first, then lowest relay_id) is the member,
+ * the others are not routed to by the ring. A relay without a key is no member and the ring never routes to it
+ * (configured ones stay connected: an author no member can take goes to them as without the ring). Each author
  * of interest is asked of his NIP-65 relays and, up to acquire_ring_replicas in all, of the members that
  * succeed his pubkey (ring.c: nearest latency ring first) among the relays we hold a session with (or propose
  * this round). Members a lookup over every usable member would add but that are not connected are the
@@ -737,7 +740,7 @@ typedef struct {
     int *demand;                                 /* per member: authors it would serve (last round's count) */
     int *dnew;                                   /* per member: this round's count (ring_place) */
     int n_sess_usable;                           /* members with tier_sess >= 0 */
-    int unkeyed[NG_ACQ_MAX_RELAYS], n_unkeyed;   /* configured upstreams (ids index) that are not members */
+    int n_dup;                                   /* relays not in the ring: their key is an earlier relay's */
     bool live[NG_ACQ_MAX_RELAYS];                /* per ids index: the session is not down (proposals: true) */
     int want;
 } ring_plan_t;
@@ -757,7 +760,7 @@ static void ring_plan_free(ring_plan_t *P) {
 }
 
 /* Load the members and build the ring; live[j]: session j of ids[0, n) is usable (not down). false: no ring. */
-static bool ring_plan_build(struct storage_context *st, ring_plan_t *P, const int64_t *ids, const bool *live, int n, int n_all) {
+static bool ring_plan_build(struct storage_context *st, ring_plan_t *P, const int64_t *ids, const bool *live, int n) {
     memset(P, 0, sizeof *P);
     P->want = A.ring_replicas < 16 ? A.ring_replicas : 16;
     if (P->want <= 0 || !st->ring_members) return false;
@@ -773,30 +776,28 @@ static bool ring_plan_build(struct storage_context *st, ring_plan_t *P, const in
     P->demand = (int *) calloc((size_t) got, sizeof(int));
     P->dnew = (int *) calloc((size_t) got, sizeof(int));
     bool ok = tok && own && P->tier_all && P->tier_sess && P->sess_of && P->demand && P->dnew;
-    for (int i = 0; ok && i < got; i++) {        /* one member per relay: same key, own position (t99u) */
+    for (int i = 0; ok && i < got; i++) { memcpy(tok[i], P->m[i].key, 32); own[i] = i; }
+    ok = ok && ring_build(&P->rg, (const uint8_t (*)[32]) tok, own, (size_t) got);   /* position = key (t101u) */
+    bool *in_ring = ok ? (bool *) calloc((size_t) got, sizeof(bool)) : NULL;
+    ok = ok && in_ring;
+    for (size_t r = 0; ok && r < P->rg.n; r++) in_ring[P->rg.owner[r]] = true;
+    for (int i = 0; ok && i < got; i++) {        /* a relay whose key an earlier one holds: never chosen */
         bool lv = false;
         P->sess_of[i] = -1;
         for (int j = 0; j < n; j++) if (ids[j] == P->m[i].relay_id) { P->sess_of[i] = j; lv = live[j]; }
-        bool usable = P->sess_of[i] >= 0 ? lv : P->m[i].up;
+        bool usable = in_ring[i] && (P->sess_of[i] >= 0 ? lv : P->m[i].up);
+        if (!in_ring[i]) P->n_dup++;
         int t = ring_tier(P->m[i].rtt_ms);
         P->tier_all[i] = usable ? t : -1;
         P->tier_sess[i] = usable && P->sess_of[i] >= 0 ? t : -1;
         if (P->tier_sess[i] >= 0) P->n_sess_usable++;
         struct dem k = { P->m[i].relay_id, 0 }, *d = dem_last ? (struct dem *) bsearch(&k, dem_last, (size_t) n_dem_last, sizeof k, dem_cmp) : NULL;
         if (d) P->demand[i] = d->n;
-        ring_relay_token(P->m[i].key, P->m[i].url, tok[i]);
-        own[i] = i;
     }
-    ok = ok && ring_build(&P->rg, (const uint8_t (*)[32]) tok, own, (size_t) got);
     P->n_m = got;
     for (int j = 0; j < n; j++) P->live[j] = live[j];
     for (int j = n; j < NG_ACQ_MAX_RELAYS; j++) P->live[j] = true;
-    for (int j = 0; ok && j < n_all; j++) {      /* configured upstreams that are not ring members */
-        bool mem = false;
-        for (int i = 0; i < got && !mem; i++) mem = P->sess_of[i] == j;
-        if (!mem && live[j]) P->unkeyed[P->n_unkeyed++] = j;
-    }
-    free(tok); free(own);
+    free(tok); free(own); free(in_ring);
     if (!ok) { ring_plan_free(P); return false; }
     return true;
 }
@@ -822,7 +823,7 @@ static void ring_plan_keep_demand(const ring_plan_t *P) {
 
 /* storage_place_fn: the author's NIP-65 relays (placed, n_placed) count towards R (t99u); the ring tops up with
  * the members succeeding his pubkey among the sessions, nearest latency ring first, skipping relays he already
- * has; configured upstreams without a ring key make up the rest (spread by the pubkey). 0 when no session is a
+ * has. A relay without a ring key is never added (XΞS t101u: not trusted, not in the routing list). 0 when no session is a
  * usable member: the author then goes where he went without the ring. Also counts the demand: the members a
  * lookup over every usable member would add that are not sessions. */
 static int ring_place(const uint8_t pk[32], void *arg, const bool *placed, int n_placed, int *out, int max) {
@@ -844,17 +845,12 @@ static int ring_place(const uint8_t pk[32], void *arg, const bool *placed, int n
         int j = P->sess_of[picks[i]];
         if (!placed[j]) out[k++] = j;
     }
-    unsigned start = ((unsigned) pk[30] << 8 | pk[31]);
-    for (int i = 0; i < P->n_unkeyed && k < need && k < max; i++) {
-        int j = P->unkeyed[(start + (unsigned) i) % (unsigned) P->n_unkeyed];
-        if (!placed[j]) out[k++] = j;
-    }
     return k;
 }
 
 static void ring_plan_log(const ring_plan_t *P) {
-    static int last[7] = { -1 };                 /* writer thread */
-    int c[7] = { (int) P->rg.n, 0, 0, 0, 0, 0, P->want };
+    static int last[8] = { -1 };                 /* writer thread */
+    int c[8] = { (int) P->rg.n, 0, 0, 0, 0, 0, P->want, P->n_dup };
     for (size_t i = 0; i < P->rg.n; i++) {
         int o = P->rg.owner[i];
         if (P->tier_all[o] >= 0) c[1 + P->tier_all[o]]++;
@@ -862,8 +858,8 @@ static void ring_plan_log(const ring_plan_t *P) {
     }
     if (!memcmp(c, last, sizeof c)) return;
     memcpy(last, c, sizeof c);
-    fprintf(stderr, "acquire: ring: %d members (usable: <36 ms %d, <72 ms %d, <216 ms %d, global %d), %d of them sessions, %d per author\n",
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+    fprintf(stderr, "acquire: ring: %d members (usable: <36 ms %d, <72 ms %d, <216 ms %d, global %d), %d of them sessions, %d per author, %d relays sharing a member's key\n",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
 }
 
 /* Probes (XΞS t98u): one NIP-11 GET at a time to a wss:// relay whose key / RTT is unknown or older than a day
@@ -933,7 +929,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     if (slots > A.max_connections - n_acq - dyn_live) slots = A.max_connections - n_acq - dyn_live;
     /* the ring (XΞS t98u): members that would serve the roots but are not connected come first */
     ring_plan_t P;
-    bool ring = targeted_on && roots[0] && ring_plan_build(st, &P, ids, slive, n, n_all);
+    bool ring = targeted_on && roots[0] && ring_plan_build(st, &P, ids, slive, n);
     int nc = 0;
     char (*curls)[256] = NULL;
     int cauth[NG_ACQ_MAX_RELAYS];
@@ -2189,14 +2185,13 @@ static bool info_feed(sess_t *s) {
             s->lim_msg = info_num(j, "$.max_message_length");
             s->lim_limit = info_num(j, "$.max_limit");
         }
-        /* the ring (XΞS t98u): the relay key, "self" (NIP-11) else "pubkey" (its operator's); 64 hex or npub */
+        /* the ring (XΞS t98u, t101u): the relay key, "self" (NIP-11) else "pubkey" (its operator's, NIP-11)
+         * else "owner" (not in NIP-11; read if a relay states it); 64 hex or npub. None: no member. */
         uint8_t nk[32];
-        bool has_key = false;
-        for (int f = 0; f < 2 && !has_key; f++) {
-            char *v = jl_get_str(jl_str_n(doc, dl), f ? "$.pubkey" : "$.self");
-            has_key = v && ring_key_parse(v, strlen(v), nk);
-            free(v);
-        }
+        jstr_t jd = jl_str_n(doc, dl);
+        char *vs = jl_get_str(jd, "$.self"), *vp = jl_get_str(jd, "$.pubkey"), *vo = jl_get_str(jd, "$.owner");
+        bool has_key = ring_member_key(vs, vp, vo, nk);
+        free(vs); free(vp); free(vo);
         persist_node(s, -1, true, has_key ? nk : NULL);
         if (s->probe || has_key) {
             char kh[65] = "none";
