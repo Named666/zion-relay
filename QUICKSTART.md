@@ -1,4 +1,6 @@
-# Quick Start
+# Quick Start — ZION Relay
+
+> Want the 2-minute visual overview first? Open [docs/index.html](docs/index.html) for the interactive animated explainer and full documentation.
 
 ## Requirements
 
