@@ -19,7 +19,7 @@
  * Threading: configure / set_* / plugin registration happen single-threaded
  * before the backend starts; relay_core_shutdown after every thread
  * stopped. on_open/on_message/on_close/broadcast_shard: the shard's owner
- * thread only. commit_event / dedupe_settle / run_timers: the writer only.
+ * thread only. commit_event / settle_event / run_timers: the writer only.
  * relay_core_send_ok, relay_bcast_* and relay_tags_*: any thread.
  * Errors: protocol errors are answered to the client (NOTICE / CLOSED /
  * OK false) and never returned; allocation failures are answered as
@@ -28,7 +28,7 @@
 
 #include <stdbool.h>
 #include <time.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "relay_conn.h"
 #include "storage.h"
 #include "nips/nip01.h"
@@ -149,9 +149,11 @@ void relay_core_query_done(relay_query_t *q);
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event);
 /* Writer: after a batch commits (or rolls back with r->accepted cleared),
- * move the event id from in-flight to known or release it. */
-void relay_core_dedupe_settle(const event_t *event, const nip01_process_result_t *r);
+ * settle the event id and notify plugins of newly committed events. */
+void relay_core_settle_event(const event_t *event, const nip01_process_result_t *r);
 void relay_core_send_ok(relay_conn_t *conn, const event_t *event,
+                        const nip01_process_result_t *result);
+void relay_core_send_ok_id(relay_conn_t *conn, const char *id,
                         const nip01_process_result_t *result);
 /* Single-letter-or-longer tag (name, first value) pairs of an event, decoded
  * once and shared read-only by every shard during a broadcast. */

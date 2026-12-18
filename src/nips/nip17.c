@@ -5,7 +5,7 @@
 #include "json_lite.h"
 #include "ng_config.h"
 #include "wot.h"
-#include "ratelimit.h"
+#include "nip86.h"
 #include "storage.h"
 #include <stdio.h>
 #include <string.h>
@@ -230,8 +230,9 @@ bool nip17_dm_admit(relay_conn_t *connection, const event_t *event, char *reason
         snprintf(reason, reason_size, "restricted: a kind 4 DM must be signed by the authenticated sender");
         return false;
     }
-    if (rl_pubkey_banned(me)) {
-        snprintf(reason, reason_size, "blocked: this pubkey is banned from this relay");
+    const char *ban = nip86_pubkey_ban_reason(me);
+    if (ban) {
+        snprintf(reason, reason_size, "%s", ban);
         return false;
     }
     /* pass 1: every "p" tag is 64 lowercase hex; count the recipients other than A */

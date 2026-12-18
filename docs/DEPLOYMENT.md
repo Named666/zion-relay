@@ -1,4 +1,4 @@
-# Deploying nostrogotho (Linux)
+# Deploying zion (Linux)
 
 Operator notes for one relay process on Linux (Windows: use WSL2). Every
 command here was run on the branch Chord-DSHT; the container recipe at the
@@ -18,11 +18,15 @@ nothing but libc and pthread is linked from the system.
 ## Run
 
 ```sh
-./build/main --config /etc/nostrogotho.conf -database /var/lib/nostrogotho/relay.sqlite -port 7447
+./build/main --config /etc/zionrelay.conf -port 7447
 ```
 
-Start from `nostrogotho.conf` in the repository: every key is listed there,
-commented out at its default. For a public relay set at least:
+Run from the relay data directory. The supplied configuration creates
+`storage/<self>.sqlite` and three neighbor databases. The relay must be
+able to read its matching signing key beside the configuration. See
+[shard readiness and backups](DSHT-STORAGE.md) before deployment.
+The shipped loopback URL needs a public WSS endpoint and matching
+`relay_url` for public federation. Review these settings for a public relay.
 
 | key | why |
 |---|---|
@@ -46,8 +50,8 @@ the default list.
 
 The relay serves `wss://` and `https://` (NIP-11, NIP-86, `/metrics`) itself
 with the vendored BearSSL. **To serve the public you must give it a
-certificate**: put the two paths in `nostrogotho.conf` (the file `--config`
-points at; `./nostrogotho.conf` by default):
+certificate**: put the two paths in `zionrelay.conf` (the file `--config`
+points at; `./zionrelay.conf` by default):
 
 ```ini
 tls_cert_file = /etc/letsencrypt/live/relay.example.com/fullchain.pem   # nginx: ssl_certificate
@@ -111,7 +115,7 @@ A proxy is no longer required. Keep one for TLS 1.3, for several services
 on one address, or for an existing setup: terminate TLS there and pass the
 WebSocket upgrade through to plain `ws://`. The live restart (below) keeps
 the proxy's connections to the relay too. The matching nginx site (proxy timeouts,
-`proxy_buffering off`, forwarded headers) is in `nostrogotho.conf` under
+`proxy_buffering off`, forwarded headers) is in `zionrelay.conf` under
 `trusted_proxies`. Make sure clients cannot reach the relay port directly
 from an address listed in `trusted_proxies`. A proxy on the same machine
 connects over loopback and needs nothing else; one on another host (or in
@@ -191,7 +195,7 @@ rejected whole and the running config stays (tests/test_reload.py).
 ## Mirroring (push to / pull from other relays)
 
 Replaces strfry `stream` / `router` and haven's blastr. One `mirror` line
-per upstream in nostrogotho.conf (at most 16; a change needs a restart):
+per upstream in zionrelay.conf (at most 16; a change needs a restart):
 
 ```ini
 # everything stored from now on, to a public relay
@@ -199,8 +203,8 @@ mirror = wss://relay.example.com push
 # upload the whole history once, then keep up; only some kinds
 mirror = wss://archive.example.org push from=start {"kinds":[0,1,3,10002]}
 # a team relay that requires NIP-42 AUTH: push and pull one topic
-relay_secret_key_file = /etc/nostrogotho/relay.key
-mirror = wss://team.example.net both auth {"#t":["nostrogotho"]}
+relay_secret_key_file = /etc/zionrelay/relay.key
+mirror = wss://team.example.net both auth {"#t":["zionrelay"]}
 metrics = 1
 ```
 
@@ -208,7 +212,7 @@ metrics = 1
   per push upstream; a restart, crash or outage resumes from it, so nothing
   stored is lost and at most a window of 256 events is sent twice (the
   upstream answers `duplicate:`).
-- Watch it in `/metrics`: `nostrogotho_mirror_lag{url="…"}` (events stored
+- Watch it in `/metrics`: `zionrelay_mirror_lag{url="…"}` (events stored
   here that upstream has not acknowledged; it grows while the upstream is
   down or refusing), `_rejected_total` (refused for good: blocked, invalid,
   pow …; skipped), `_retried_total` (rate-limited, error, auth-required),
@@ -239,13 +243,13 @@ systemd unit:
 
 ```ini
 [Service]
-ExecStart=/opt/nostrogotho/build/main --config /etc/nostrogotho.conf -database /var/lib/nostrogotho/relay.sqlite -port 7447
+ExecStart=/opt/zionrelay/build/main --config /etc/zionrelay.conf -port 7447
 KillSignal=SIGTERM
 TimeoutStopSec=30
 Restart=on-failure
 LimitNOFILE=1048576
-User=nostrogotho
-WorkingDirectory=/var/lib/nostrogotho
+User=zionrelay
+WorkingDirectory=/var/lib/zionrelay
 ```
 
 ## Restart without dropping clients
@@ -258,8 +262,8 @@ and its NIP-42 login, is handed to the new image in the same process.
 Clients see a pause, not a disconnect; no Close frame is sent.
 
 ```sh
-install -m 755 new-main /opt/nostrogotho/build/main.new && mv /opt/nostrogotho/build/main.new /opt/nostrogotho/build/main
-kill -USR2 $(pidof main)            # or: systemctl kill -s USR2 nostrogotho / docker kill -s USR2 <container>
+install -m 755 new-main /opt/zionrelay/build/main.new && mv /opt/zionrelay/build/main.new /opt/zionrelay/build/main
+kill -USR2 $(pidof main)            # or: systemctl kill -s USR2 zion / docker kill -s USR2 <container>
 ```
 
 (Replace the file with `mv` or `install`, not `cp` over the running binary,
@@ -378,7 +382,7 @@ certificate cases, is in [TLS.md](TLS.md) §4b):
 ### `./nob upgrade`
 
 ```sh
-./nob upgrade --db /var/lib/nostrogotho/relay.sqlite    # run in the source tree; --db as the relay's
+./nob upgrade --db /var/lib/zionrelay/relay.sqlite    # run in the source tree; --db as the relay's
 ```
 
 builds like `./nob` (to `build/main.upgrade`, a temporary file), then:
@@ -428,7 +432,7 @@ hitless for new connections, because systemd, not the relay, owns the
 socket (the relay adopts `LISTEN_FDS` when `LISTEN_PID` is its pid):
 
 ```ini
-# nostrogotho.socket
+# zionrelay.socket
 [Socket]
 ListenStream=127.0.0.1:7447
 [Install]
@@ -436,12 +440,12 @@ WantedBy=sockets.target
 ```
 
 ```ini
-# nostrogotho.service (add to the unit above): same pid before and after SIGUSR2
+# zionrelay.service (add to the unit above): same pid before and after SIGUSR2
 ExecReload=/bin/kill -HUP $MAINPID
 ```
 
 `systemctl reload` stays the live config reload; use `systemctl kill -s
-USR2 nostrogotho` for the restart. Without the socket unit, the relay binds
+USR2 zionrelay` for the restart. Without the socket unit, the relay binds
 its own socket at first start and hands it to its successors.
 
 ## Backup and restore
@@ -475,7 +479,7 @@ To swap in a new binary without closing connections: `./nob upgrade` (above).
 | search | `search = 1` (default), `query_cache_mb` |
 
 NIP-50 search is eventually consistent (the index is fed after OK). The
-`search` comments in nostrogotho.conf and docs/PERF-REFACTOR.md §8 describe
+`search` comments in zionrelay.conf and docs/PERF-REFACTOR.md §8 describe
 the lag cap and the drain-when-queries-are-quiet rule.
 
 ## Container
@@ -487,16 +491,16 @@ volume, port 7447, `STOPSIGNAL SIGTERM`). Verified with podman 5.4
 <0.5 s), data kept across restart, `--export` / `--check-db` via exec.
 
 ```sh
-podman build -t nostrogotho .           # or docker build
-podman run -d --name relay -p 7447:7447 -v ngdata:/data nostrogotho
-podman exec relay nostrogotho --db /data/relay.sqlite --export > dump.jsonl
-podman exec relay nostrogotho --db /data/relay.sqlite --backup /data/copy.sqlite
+podman build -t zion .           # or docker build
+podman run -d --name relay -p 7447:7447 -v ngdata:/data zionrelay
+podman exec relay zionrelay --export > dump.jsonl
+podman exec relay zionrelay --backup /data/storage/copy.sqlite
 ```
 
 The image is built with `-march=x86-64-v2` so it runs on any recent
 x86-64 host; for a host-tuned binary pass
 `--build-arg NG_OPT="-O3 -march=native -flto=auto"`. Mount your own
-config over `/etc/nostrogotho.conf` (set `relay_url`, and `owner` or `wot = off`: the shipped config leaves `owner` unset, so the container exits with "set owner = <npub> or wot = off" until you do). Not built by the
+config over `/etc/zionrelay.conf` (set `relay_url`, and `owner` or `wot = off`: the shipped config leaves `owner` unset, so the container exits with "set owner = <npub> or wot = off" until you do). Not built by the
 gate.
 
 Plain `ws://` is refused to non-loopback peers, and inside a container a

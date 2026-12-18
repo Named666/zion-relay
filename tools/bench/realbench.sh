@@ -1,6 +1,6 @@
 #!/bin/bash
 # realbench.sh BIN WLDIR [label] -> ONE summary line for the realistic workload.
-#   BIN: a relay binary (nostrogotho), or "strfry" (STRFRY=/tmp/strfry/strfry).
+#   BIN: a relay binary (zionrelay), or "strfry" (STRFRY=/tmp/strfry/strfry).
 #   WLDIR: realshape.py output (preload.txt events.txt scenario.txt browse.txt).
 # Phases (fresh database each run; relay on cores 0-3, load on 4-7):
 #   pub    publish the whole history (nostr-pub, 64 conns x 16 in flight)
@@ -13,9 +13,9 @@
 #   churn  3 s connect + handshake + close, 64 slots -> churn=handshakes/s
 #   hold   RB_HOLD (5000) idle connections -> idle_B=bytes per connection
 #   disk   (database bytes after a clean stop) / stored events -> B_ev
-#          wal_f_ev = WAL pages appended per stored event (nostrogotho only)
+#          wal_f_ev = WAL pages appended per stored event (zion only)
 # Env: PORT (7471) L (ngload binary) RB_RAW (append the live mix's full ngload line) RB_SUBS RB_RATE RB_SECS RB_BROWSE RB_HOLD
-#      RB_CONF: extra config lines for nostrogotho, ';'-separated ("search=0;x=1")
+#      RB_CONF: extra config lines for zionrelay, ';'-separated ("search=0;x=1")
 #      RB_TLS_CHAIN + RB_TLS_KEY: the relay serves wss:// (tls_cert_file/tls_key_file)
 #      and every load phase connects over TLS (ngload -T RB_TLS_CHAIN: its first certificate)
 cd "$(dirname "$0")/../.."
@@ -53,7 +53,7 @@ rsecs=$(kv secs "$o"); if awk -v r="$rsecs" -v s="$SECS" 'BEGIN { exit !(r > s *
 fan=$(kv msgs_s "$o"); live=$(kv lat_us_p50 "$o"); eose=$(kv eose_ms_p50 "$o"); eose99=$(grep -oE "eose_ms_p50=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -oE "p99=[0-9.]+" | cut -d= -f2); brw=$(kv browse_ms_p50 "$o"); subB=$(kv idle_bytes_per_conn "$o")
 if [ "$BIN" != strfry ]; then
   stored=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 ~ /events_total\{outcome="stored"\}/ { print $2 }')
-  walf=$(metric nostrogotho_wal_frames_total); qh=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/qcache_total\{result="hit"\}/ {h=$2} /qcache_total\{result="miss"\}/ {m=$2} END { if (h + m) printf "%.0f", 100 * h / (h + m) }')
+  walf=$(metric zionrelay_wal_frames_total); qh=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/qcache_total\{result="hit"\}/ {h=$2} /qcache_total\{result="miss"\}/ {m=$2} END { if (h + m) printf "%.0f", 100 * h / (h + m) }')
 fi
 o=$(load -c 64 -d 3 churn); churn=$(kv msgs_s "$o")
 stop; bytes=$(du -sb "$D/db" | cut -f1)

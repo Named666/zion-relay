@@ -34,9 +34,9 @@ o=$(taskset -c 4-6 $L -p $PORT -t 3 -q -c $((SUBS + 4)) -n 4 -R $RATE -d $SECS -
 kv() { grep -oE " $1=[0-9.e+-]+" <<< "$o" | head -1 | cut -d= -f2; }
 p99() { grep -oE " $1=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -oE "p99=[0-9.]+" | cut -d= -f2; }
 lp99=$(grep -oE " lat_us_p50=[0-9.]+ p95=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -oE "p99=[0-9.]+" | cut -d= -f2)
-cl=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "nostrogotho_closed_conn_limit_total" { print $2 }')
+cl=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "zionrelay_closed_conn_limit_total" { print $2 }')
 if [ -n "$A" ]; then kill -INT $A 2>/dev/null; sleep 0.3; kill $A 2>/dev/null; wait $A 2>/dev/null; fi
-atk_req=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "nostrogotho_reqs_total" { print $2 }')
+atk_req=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "zionrelay_reqs_total" { print $2 }')
 rss=$(awk '/VmHWM/ { print $2 }' /proc/$P/status); anon=$(awk '/RssAnon/ { print $2 }' /proc/$P/status)
 awk -v l="$LABEL" -v b5="$(kv browse_ms_p50)" -v b9="$(p99 browse_ms_p50)" -v e5="$(kv eose_ms_p50)" -v e9="$(p99 eose_ms_p50)" \
     -v l5="$(kv lat_us_p50)" -v l9="${lp99:-0}" -v a5="$(kv ack_ms_p50)" -v a9="$(p99 ack_ms_p50)" -v fan="$(kv msgs_s)" \

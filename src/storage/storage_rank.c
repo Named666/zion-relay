@@ -85,7 +85,7 @@ int ngdb_rank_policy(const char *name) {
 
 static int compute(int64_t window, int64_t now, int64_t *out) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, rank_sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(rank_sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "rank: SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }

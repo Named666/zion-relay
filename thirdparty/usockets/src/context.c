@@ -281,7 +281,7 @@ struct us_listen_socket_t *us_socket_context_listen(int ssl, struct us_socket_co
     return ls;
 }
 
-/* nostrogotho patch: adopt an already listening socket (inherited across a
+/* zion patch: adopt an already listening socket (inherited across a
  * zero-downtime restart, see docs/DEPLOYMENT.md). The caller owns nothing
  * after the call succeeds: the socket is closed with the listen socket. */
 struct us_listen_socket_t *us_socket_context_listen_fd(int ssl, struct us_socket_context_t *context, LIBUS_SOCKET_DESCRIPTOR listen_socket_fd, int socket_ext_size) {

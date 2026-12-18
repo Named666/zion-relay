@@ -12,6 +12,7 @@
 #include "storage.h"
 #include "ratelimit.h"
 #include "acquire.h"
+#include "dsht.h"
 #include "projector.h"
 #include "qcache.h"
 #include "segment.h"
@@ -26,6 +27,28 @@
 #include "platform/ng_atomic.h"
 
 static storage_context_t storage_ctx = {0};
+static const char storage_directory[] = "./storage";
+
+static bool valid_self_shard(const char *shard, const char *self) {
+    if (!strncmp(shard, "file:", 5)) return false;
+    const char *base = strrchr(shard, '/');
+    char filename[sizeof ".sqlite" + 64];
+    snprintf(filename, sizeof filename, "%s.sqlite", self);
+    if (!base || strcmp(base + 1, filename)) return false;
+    size_t parent = (size_t) (base - shard);
+    size_t component = sizeof "storage" - 1;
+    if (parent < component || memcmp(base - component, "storage", component) ||
+        (parent > component && shard[parent - component - 1] != '/')) return false;
+    return true;
+}
+
+static bool dsht_layout(const char *shard, const char *self) {
+    if (!valid_self_shard(shard, self)) {
+        fprintf(stderr, "dsht: use a file path ending in storage/%s.sqlite\n", self);
+        return false;
+    }
+    return true;
+}
 
 static bool parse_int(const char *text, int *value) {
     char *end;
@@ -44,7 +67,7 @@ static bool parse_int(const char *text, int *value) {
  * startup-only settings, applies the policy and publishes the new snapshot.
  * Acquisition sessions are rebuilt when their settings change. */
 static ng_config_t cfg;                 /* the startup config (main thread) */
-static const char *config_path = "nostrogotho.conf";
+static const char *config_path = "zionrelay.conf";
 static bool config_required;
 /* Environment / command-line values override the file, on every read. */
 static const char *over_url;
@@ -56,7 +79,7 @@ static bool read_config(ng_config_t *c) {
     ng_status_t st = ng_config_load(c, config_path, config_required, &err);
     if (st == NG_E_IO && err.line == 0) { perror(config_path); return false; }
     if (st != NG_OK) {
-        fprintf(stderr, "%s:%u: invalid config line%s%s%s: %s (see nostrogotho.conf for keys and values)\n",
+        fprintf(stderr, "%s:%u: invalid config line%s%s%s: %s (see zionrelay.conf for keys and values)\n",
                 config_path, err.line, err.key[0] ? " (key '" : "", err.key, err.key[0] ? "')" : "",
                 ng_status_str(st));
         return false;
@@ -66,7 +89,7 @@ static bool read_config(ng_config_t *c) {
     if (over_pow >= 0) info->min_pow_difficulty = over_pow;
     if (over_lower >= 0) info->created_at_lower_limit = over_lower;
     if (over_upper >= 0) info->created_at_upper_limit = over_upper;
-    return true;
+    return dsht_validate(c);
 }
 
 /* The settings read once, at startup (ng_config_keep_startup lists them). */
@@ -75,10 +98,11 @@ static bool apply_startup(void) {
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
     storage_set_max_mb(cfg.db_max_mb);
     storage_set_search(cfg.limits.search != 0);
-    storage_set_projections(cfg.projections || cfg.acquire.enabled);
+    bool project = cfg.projections || cfg.acquire.enabled || (cfg.wot.enabled && ng_dsht_enabled(&cfg.acquire.dsht));
+    storage_set_projections(project);
     qcache_configure((size_t) cfg.limits.query_cache_mb << 20, cfg.limits.query_cache_ttl);
     storage_set_change_gen(cfg.limits.query_cache_mb > 0);
-    projector_configure(cfg.projections || cfg.acquire.enabled);
+    projector_configure(project);
     if (!storage_set_tag_index(cfg.limits.tag_index_letters, cfg.limits.tag_index_max_per_event)) {
         fprintf(stderr, "invalid tag_index_letters '%s': letters a-z / A-Z (commas and spaces ignored) or *\n",
                 cfg.limits.tag_index_letters);
@@ -102,7 +126,7 @@ static bool apply_startup(void) {
         fprintf(stderr, "warning: nip43 = 1 without nip42 = 1: NIP-43 join/leave requests are protected (\"-\") "
                         "events, which need AUTH, so no one can join\n");
     if (info->nip42 && !info->relay_url[0])
-        fprintf(stderr, "warning: relay_url is not set (nostrogotho.conf or SERVICE_URL): NIP-42 AUTH accepts any "
+        fprintf(stderr, "warning: relay_url is not set (zionrelay.conf or SERVICE_URL): NIP-42 AUTH accepts any "
                         "ws(s):// relay tag (the per-connection challenge still binds it to this relay) and NIP-62 "
                         "honors only ALL_RELAYS requests\n");
     return true;
@@ -164,7 +188,7 @@ static bool save_relay_self(const char *pubkey, const char *npub) {
 
 /* Explicit paths keep their working-directory semantics. The implicit key
  * lives beside the config, so it can be found from any working directory. */
-static bool load_relay_key(void) {
+static bool load_relay_key(bool allow_create) {
     ng_relay_info_t *info = &cfg.info;
     bool use_default = !info->secret_key_file[0], created = false;
     char default_path[PATH_MAX];
@@ -181,7 +205,7 @@ static bool load_relay_key(void) {
         path = default_path;
     }
     FILE *f = fopen(path, "r");
-    if (!f && errno == ENOENT && use_default && !info->self[0]) {
+    if (!f && errno == ENOENT && allow_create && use_default && !info->self[0]) {
         if (!create_relay_key(path, &created)) return false;
         f = fopen(path, "r");
     }
@@ -199,7 +223,7 @@ static bool load_relay_key(void) {
         fprintf(stderr, "relay_self does not match the key in %s (its pubkey is %s)\n", path, pk);
         return false;
     }
-    if (use_default && !info->self[0]) {
+    if (allow_create && use_default && !info->self[0]) {
         char npub[64];
         if (!ng_config_encode_npub(pk, npub)) return false;
         if (created) fprintf(stderr, "Generated relay signing key in %s (relay_self = %s)\n", path, npub);
@@ -504,6 +528,7 @@ static void *config_watch(void *arg) {
         else if (poll && tick % 10 == 5 && tls_files_changed(tls_last)) server_tls_reload(ng_cfg());
         if (tick % 10 == 7 && ban_file_changed(&ban_last) && apply_policy(&ng_cfg()->policy))
             fprintf(stderr, "bans: reloaded %s\n", ng_cfg()->policy.ban_file);
+        if (tick % 10 == 8) server_refresh_members();
         if (ng_atomic_exchange(&restart_requested, false)) restart_begin();
     }
     return NULL;
@@ -523,20 +548,10 @@ static void watch_join(void) {
 }
 
 static bool init_storage(const char *db_path) {
-    if (!crypto_init()) {
-        fprintf(stderr, "Failed to initialize crypto\n");
-        return false;
-    }
-
-    if (!load_relay_key()) {
-        crypto_deinit();
-        return false;
-    }
     storage_context_init_sqlite3(&storage_ctx);
     if (!storage_ctx.init ||
-        !storage_ctx.init(db_path ? db_path : "./nostrogotho.sqlite")) {
+        !storage_ctx.init(db_path)) {
         fprintf(stderr, "Failed to initialize SQLite storage\n");
-        crypto_deinit();
         return false;
     }
 
@@ -628,16 +643,16 @@ int main(int argc, const char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [-database path] [-port num] [-service-url url] [--debug] [--help]\n", argv[0]);
-            printf("  -database path                 SQLite database (default: ./nostrogotho.sqlite)\n");
+            printf("  -database path                 SQLite database (default: storage/<relay-self-hex>.sqlite)\n");
             printf("  -port num                      WebSocket port (default: 7447; 0 = any free port, logged)\n");
             printf("  -service-url url               Public relay URL for NIP-42/NIP-62\n");
-            printf("  --config path                  Runtime config (default: ./nostrogotho.conf, optional)\n");
+            printf("  --config path                  Runtime config (default: ./zionrelay.conf, optional)\n");
             printf("  --debug                        Print connects, disconnects and events to console\n");
             printf("  -min-pow bits                  Minimum NIP-13 difficulty\n");
             printf("  -created-at-lower-limit sec    Maximum accepted age, 0 disables\n");
             printf("  -created-at-upper-limit sec    Maximum accepted future offset, 0 disables\n");
-            printf("  --segment-export dir --shard B/S  Write virtual shard S of 2^B (author keyspace) as a\n"
-                   "                                 hash-verified NIP-666 segment, then exit\n");
+            printf("  --segment-export dir --shard B/S  Write author prefix S of 2^B as a\n"
+                   "                                 hash-verified NIP-DSHT segment, then exit\n");
             printf("  --segment-verify dir [--expect sha256]  Verify a segment (pieces, ids, signatures), then exit\n");
             printf("  --segment-import dir [--expect sha256]  Verify, then ingest a segment while serving\n");
             printf("  --backup file                  Online consistent copy of the database (also while a relay\n"
@@ -656,8 +671,26 @@ int main(int argc, const char **argv) {
         }
     }
 
+    bool use_default_database = !db_path || !*db_path;
+    bool offline_database = export_jsonl || backup_out || check_db || seg_export;
+    char self_database[sizeof storage_directory + 1 + 64 + sizeof ".sqlite"];
+    if (use_default_database && offline_database) {
+        ng_config_defaults(&cfg);
+        if (ng_config_load(&cfg, config_path, config_required, NULL) != NG_OK) {
+            fprintf(stderr, "Cannot read relay identity from %s. Supply --db.\n", config_path);
+            return 1;
+        }
+        if (!cfg.info.self[0]) {
+            if (!crypto_init()) return 1;
+            bool loaded = load_relay_key(false);
+            crypto_deinit();
+            if (!loaded) return 1;
+        }
+        snprintf(self_database, sizeof self_database, "%s/%s.sqlite", storage_directory, cfg.info.self);
+        db_path = self_database;
+    }
     if (export_jsonl) {
-        const char *db = db_path ? db_path : "./nostrogotho.sqlite", *why = "";
+        const char *db = db_path, *why = "";
         long long n = 0;
         ng_status_t st = storage_sqlite_export(db, stdout, &n, &why);
         if (fflush(stdout) != 0 && st == NG_OK) { st = NG_E_IO; why = "write error"; }
@@ -666,7 +699,7 @@ int main(int argc, const char **argv) {
         return 0;
     }
     if (backup_out || check_db) {
-        const char *db = db_path ? db_path : "./nostrogotho.sqlite", *why = "";
+        const char *db = db_path, *why = "";
         long long n = 0;
         ng_status_t st = backup_out ? storage_sqlite_backup(db, backup_out, &n, &why) : storage_sqlite_check(db, &n, &why);
         if (st != NG_OK) { fprintf(stderr, "%s failed: %s\n", backup_out ? "backup" : "check", why); return 1; }
@@ -677,12 +710,12 @@ int main(int argc, const char **argv) {
     if (seg_export) {           /* offline, read-only snapshot of the store */
         unsigned b = 0, s = 0;
         char tail;
-        if (!seg_shard || sscanf(seg_shard, "%u/%u%c", &b, &s, &tail) != 2 || b > 24 || (b < 24 && s >= (1u << b))) {
+        if (!seg_shard || sscanf(seg_shard, "%u/%u%c", &b, &s, &tail) != 2 || b > 24 || s >= (1u << b)) {
             fprintf(stderr, "--segment-export needs --shard B/S with 0 <= B <= 24 and S < 2^B\n");
             return 1;
         }
         segment_info_t si;
-        ng_status_t st = segment_export(db_path ? db_path : "./nostrogotho.sqlite", (int) b, s, seg_export, &si);
+        ng_status_t st = segment_export(db_path, (int) b, s, seg_export, &si);
         if (st != NG_OK) {
             fprintf(stderr, "segment export failed: %s\n", st == NG_E_INVALID ? "the directory already holds a segment" : ng_status_str(st));
             return 1;
@@ -708,6 +741,10 @@ int main(int argc, const char **argv) {
     over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
     if (!read_config(&cfg) || !wot_check(&cfg) || !apply_startup() || !apply_policy(&cfg.policy) || !server_tls_check(&cfg)) return 1;
     if (check_config) {                    /* the restart preflight (and ./nob upgrade) */
+        if (ng_dsht_enabled(&cfg.acquire.dsht) && cfg.info.self[0]) {
+            snprintf(self_database, sizeof self_database, "%s/%s.sqlite", storage_directory, cfg.info.self);
+            if (!dsht_layout(use_default_database ? self_database : db_path, cfg.info.self)) return 1;
+        }
         unsigned hw, hmin;
         server_handover_formats(&hw, &hmin);
         const char *t = getenv("NG_TEST_HANDOVER_READS");   /* tests: pretend to read another range, "A-B" */
@@ -717,7 +754,39 @@ int main(int argc, const char **argv) {
         printf("handover-format: writes=%u reads=%u-%u\n", hw, hmin, hw);
         return 0;
     }
-    if (!ng_config_publish(&cfg)) return 1;
+    if (!crypto_init()) {
+        fprintf(stderr, "Failed to initialize crypto\n");
+        return 1;
+    }
+    if (!load_relay_key(true)) { crypto_deinit(); return 1; }
+    if (use_default_database) {
+        struct stat sb;
+        snprintf(self_database, sizeof self_database, "%s/%s.sqlite", storage_directory, cfg.info.self);
+        db_path = self_database;
+        static const char *const legacy[] = {"./storage/zionrelay.sqlite", "./zionrelay.sqlite", "./relay.sqlite"};
+        if (stat(db_path, &sb) && errno == ENOENT) {
+            for (size_t i = 0; i < sizeof legacy / sizeof legacy[0]; i++) {
+                if (stat(legacy[i], &sb)) continue;
+                fprintf(stderr, "Found %s. Move the database and its SQLite sidecars offline to %s.\n",
+                        legacy[i], db_path);
+                crypto_deinit();
+                return 1;
+            }
+        }
+        if ((mkdir(storage_directory, 0700) && errno != EEXIST) ||
+            lstat(storage_directory, &sb) || !S_ISDIR(sb.st_mode)) {
+            fprintf(stderr, "Cannot use %s as the SQLite storage directory\n", storage_directory);
+            crypto_deinit();
+            return 1;
+        }
+    }
+    bool sharded = ng_dsht_enabled(&cfg.acquire.dsht);
+    if (sharded && !dsht_layout(db_path, cfg.info.self)) {
+        crypto_deinit();
+        return 1;
+    }
+    storage_set_shard_mode(sharded);
+    if (!ng_config_publish(&cfg)) { crypto_deinit(); return 1; }
 
     saved_argv = (const char *const *) argv;
     { ssize_t n = readlink("/proc/self/exe", exe_path, sizeof exe_path - 1);
@@ -729,7 +798,7 @@ int main(int argc, const char **argv) {
       size_t gl = sizeof gone - 1, el = strlen(exe_path);
       if (el > gl && !strcmp(exe_path + el - gl, gone)) exe_path[el - gl] = '\0'; }
     signal(SIGUSR2, sigusr2_handler);
-    status_init(db_path ? db_path : "./nostrogotho.sqlite");
+    status_init(db_path);
     server_set_ready_hook(status_ready);
 
     /* Every thread started from here on inherits SIGINT/SIGTERM blocked;
@@ -742,14 +811,21 @@ int main(int argc, const char **argv) {
     signal(SIGTERM, sigint_handler);
 
     if (!init_storage(db_path)) {
+        crypto_deinit();
         return 1;
     }
 
-    if (!ng_config_publish(&cfg)) { cleanup(); return 1; }   /* with relay_self from the key */
     relay_core_configure(&storage_ctx);
-    if (!acquire_prepare(&cfg.acquire, cfg.mirror)) { cleanup(); return 1; }
+    if (!acquire_prepare(&cfg.acquire, cfg.mirror)) {
+        status_write("failed");
+        acquire_stop();
+        cleanup();
+        return 1;
+    }
     watch_start();
     const bool result = server_run(port);
+    if (!result) status_write("failed");
+    else if (!ng_atomic_load(&restart_armed)) status_write("stopped");
     cleanup();
     if (result && ng_atomic_load(&restart_armed) && !ng_atomic_load(&terminating)) {
         /* the database is closed and no other thread runs: become the new binary */

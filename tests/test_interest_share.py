@@ -9,7 +9,7 @@ clients asking the same get it from local history (their own replay, EOSE
 no upstream subscription (the targeted interest is shared per source)."""
 import os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 from fakeup import Upstream
 
 R, P, F = Key(), Key(), Key()
@@ -23,9 +23,11 @@ cat = Relay(f"acquire = 1\nacquire_relay = {u.url}\nacquire_firehose = 0\nacquir
 t0 = time.monotonic()
 while "acquire: connected to" not in cat.logtext() and time.monotonic() - t0 < 15: time.sleep(0.05)
 w = WS(cat.port); m = w.publish(R.ev("", 3, [["p", F.pk]], now - 100)); w.close()
-t0 = time.monotonic()
-while time.monotonic() - t0 < 15 and not any(F.pk in mm[2].get("authors", []) for mm in u.reqs() if mm[1].startswith("ngt")):
-    time.sleep(0.2)
+# The bounded history request and its live successor are separate phases.
+# Take the baseline only once the followed author's live request is open.
+check("followed author: shared live subscription opened",
+      until(lambda: any(mm[1].startswith("ngt") and "until" not in mm[2] and
+                        F.pk in mm[2].get("authors", []) for mm in u.reqs())))
 
 def items(kind):
     out = []

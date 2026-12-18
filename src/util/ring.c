@@ -32,11 +32,6 @@ static void hash_parts(const void *a, size_t al, const void *b, size_t bl, const
     if (buf != stackbuf) free(buf);
 }
 
-void ring_node_token(const uint8_t database_id[32], const uint8_t node_pubkey[32], uint8_t out[32]) {
-    static const char dom[] = "nip666:node:v1";
-    hash_parts(dom, sizeof dom - 1, database_id, 32, node_pubkey, 32, NULL, 0, out);
-}
-
 void ring_tag_key(const char *name, const char *value, uint8_t out[32]) {
     static const char dom[] = "nip666:tag:v1";
     size_t nl = strlen(name);
@@ -53,6 +48,7 @@ static int cmp_pair(const void *a, const void *b) { return ring_cmp(((const pair
 bool ring_build(ring_t *r, const uint8_t (*tokens)[32], const int *owners, size_t n) {
     memset(r, 0, sizeof *r);
     if (n == 0) return true;
+    if (!tokens || !owners || n > SIZE_MAX / sizeof(pair_t)) return false;
     pair_t *p = (pair_t *) malloc(n * sizeof *p);
     r->tok = (uint8_t (*)[32]) malloc(n * 32);
     r->owner = (int *) malloc(n * sizeof(int));
@@ -84,14 +80,7 @@ size_t ring_successor(const ring_t *r, const uint8_t k[32]) {
 
 size_t ring_predecessor(const ring_t *r, size_t i) { return i == 0 ? r->n - 1 : i - 1; }
 
-uint32_t vshard_of(const uint8_t k[32], int bits) {
-    if (bits <= 0) return 0;
-    if (bits > RING_MAX_BITS) bits = RING_MAX_BITS;
-    uint32_t top = (uint32_t) k[0] << 16 | (uint32_t) k[1] << 8 | k[2];
-    return top >> (24 - bits);
-}
-
-void vshard_range(uint32_t shard, int bits, uint8_t first[32], uint8_t last[32]) {
+void ring_prefix_range(uint32_t shard, int bits, uint8_t first[32], uint8_t last[32]) {
     if (bits < 0) bits = 0;
     if (bits > RING_MAX_BITS) bits = RING_MAX_BITS;
     memset(first, 0x00, 32);
@@ -101,13 +90,6 @@ void vshard_range(uint32_t shard, int bits, uint8_t first[32], uint8_t last[32])
     uint32_t lt = top | mask;
     first[0] = (uint8_t) (top >> 16); first[1] = (uint8_t) (top >> 8); first[2] = (uint8_t) top;
     last[0] = (uint8_t) (lt >> 16); last[1] = (uint8_t) (lt >> 8); last[2] = (uint8_t) lt;
-}
-
-int vshard_owner(const ring_t *r, uint32_t shard, int bits) {
-    if (!r->n) return -1;
-    uint8_t first[32], last[32];
-    vshard_range(shard, bits, first, last);
-    return r->owner[ring_successor(r, last)];
 }
 
 bool ring_from_hex(const char *hex, uint8_t out[32]) {
@@ -132,18 +114,6 @@ bool ring_key_parse(const char *s, size_t len, uint8_t out[32]) {
         return hex_decode(hex, 32, out);
     }
     return len == 63 && ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, out);
-}
-
-void ring_public_database_id(uint8_t out[32]) {
-    static const char label[] = "nip666:database:public-v1";
-    sha256((const uint8_t *) label, sizeof label - 1, out);
-}
-
-void ring_relay_token(const uint8_t key[32], const char *url, uint8_t out[32]) {
-    static const char dom[] = "nip666:relay:v1";
-    uint8_t db[32];
-    ring_public_database_id(db);
-    hash_parts(dom, sizeof dom - 1, db, 32, key, 32, url, strlen(url), out);
 }
 
 typedef struct { int tier, demand, i; } slot_t;
@@ -173,7 +143,7 @@ int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int wa
     for (int t = 0; t < RING_TIERS && got < want; t++)
         for (size_t c = 0; c < r->n && got < want; c++) {
             int o = r->owner[(start + c) % r->n], ot = tier_of[o];
-            if (ot < 0 || ot > t) continue;
+            if (ot != t) continue;               /* inner tiers have already been exhausted */
             bool seen = false;
             for (int i = 0; i < got && !seen; i++) seen = out[i] == o;
             if (!seen) out[got++] = o;

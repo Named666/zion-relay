@@ -113,7 +113,7 @@
 #define NIP86_ROLE_ID_MAX  64
 #define NIP86_REPORTS_MAX  1000        /* newest NIP-56 reports read per call */
 #define NIP86_QUEUE_MAX    500         /* events returned per call */
-#define CONF_REASON        "nostrogotho.conf"
+#define CONF_REASON        "zionrelay.conf"
 
 /* ---- state ------------------------------------------------------------- */
 enum { L_BAN_PK, L_ALLOW_PK, L_BAN_EV, L_ALLOW_EV, L_ALLOW_KIND, L_DENY_KIND, L_BLOCK_IP,
@@ -351,9 +351,15 @@ static bool nip86_ip_blocked(const unsigned char ip[16], int len) {
     return in_set(L_BLOCK_IP, k);
 }
 
+const char *nip86_pubkey_ban_reason(const char *pk) {
+    if (rl_pubkey_banned(pk) || hex_in(L_BAN_PK, pk)) return "blocked: this pubkey is banned from this relay";
+    if (owner_has(pk)) return "blocked: this pubkey is on the owner's kind 10084 ban list";
+    return NULL;
+}
+
 static bool nip86_commit_check(const event_t *ev, char *reason, size_t rs) {
-    if (rl_pubkey_banned(ev->pubkey) || hex_in(L_BAN_PK, ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is banned from this relay"); return false; }
-    if (owner_has(ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is on the owner's kind 10084 ban list"); return false; }
+    const char *ban = nip86_pubkey_ban_reason(ev->pubkey);
+    if (ban) { snprintf(reason, rs, "%s", ban); return false; }
     if (hex_in(L_BAN_EV, ev->id)) { snprintf(reason, rs, "blocked: this event is banned from this relay"); return false; }
     return true;
 }
@@ -1000,8 +1006,8 @@ typedef void (*method_fn)(call_t *c);
 typedef struct { const char *name; method_fn fn; bool nip43; } method_t;
 static void m_supportedmethods(call_t *c);
 
-#define CONF_PK_MSG "this pubkey is banned in nostrogotho.conf (banned_pubkeys); remove it there"
-#define CONF_IP_MSG "this IP is banned in nostrogotho.conf (banned_ips / ban_file); remove it there"
+#define CONF_PK_MSG "this pubkey is banned in zionrelay.conf (banned_pubkeys); remove it there"
+#define CONF_IP_MSG "this IP is banned in zionrelay.conf (banned_ips / ban_file); remove it there"
 
 /* ban / allow pairs: "put" adds to list `on` and removes from `off` (-1 none). */
 static void hex_change(call_t *c, int on, int off, bool put, bool conf_check, const char *what) {
@@ -1242,7 +1248,7 @@ static void m_createclaim(call_t *c) {
 static void m_deleteclaim(call_t *c) {
     char *code = param_claim(c);
     if (!code) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
-    if (conf_code(code)) { free(code); send_error(c->reply, c->h, 200, NULL, "this claim is configured in nostrogotho.conf (invite_codes); remove it there", c->have_auth ? c->auth_id : NULL); return; }
+    if (conf_code(code)) { free(code); send_error(c->reply, c->h, 200, NULL, "this claim is configured in zionrelay.conf (invite_codes); remove it there", c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_NONE);
     if (j) job_op(j, list_names[L_CLAIM], code, NULL);
     free(code);

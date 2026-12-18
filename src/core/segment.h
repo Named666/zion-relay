@@ -1,4 +1,4 @@
-/* segment - NIP-666 shard snapshots as immutable, hash-verified segments
+/* segment - NIP-DSHT shard snapshots as immutable, hash-verified segments
  * (docs/ARCHITECTURE-1.md 7.5 steps 5-6 and 7.8, Phase E2).
  *
  * A segment is a directory:
@@ -9,7 +9,7 @@
  *      "bytes":n,"events":k},...]}
  *   <sha256>.piece       newline-delimited NIP-01 event JSON, <= 1 MiB,
  *                        named by its own SHA-256
- * Events are those whose author is in virtual shard S of 2^B (ring.h),
+ * Events are those whose author is in prefix range S of 2^B (ring.h),
  * in canonical order (pubkey, kind, created_at DESC, id), read in ONE
  * read transaction (a consistent snapshot at committed seq q0).
  * id_digest = SHA256 of the 32-byte ids in that order: two segments of the

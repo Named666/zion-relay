@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 #include <stdbool.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "ng_status.h"
 
 /* ============================================================================

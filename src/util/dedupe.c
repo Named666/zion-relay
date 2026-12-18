@@ -62,21 +62,22 @@ void dedupe_init(size_t cap) {
 
 static stripe_t *stripe_of(const uint8_t id[32]) { return &stripes[id[31] & (STRIPES - 1)]; }
 
-bool dedupe_claim(const char *hex) {
+int dedupe_claim_state(const char *hex) {
     uint8_t id[32];
-    if (!enabled || !parse_id(hex, id)) return true;              /* no set: DB guards still apply */
+    if (!enabled || !parse_id(hex, id)) return DEDUPE_ABSENT;
     stripe_t *s = stripe_of(id);
-    bool ok = false;
     pthread_mutex_lock(&s->mu);
     size_t i = find(s, id);
-    if (!s->slots[i].state) {
-        if (s->used + 1 < s->mask - s->mask / 8) {                 /* keep probing bounded */
-            memcpy(s->slots[i].id, id, 32); s->slots[i].state = DEDUPE_INFLIGHT; s->used++;
-        }
-        ok = true;   /* full table: let it through; batch + UNIQUE guards still apply */
+    int prior = s->slots[i].state;
+    if (prior == DEDUPE_ABSENT && s->used + 1 < s->mask - s->mask / 8) {
+        memcpy(s->slots[i].id, id, 32); s->slots[i].state = DEDUPE_INFLIGHT; s->used++;
     }
     pthread_mutex_unlock(&s->mu);
-    return ok;
+    return prior;
+}
+
+bool dedupe_claim(const char *hex) {
+    return dedupe_claim_state(hex) == DEDUPE_ABSENT;
 }
 
 void dedupe_resolve(const char *hex) {

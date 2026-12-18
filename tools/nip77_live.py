@@ -31,7 +31,7 @@ SPACE = 6.0
 class Conn:
     """just enough of ngtest.WS for neg_client.sync"""
     def __init__(self, url):
-        self.ws = connect(url,  open_timeout=15, close_timeout=3, max_size=4 << 20, user_agent_header="nostrogotho-nip77-check")
+        self.ws = connect(url,  open_timeout=15, close_timeout=3, max_size=4 << 20, user_agent_header="zionrelay-nip77-check")
         self.sent = self.got = 0
     def send_raw(self, t): self.sent += len(t); self.ws.send(t)
     def send(self, *msgs):
@@ -47,7 +47,7 @@ class Conn:
 
 def nip11(url):
     http = url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
-    rq = urllib.request.Request(http, headers={"Accept": "application/nostr+json", "User-Agent": "nostrogotho-nip77-check"})
+    rq = urllib.request.Request(http, headers={"Accept": "application/nostr+json", "User-Agent": "zionrelay-nip77-check"})
     with urllib.request.urlopen(rq, timeout=15) as r: return json.loads(r.read())
 
 def plain_req(c, flt, cap=500):

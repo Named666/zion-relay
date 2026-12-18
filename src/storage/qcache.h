@@ -35,7 +35,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "relay_body.h"
 
 typedef struct qc_entry {

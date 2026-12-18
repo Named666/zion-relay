@@ -7,8 +7,9 @@ connection; refusal of an unknown issuer (rogue CA, and the system bundle),
 of a name mismatch, and of a wss:// IP literal at startup; the insecure
 test opt-out accepts both; the per-connection TLS bytes are logged."""
 import os, re, shutil, ssl, subprocess, sys, tempfile, time
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, npub, summary, until
 from fakeup import Upstream
 
 if not shutil.which("openssl"):
@@ -39,6 +40,8 @@ small = [k.ev(f"tls {i}", 1, [], now - 1000 + i) for i in range(300)]
 big = [k.ev("B" * (60000 + i), 1, [], now - 500 + i) for i in range(5)]   # ~4 TLS records each
 events = small + big
 up = Upstream(events, tls=ctx)
+relay_key = Key()
+up.info = {"self": npub(relay_key.pk), "pubkey": k.pk}
 
 def count(relay):
     c = WS(relay.port); _, term = c.req("n", {}, verb="COUNT", timeout=10); c.close()
@@ -52,10 +55,13 @@ def converge(relay, want, secs=30):
         time.sleep(0.3)
     return n
 
-base = "acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 500\nmax_message_length = 256K\n"
+base = "acquire = 1\nacquire_firehose = 1\nacquire_fetch_misses = 0\nacquire_nip11 = 1\nacquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 500\nmax_message_length = 256K\n"
 ca = os.path.join(D, "ca.pem"); rogue = os.path.join(D, "rogue.pem")
 
 r = Relay(base + f"acquire_relays = {up.url}\nacquire_tls_ca_file = {ca}\n")
+dict_path = Path(r.dir) / "storage" / "known_participants.dict"
+check("dictionary normalizes a verified relay's self npub to lowercase hex",
+      until(lambda: dict_path.exists() and dict_path.read_text() == f"{relay_key.pk}:{up.url}\n"))
 n = converge(r, len(events))
 check("verified wss:// upstream: every event acquired", n == len(events), f"{n}/{len(events)}")
 c = WS(r.port); evs, _ = c.req("b", {"ids": [e["id"] for e in big]}, timeout=10); c.close()
@@ -76,6 +82,15 @@ n = converge(r, len(events) + 1)
 check("reconnected after the upstream dropped the connection", n == len(events) + 1 and up.conns > conns0, (n, up.conns))
 r.stop()
 check("clean shutdown (stats line)", "acquire: events=" in r.logtext())
+kept = f"{relay_key.pk}:wss://retained.example"
+with dict_path.open("a", encoding="utf-8") as append:
+    append.write(f"{kept}\n{relay_key.pk}:{up.url}\n")
+replacement = Key()
+up.info = {"self": "ff" * 32, "pubkey": replacement.pk.upper()}
+r.start()
+check("a new key for the endpoint replaces old lines without dropping other endpoints",
+      until(lambda: sorted(dict_path.read_text().splitlines()) == sorted([kept, f"{replacement.pk}:{up.url}"])))
+r.stop()
 
 def refused(conf, why, label):
     errs0 = len(up.tls_errors); conns0 = up.conns
@@ -110,7 +125,9 @@ for url in (f"wss://[::1]:{up.port}", f"wss://ip6-localhost:{up.port}"):
     r.stop()
     check(f"acquire_tls_insecure = 1 accepts {url.split('//')[1].rsplit(':', 1)[0]}", n == len(up.events)
           and "NOT verified" in r.logtext(), n)
+    check("an insecure acquisition session does not update the participant dictionary",
+          not (Path(r.dir) / "storage" / "known_participants.dict").exists())
 
-up.ls.close()
+up.stop()
 shutil.rmtree(D, ignore_errors=True)
 sys.exit(summary())

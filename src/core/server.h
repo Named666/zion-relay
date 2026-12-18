@@ -47,5 +47,7 @@ void server_tls_reload(const ng_config_t *c);
 /* Rebuild outbound acquisition sessions after an acquisition config reload.
  * Returns false if the new setup failed; the previous one is restored. */
 bool server_acquire_reload(const ng_config_t *next, const ng_config_t *previous);
+/* Reconcile discovery evidence against the current WoT and config. */
+void server_refresh_members(void);
 
 #endif /* SERVER_H_ */

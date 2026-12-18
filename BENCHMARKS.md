@@ -110,7 +110,7 @@ events, fresh DB, 3 reps. Latency = EVENT sent → OK (after COMMIT).
   writer, not the transport; synchronous=NORMAL on the writer (OK after
   COMMIT; power loss can drop the last batches). These historical results
   used NORMAL; the current default is FULL (`db_sync=normal` in
-  `nostrogotho.conf` opts into the benchmark durability mode).
+  `zionrelay.conf` opts into the benchmark durability mode).
 - Sanitizers (Nov 7): TSan and ASan builds pass test_core, test_ws, test_ws2,
   dedupe (both modes), nip13, RFC 6455 80/80, ws_split_fuzz, relay
   fanout+publish, ngload echo (512 B, 70 KB) and broadcast: 0 reports. An
@@ -218,7 +218,7 @@ the in-flight/recent set), clean under TSan and ASan.
 ## Configurable durable writer default (Nov 7, 2026, CST)
 
 The writer now defaults to `synchronous=FULL`. Set `db_sync=full` (default)
-or `db_sync=normal` in `nostrogotho.conf`, or select a file with
+or `db_sync=normal` in `zionrelay.conf`, or select a file with
 `--config path`. `NG_SYNC` no longer overrides the file. The startup connection
 also uses FULL. Publish OK remains after COMMIT and duplicate guards are unchanged.
 

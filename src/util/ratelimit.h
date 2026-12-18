@@ -9,7 +9,7 @@
  * at startup (collisions cannot be precomputed).
  *
  * Ban lists (pubkeys, IPs) are sorted arrays built once at startup from
- * nostrogotho.conf and the optional ban_file; lookups are lock-free binary
+ * zionrelay.conf and the optional ban_file; lookups are lock-free binary
  * searches. IPv6 addresses are limited per /64.
  *
  * Threading: rl_configure from one thread at a time (startup, config
@@ -73,6 +73,8 @@ bool rl_plain_allowed(const char *peer);
 bool rl_is_loopback(const char *peer);     /* 127.0.0.0/8, ::1, ::ffff:127.x */
 
 bool rl_pubkey_banned(const char *hex64);
+/* Changes when the configured or file-backed pubkey bans change. */
+uint64_t rl_pubkey_ban_generation(void);
 /* Connections keep the parsed address, not the string. rl_parse_peer of
  * "ip:port" / "[v6]:port" / bare ip -> 0 (unparsable), 4 (IPv4 in
  * out[0..4), also for ::ffff:a.b.c.d) or 16 (IPv6);

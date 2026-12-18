@@ -3,6 +3,7 @@
 #include "platform/ng_platform.h"
 #include "ng_config.h"
 #include "storage_internal.h"
+#include "storage_dsht.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +54,7 @@ void ngdb_row_event(sqlite3_stmt *stmt, event_t *ev) {
 event_t *ngdb_get_event_by_id(const char *id) {
     if (!ngdb_conn || !id) return NULL;
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT " NGDB_EVENT_COLUMNS " FROM event WHERE id = unhex(?)", -1, &stmt, NULL) != SQLITE_OK) {
+    if (ngdb_prepare("SELECT " NGDB_EVENT_COLUMNS " FROM event WHERE id = unhex(?)", -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return NULL;
     }
@@ -128,7 +129,7 @@ static void bind_hex(sqlite3_stmt *stmt, int idx, const char *hex) {
  * NULL (logged) when SQLite cannot prepare it. */
 static sqlite3_stmt *prepare_query(sq_query_t *q) {
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, q->sql, (int) q->len, &stmt, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(q->sql, (int) q->len, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         sq_free(q);
         return NULL;
@@ -410,7 +411,7 @@ static ng_status_t topk_since(const filter_t *f, size_t need, time_t *since_out)
         : "SELECT created_at FROM event WHERE pubkey = ?1 AND created_at >= ?3 AND created_at <= ?4"
           " ORDER BY created_at DESC LIMIT ?5";
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return NG_E_IO;
     }
@@ -603,7 +604,7 @@ static bool tag_overflow_present(void) {
     if (ngdb_tag_memory()) return false;                  /* no tag tables */
     sqlite3_stmt *st = NULL;
     bool yes = false;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT 1 FROM tag_overflow LIMIT 1", -1, &st, NULL) == SQLITE_OK)
+    if (ngdb_prepare("SELECT 1 FROM tag_overflow LIMIT 1", -1, &st, NULL) == SQLITE_OK)
         yes = sqlite3_step(st) == SQLITE_ROW;
     sqlite3_finalize(st);
     return yes;
@@ -804,10 +805,10 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
 static NG_THREAD_LOCAL bool rsnap_open;
 bool ngdb_read_begin(int64_t *seq) {
     *seq = 0;
-    if (!ngdb_conn || rsnap_open || !sqlite3_get_autocommit(ngdb_conn)) return false;
+    if (!ngdb_conn || rsnap_open || !sqlite3_get_autocommit(ngdb_conn) || !storage_dsht_refresh()) return false;
     if (sqlite3_exec(ngdb_conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return false;
     sqlite3_stmt *st = NULL;
-    int rc = sqlite3_prepare_v2(ngdb_conn, "SELECT max(seq) FROM event", -1, &st, NULL);
+    int rc = ngdb_prepare("SELECT max(seq) FROM event", -1, &st, NULL);
     if (rc == SQLITE_OK) {
         rc = sqlite3_step(st);                   /* the snapshot starts here */
         if (rc == SQLITE_ROW) *seq = (int64_t) sqlite3_column_int64(st, 0);
@@ -854,7 +855,7 @@ int ngdb_scan_seq(int64_t after, int max, int64_t relay_id, storage_seq_cb cb, v
         ? "SELECT " NGDB_EVENT_COLUMNS ", seq, EXISTS (SELECT 1 FROM event_source s WHERE s.event_id = e.id AND s.relay_id = ?3)"
           " FROM event e WHERE seq > ?1 ORDER BY seq LIMIT ?2"
         : "SELECT " NGDB_EVENT_COLUMNS ", seq, 0 FROM event e WHERE seq > ?1 ORDER BY seq LIMIT ?2";
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }
@@ -927,7 +928,7 @@ bool ngdb_has_id_prefix(const char *hex8) {
     sqlite3_stmt *st = NULL;
     const char *sql = top ? "SELECT 1 FROM event WHERE id >= ? LIMIT 1"
                           : "SELECT 1 FROM event WHERE id >= ? AND id < ? LIMIT 1";
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    if (ngdb_prepare(sql, -1, &st, NULL) != SQLITE_OK) return false;
     sqlite3_bind_blob(st, 1, lo, 4, SQLITE_TRANSIENT);
     if (!top) sqlite3_bind_blob(st, 2, hi, 4, SQLITE_TRANSIENT);
     bool found = sqlite3_step(st) == SQLITE_ROW;

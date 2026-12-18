@@ -149,7 +149,7 @@ the deny list, as before.
 | --- | --- | --- |
 | `api` | written by a NIP-86 method (allow lists, event and kind bans, IP blocks) | yes |
 | `file` | a pubkey line in `ban_file` (default `bans.txt`): `banpubkey` writes "npub # reason" there, `unbanpubkey` / `allowpubkey` remove it, and a hand edit is picked up within a second (docs/WOT.md 4.4) | yes |
-| `config` | `banned_pubkeys` / `banned_ips` in `nostrogotho.conf` (reason `nostrogotho.conf`) | no: edit the file |
+| `config` | `banned_pubkeys` / `banned_ips` in `zionrelay.conf` (reason `zionrelay.conf`) | no: edit the file |
 | `list` | a public `p` tag on the operator or an admin's latest kind 10084 (reason `on the owner's kind 10084 ban list`) | no: publish an updated kind 10084 |
 
 When a pubkey appears in more than one of those, it is reported once, with
@@ -157,7 +157,7 @@ the source that prevents an API removal (`config`, then `list`, then `file` / `a
 
 `listclaims` stays a string array, as the spec requires. Configured
 `invite_codes` appear in it; `deleteclaim` of one still errors and names
-`nostrogotho.conf`.
+`zionrelay.conf`.
 
 ## Kind 10084 owner ban list (haven-compatible convention, not a NIP)
 

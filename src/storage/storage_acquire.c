@@ -8,6 +8,7 @@
  * are missing (every database, acquire on or off: empty tables cost
  * nothing) and refuses a database written by a newer version. All writes
  * run on the single writer thread inside its batch transaction. */
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -107,7 +108,7 @@ static const char *const acq_schema_sql =
 static bool acq_has_col(const char *table, const char *col) {
     sqlite3_stmt *st = NULL;
     bool has = false;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", -1, &st, NULL) != SQLITE_OK) return false;
+    if (ngdb_prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", -1, &st, NULL) != SQLITE_OK) return false;
     sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 2, col, -1, SQLITE_STATIC);
     has = sqlite3_step(st) == SQLITE_ROW;
@@ -118,7 +119,7 @@ static bool acq_has_col(const char *table, const char *col) {
 bool ngdb_acq_schema(void) {
     sqlite3_stmt *st = NULL;
     int have = 0;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT v FROM meta WHERE k = 'acq_schema'", -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare("SELECT v FROM meta WHERE k = 'acq_schema'", -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return false;
     }
@@ -129,6 +130,13 @@ bool ngdb_acq_schema(void) {
                 have, ACQ_SCHEMA_VERSION);
         return false;
     }
+    /* Keep untrusted observations out of relay_source.node_key. This
+     * auxiliary cache can be recreated independently of cursor versions. */
+    if (sqlite3_exec(ngdb_conn,
+            "CREATE TABLE IF NOT EXISTS relay_identity("
+            " relay_id INTEGER PRIMARY KEY REFERENCES relay_source(relay_id) ON DELETE CASCADE,"
+            " identity BLOB, operator BLOB,"
+            " verified INTEGER NOT NULL, storage INTEGER NOT NULL)", NULL, NULL, NULL) != SQLITE_OK) return false;
     if (have == ACQ_SCHEMA_VERSION) return true;
     char *err = NULL;
     if (have == 1) {                         /* v1 -> v2: the backoff column */
@@ -228,26 +236,51 @@ bool storage_relay_url_canon(const char *in, char *out, size_t cap) {
     else if (n > 6 && prefix_ci(in, "wss://")) { sch = 6; tls = true; }
     else return false;
     const char *host = in + sch, *end = in + n;
-    const char *path = memchr(host, '/', (size_t) (end - host));
-    if (!path) path = end;
+    const char *path = host;
+    while (path < end && *path != '/' && *path != '?') path++;
     if (path == host) return false;
-    size_t hl = (size_t) (path - host);
-    /* the default port is implied */
-    if (!tls && hl > 3 && !memcmp(path - 3, ":80", 3)) hl -= 3;
-    else if (tls && hl > 4 && !memcmp(path - 4, ":443", 4)) hl -= 4;
+    const char *port = host;
+    if (*host == '[') {
+        const char *rb = memchr(host, ']', (size_t) (path - host));
+        char buf[INET6_ADDRSTRLEN];
+        struct in6_addr addr;
+        if (!rb || (size_t) (rb - host - 1) >= sizeof buf) return false;
+        memcpy(buf, host + 1, (size_t) (rb - host - 1));
+        buf[rb - host - 1] = '\0';
+        if (inet_pton(AF_INET6, buf, &addr) != 1) return false;
+        port = rb + 1;
+    } else {
+        while (port < path && *port != ':') {
+            unsigned char c = (unsigned char) *port++;
+            if (!isalnum(c) && c != '.' && c != '-' && c != '_') return false;
+        }
+        if (port == host) return false;
+    }
+    size_t hl = (size_t) (port - host);
+    char suffix[7] = "";
+    if (port < path) {
+        if (*port++ != ':') return false;
+        unsigned p = 0;
+        for (; port < path; port++) {
+            if (*port < '0' || *port > '9') return false;
+            p = 10 * p + (unsigned) (*port - '0');
+            if (p > 65535) return false;
+        }
+        if (!p) return false;
+        if (p != (tls ? 443u : 80u)) snprintf(suffix, sizeof suffix, ":%u", p);
+    }
     size_t pl = (size_t) (end - path);
-    if (pl == 1) pl = 0;                         /* "wss://h/" == "wss://h" */
-    if (sch + hl + pl + 1 > cap) return false;
+    if (pl == 1 && *path == '/') pl = 0;         /* "wss://h/" == "wss://h" */
+    bool query = pl && *path == '?';
+    if (sch + hl + strlen(suffix) + query + pl + 1 > cap) return false;
     size_t o = 0;
     memcpy(out, tls ? "wss://" : "ws://", sch); o = sch;
-    for (size_t i = 0; i < hl; i++) {
-        unsigned char ch = (unsigned char) host[i];
-        if (isspace(ch) || ch < 0x21) return false;
-        out[o++] = (char) tolower(ch);
-    }
+    for (size_t i = 0; i < hl; i++) out[o++] = (char) tolower((unsigned char) host[i]);
+    memcpy(out + o, suffix, strlen(suffix)); o += strlen(suffix);
+    if (query) out[o++] = '/';
     for (size_t i = 0; i < pl; i++) {
         unsigned char ch = (unsigned char) path[i];
-        if (isspace(ch) || ch < 0x21) return false;
+        if (ch < 0x21 || ch == 0x7f || ch == '#' || ch == '\\') return false;
         out[o++] = (char) ch;
     }
     out[o] = '\0';
@@ -436,12 +469,12 @@ ng_status_t ngdb_relay_key(int64_t relay_id, const uint8_t *key) {
 
 int ngdb_ring_members(int64_t now, int64_t stale_s, int max, storage_ring_member_t *out) {
     static const char sql[] =
-        "SELECT relay_id, node_key, CASE WHEN rtt_ms IS NOT NULL AND rtt_at >= ?2 THEN rtt_ms ELSE -1 END,"
+        "SELECT relay_id, node_key, CASE WHEN rtt_ms IS NOT NULL AND rtt_at > 0 AND rtt_at BETWEEN ?2 AND ?1 THEN rtt_ms ELSE -1 END,"
         " retry_at <= ?1, canonical_url FROM relay_source WHERE node_key IS NOT NULL"
         " ORDER BY retry_at <= ?1 DESC, relay_id LIMIT ?3";
     sqlite3_stmt *st = NULL;
     if (max <= 0) return 0;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }
@@ -471,7 +504,7 @@ int ngdb_probe_candidates(int64_t now, int64_t measured_before, int max, int64_t
         " ORDER BY rtt_at, relay_id LIMIT ?3";
     sqlite3_stmt *st = NULL;
     if (max <= 0) return 0;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }

@@ -356,7 +356,10 @@ static void *query_thread(void *arg) {
     int idx = (int) (intptr_t) arg;
     bool heavy = idx >= qpool.threads;
 #ifdef __linux__
-    char name[16]; snprintf(name, sizeof(name), heavy ? "ng-qheavy-%d" : "ng-query-%d", heavy ? idx - qpool.threads : idx);
+    /* Each pool has at most NG_MAX_QUERY_THREADS entries. Keep its index
+     * within the five digits available in a Linux thread name. */
+    unsigned short slot = (unsigned short) (heavy ? idx - qpool.threads : idx);
+    char name[16]; snprintf(name, sizeof(name), heavy ? "ng-qheavy-%hu" : "ng-query-%hu", slot);
     pthread_setname_np(pthread_self(), name);
     if (heavy) (void) setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), QUERY_HEAVY_NICE);   /* this thread only */
 #endif

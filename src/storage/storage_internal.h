@@ -24,6 +24,9 @@
 
 /* This thread's SQLite connection (NULL until init / thread_open). */
 extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
+int ngdb_prepare(const char *sql, int length, sqlite3_stmt **statement, const char **tail);
+bool ngdb_shard_index_start(void);
+void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind);
 
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */

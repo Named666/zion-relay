@@ -1,7 +1,7 @@
 #ifndef NIP17_H_
 #define NIP17_H_
 #include <stdbool.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 /* DMs only to the conversation's authenticated participants (kind 4: author
  * and "p" users; wraps: "p" users only). XΞS t93u. */
 bool nip17_can_deliver(const event_t *event, const char *authenticated_pubkey);

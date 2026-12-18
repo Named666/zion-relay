@@ -1,6 +1,6 @@
-# nostrogotho
+# zionrelay
 
-`nostrogotho` is a C99 Nostr relay with SQLite persistence. It uses its own
+`zionrelay` is a C99 Nostr relay with SQLite persistence. It uses its own
 in-tree multithreaded WebSocket server, ngws (`src/net/ngws`, pure C on vendored
 uSockets, epoll, TLS 1.2 on vendored BearSSL; nginx is optional), and bundled libsecp256k1 for
 Schnorr signature verification. The build targets Linux with GCC. See
@@ -9,14 +9,14 @@ Schnorr signature verification. The build targets Linux with GCC. See
 ## Repository Structure
 
 ```
-nostrogotho/
+zionrelay/
 ├── nob.c, nob.h, src_build/   Build driver (nob): nob_linux.c builds the relay,
 │                              nob_win.c builds only the portable TLS library
-├── nostrogotho.conf           Example runtime config (every key, commented)
+├── zionrelay.conf           Example runtime config (every key, commented)
 ├── src/                       First-party C (gnu99), one directory per layer:
 │   ├── util/                  data model, JSON, crypto, config, platform adapters
 │   ├── net/                   WebSocket server ngws (on uSockets), RFC 6455, TLS client
-│   ├── storage/               SQLite schema, the single writer path, query compiler,
+│   ├── storage/               SQLite schema, shard placement, query compiler,
 │   │                          k-way merge reader, memidx tag index, FTS5 search
 │   ├── core/                  NIP-01 state machine, workers, writer, I/O backend,
 │   │                          acquisition, projections, segments, main
@@ -32,11 +32,11 @@ nostrogotho/
 
 ```sh
 cc -o nob nob.c && ./nob            # build/main (+ ngload, ngws_bench_server)
-./build/main --port 7447 --db ./nostrogotho.sqlite --config ./nostrogotho.conf
+./build/main --port 7447 --config ./zionrelay.conf
 ```
 
 **Default listener:** `0.0.0.0:7447` (`--port 0` binds any free port and logs it).
-**Default database:** `./nostrogotho.sqlite`
+**Default database:** `./storage/<relay-self-hex>.sqlite`
 
 The relay serves `wss://` itself when `tls_cert_file` and `tls_key_file` are
 set (TLS 1.2 on the vendored BearSSL, one port), or sits
@@ -53,7 +53,7 @@ for TLS, systemd, nginx, backup, reload and upgrades, and
 
 | Option | Environment Variable | Default | Description |
 |--------|---------------------|---------|-------------|
-| `-database PATH`, `--db PATH` | `DATABASE_URL` | `./nostrogotho.sqlite` | SQLite database path or URI. |
+| `-database PATH`, `--db PATH` | `DATABASE_URL` | `./storage/<relay-self-hex>.sqlite` | SQLite database path or URI. |
 | `-port PORT`, `--port PORT` | None | `7447` | Listener TCP port. |
 | `-service-url URL` | `SERVICE_URL` | Empty | Public URL used by NIP-42 and NIP-62. |
 | `-min-pow BITS` | `MIN_POW_DIFFICULTY` | `0` | Required NIP-13 difficulty; `0` disables it. |
@@ -61,7 +61,7 @@ for TLS, systemd, nginx, backup, reload and upgrades, and
 | `-created-at-upper-limit SECONDS` | `CREATED_AT_UPPER_LIMIT` | `900` | Maximum allowed future timestamp; `0` disables it. |
 
 Run `./build/main --help` for every option. Everything else (limits, threads,
-NIP switches, tag index, search, sync) is a key in `nostrogotho.conf`, read at
+NIP switches, tag index, search, sync) is a key in `zionrelay.conf`, read at
 start and hot-reloaded when `config_reload = 1`; unknown keys fail at startup.
 
 ## NIP Support Status
@@ -85,16 +85,22 @@ NIP-26 delegation is not supported (deprecated).
 
 ## Limits And Operations
 
-Defaults (all configurable in `nostrogotho.conf`): 5 MiB WebSocket message,
+Defaults (all configurable in `zionrelay.conf`): 5 MiB WebSocket message,
 512 KiB event, 256 KiB content, 5000 tags, 200 subscriptions per connection,
 20 filters per REQ, 500 events per filter (`max_limit` / `default_limit`).
-Storage is one SQLite database in WAL mode with one writer thread
-(`synchronous=FULL` by default; OK is sent only after the commit) and one
-read connection per worker thread.
+Standalone SQLite uses WAL. [Chord storage](docs/DSHT-STORAGE.md) uses a
+writer per resident owner and rollback journals for transactions across
+attached files. The self shard also stores shared query and policy indexes.
+With `dsht_replicas = 3` a node holds its self shard and up to three
+predecessor shards (four resident SQLite files total). The shipped config
+requires four writers before listening. Trusted WSS neighbors can fill
+local slots without supporting remote storage transfers. A durable EVENT receives OK
+after its local shard or handoff transaction commits. Remote delivery is
+asynchronous.
 
 The relay supports the client messages `EVENT`, `REQ`, `COUNT`, `CLOSE`, and
 `AUTH` (NIP-42 on by default, challenge sent when needed; `nip42 = 2` also sends it on connect, `nip42 = 0` turns it off). Filters support ids, authors, kinds, tags, since/until, limit and NIP-50
-search (SQLite FTS5, eventually consistent: the index is fed after OK; see nostrogotho.conf `search`); stored events are delivered newest first before EOSE.
+search (SQLite FTS5, eventually consistent: the index is fed after OK; see zionrelay.conf `search`); stored events are delivered newest first before EOSE.
 
 ## Protocol Modules
 
@@ -142,6 +148,7 @@ Chord-DSHT proposal. The Markdown sources:
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
+| [docs/CHORD-WORKING-SPEC.md](docs/CHORD-WORKING-SPEC.md) | Current behavior, validation results and open pilot gates. |
 | [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Federation profile (Phase E, proposed), routing walkthrough, placement vectors and pilot gates; the as-built acquisition ring (t98u). |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
 | [docs/WOT.md](docs/WOT.md), [docs/RELEASE-NOTES-trust.md](docs/RELEASE-NOTES-trust.md) | Web of trust, DMs, acquisition: the rules and the decisions. |
@@ -180,7 +187,7 @@ from `thirdparty/`; nothing is linked from the system besides libc/pthread.
 ### Database durability
 
 The writer defaults to SQLite `synchronous=FULL`; successful publish OKs are
-sent only after commit. Runtime settings are read from `./nostrogotho.conf`
+sent only after commit. Runtime settings are read from `./zionrelay.conf`
 (if present), or `--config path` (required when explicitly selected):
 
 ```ini

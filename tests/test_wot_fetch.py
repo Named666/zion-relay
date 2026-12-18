@@ -14,7 +14,7 @@ B    an upstream that CLOSEs any REQ naming kind 4 with auth-required: never
 """
 import base64, hashlib, json, os, socket, struct, sqlite3, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, Relay, check, npub, summary, until
+from ngtest import Key, Relay, WS, check, npub, summary, until
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -151,6 +151,30 @@ check("A.2 no REQ ever names the stranger", all(Z.pk not in json.dumps(fs) for t
 check("A.2 the log says trust first", "trust first" in r.logtext())
 r.stop()
 
+# A replacement can change the entire interest set without changing its size.
+# Limit regular acquisition to kind 1 so it cannot mask missing-list requests.
+old_owner = O.ev("", 3, [["p", A.pk]], now - 30 * 86400)
+V = MiniRelay([na, nx, old_owner])
+targeted = (base.replace(U.url, V.url) + 'acquire_filter = {"kinds":[1]}\n'
+            'acquire_interest_refresh_secs = 3600\n')
+r = Relay(targeted)
+w = WS(r.port)
+check("A.2 cold start fetches a list outside the filter and history window", has(r, old_owner["id"], 10))
+check("A.2 initial follow's note is acquired", has(r, na["id"], 15))
+w.publish(O.ev("", 3, [["p", X.pk]], now - 500))
+check("A.2 swapping one follow for another refreshes acquisition immediately", has(r, nx["id"], 15))
+
+missing = ["%064x" % i for i in range(1, 261)]
+def requested_lists():
+    return {a for _, _, fs in V.req_log() for f in fs if 3 in f.get("kinds", []) for a in f.get("authors", [])}
+def ask_missing(t):
+    return w.publish(O.ev("", 3, [["p", pk] for pk in missing], t))
+ask_missing(now - 400)
+check("A.2 the first batch requests missing follow lists", until(lambda: len(requested_lists().intersection(missing)) >= 256, 12))
+ask_missing(now - 300)
+check("A.2 missing lists beyond the first 256 get a turn", until(lambda: set(missing) <= requested_lists(), 12))
+w.close(); r.stop()
+
 # ---- A.3 firehose with the web of trust -------------------------------------
 U.reqs.clear()
 r = Relay(base + "acquire_firehose = 1\n")
@@ -173,4 +197,4 @@ check("B no REQ names kind 4", all(all(4 not in f.get("kinds", []) for f in fs) 
 check("B the warning is logged", "DM kind(s) (4, 1059, 21059) left out" in r.logtext(), r.logtext()[-400:])
 check("B the DM is not stored", not stored(r, dm["id"]))
 r.stop()
-summary()
+sys.exit(summary())

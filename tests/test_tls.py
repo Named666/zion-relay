@@ -44,7 +44,7 @@ for kind, au in (("ec", "ECDSA"), ("rsa", "RSA")):
     b = https_get(r.port, D, headers=b"Accept: application/nostr+json\r\n")
     check(f"{kind}: https:// NIP-11", b.startswith(b"HTTP/1.1 200") and b"supported_nips" in b, b[:60])
     b = https_get(r.port, D, "/metrics")
-    check(f"{kind}: https:// /metrics", b.startswith(b"HTTP/1.1 200") and b"nostrogotho_connections" in b, b[:60])
+    check(f"{kind}: https:// /metrics", b.startswith(b"HTTP/1.1 200") and b"zionrelay_connections" in b, b[:60])
     if kind == "rsa": r.stop(); continue
 
     # records split across reads, handshake included

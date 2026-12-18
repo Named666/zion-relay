@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sqlite3.h>
 
 #include "json_lite.h"
@@ -32,7 +33,7 @@
 #include "storage_internal.h"
 #include "hex.h"
 
-#define PJ_VERSION 1
+#define PJ_VERSION 2
 #define PJ_KINDS "1, 3, 6, 7, 16, 10002"
 #define PJ_MAX_RELAYS_PER_LIST 32       /* NIP-65 / kind-3 hint rows taken per event */
 
@@ -59,10 +60,10 @@ static const char pj_schema_sql[] =
     "CREATE INDEX IF NOT EXISTS author_relay_relay ON author_relay(relay_id, direction);";
 
 static const char pj_triggers_sql[] =
-    "CREATE TRIGGER IF NOT EXISTS pj_event_ins AFTER INSERT ON event WHEN NEW.kind IN (" PJ_KINDS ") BEGIN"
+    "CREATE TRIGGER IF NOT EXISTS pj_event_ins AFTER INSERT ON main.event WHEN NEW.kind IN (" PJ_KINDS ") BEGIN"
     "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (NEW.id, 1, CAST(strftime('%s','now') AS INTEGER));"
     " END;"
-    "CREATE TRIGGER IF NOT EXISTS pj_event_del AFTER DELETE ON event WHEN OLD.kind IN (" PJ_KINDS ") BEGIN"
+    "CREATE TRIGGER IF NOT EXISTS pj_event_del AFTER DELETE ON main.event WHEN OLD.kind IN (" PJ_KINDS ") BEGIN"
     "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (OLD.id, 2, CAST(strftime('%s','now') AS INTEGER));"
     " END;";
 
@@ -99,7 +100,7 @@ static bool exec_tx(const char *a, const char *b, const char *c) {
 static int scalar_int(const char *sql, int dflt) {
     sqlite3_stmt *st = NULL;
     int v = dflt;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+    if (ngdb_prepare(sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
         v = sqlite3_column_int(st, 0);
     sqlite3_finalize(st);
     return v;
@@ -113,6 +114,14 @@ bool ngdb_proj_schema(bool enabled) {
     if (have_trig && ver == PJ_VERSION) return true;
     char vsql[96];
     snprintf(vsql, sizeof vsql, "INSERT OR REPLACE INTO meta (k, v) VALUES ('proj_version', '%d');", PJ_VERSION);
+    if (have_trig && ver == 1) {
+        /* v1 treated unknown direction markers as both. Replay just the
+         * relay lists, leaving the other projections and checkpoint intact. */
+        return exec_tx("DELETE FROM author_relay WHERE evidence_kind = 1;"
+                       "INSERT INTO projection_outbox (event_id, operation, committed_at)"
+                       " SELECT id, 1, unixepoch() FROM event WHERE kind = 10002 ORDER BY seq;",
+                       NULL, vsql);
+    }
     fprintf(stderr, "storage: (re)building the social projections from the stored events...\n");
     return exec_tx(pj_rebuild_sql, pj_triggers_sql, vsql);
 }
@@ -138,13 +147,12 @@ static bool step_ok(sqlite3_stmt *st) {
     return false;
 }
 
-static bool relay_id_of(jstr_t urltok, int64_t now, int64_t *rid) {
-    char raw[256], canon[256];
-    size_t n = sizeof(raw) - 1;
-    if (urltok.len >= sizeof(raw) || !jl_unescape(urltok, raw, &n)) return false;
+static bool relay_url(jstr_t urltok, char canon[256]) {
+    char raw[257];  /* up to 255 URL bytes plus JSON quotes */
+    size_t n;
+    if (urltok.len > sizeof raw || !jl_unescape(urltok, raw, &n) || memchr(raw, '\0', n)) return false;
     raw[n] = '\0';
-    if (!storage_relay_url_canon(raw, canon, sizeof canon)) return false;
-    return ngdb_relay_source_ensure(canon, now, rid) == NG_OK;
+    return storage_relay_url_canon(raw, canon, 256);
 }
 
 static bool ar_add(const uint8_t pk[32], int64_t rid, int dir, int evk, const uint8_t eid[32], int64_t at) {
@@ -177,19 +185,39 @@ static bool by_pubkey(int ps, const uint8_t pk[32], int evk) {
     return step_ok(st);
 }
 
+/* Only an omitted marker denotes both directions. Use the same parser
+ * for discovery and for routing against the current signed event. */
+static int nip65_entry(jstr_t tag, char url[256]) {
+    jstr_t el[4];
+    int k = tag_elems(tag, el);
+    if (k < 2 || !jl_tok_eq(el[0], "r") || !relay_url(el[1], url)) return 0;
+    if (k == 2) return DIR_BOTH;
+    if (jl_tok_eq(el[2], "write")) return DIR_WRITE;
+    if (jl_tok_eq(el[2], "read")) return DIR_READ;
+    return 0;
+}
+
 static bool apply_nip65(const uint8_t pk[32], const uint8_t eid[32], int64_t at, jstr_t tags) {
     if (!by_pubkey(PS_PJ_AR_CLEAR, pk, EV_NIP65)) return false;
-    jstr_t tag, el[4];
-    int taken = 0;
-    for (size_t o = 0; taken < PJ_MAX_RELAYS_PER_LIST && (o = jl_next(tags, o, NULL, &tag)) != 0; ) {
-        int k = tag_elems(tag, el);
-        if (k < 2 || !jl_tok_eq(el[0], "r")) continue;
-        int dir = DIR_BOTH;
-        if (k >= 3) { if (jl_tok_eq(el[2], "read")) dir = DIR_READ; else if (jl_tok_eq(el[2], "write")) dir = DIR_WRITE; }
+    struct { char url[256]; int dir; } rows[PJ_MAX_RELAYS_PER_LIST];
+    int n = 0;
+    jstr_t tag;
+    for (size_t o = 0; (o = jl_next(tags, o, NULL, &tag)) != 0; ) {
+        char url[256];
+        int dir = nip65_entry(tag, url);
+        if (!dir) continue;
+        int i = 0;
+        while (i < n && strcmp(rows[i].url, url)) i++;
+        if (i < n) rows[i].dir |= dir;
+        else if (n < PJ_MAX_RELAYS_PER_LIST) {
+            memcpy(rows[n].url, url, strlen(url) + 1);
+            rows[n++].dir = dir;
+        }
+    }
+    for (int i = 0; i < n; i++) {
         int64_t rid;
-        if (!relay_id_of(el[1], at, &rid)) continue;          /* not a ws(s):// URL: ignored */
-        if (!ar_add(pk, rid, dir, EV_NIP65, eid, at)) return false;
-        taken++;
+        if (ngdb_relay_source_ensure(rows[i].url, at, &rid) != NG_OK ||
+            !ar_add(pk, rid, rows[i].dir, EV_NIP65, eid, at)) return false;
     }
     return true;
 }
@@ -211,8 +239,10 @@ static bool apply_follows(const uint8_t pk[32], const uint8_t eid[32], int64_t a
         n++;
         /* legacy relay hint: where the followed author may be read */
         int64_t rid;
-        if (k >= 3 && el[2].len > 2 && hints < PJ_MAX_RELAYS_PER_LIST && relay_id_of(el[2], at, &rid)) {
-            if (!ar_add(f, rid, DIR_WRITE, EV_KIND3, eid, at)) return false;
+        char url[256];
+        if (k >= 3 && el[2].len > 2 && hints < PJ_MAX_RELAYS_PER_LIST && relay_url(el[2], url)) {
+            if (ngdb_relay_source_ensure(url, at, &rid) != NG_OK ||
+                !ar_add(f, rid, DIR_WRITE, EV_KIND3, eid, at)) return false;
             hints++;
         }
     }
@@ -339,12 +369,10 @@ ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_
 /* ---------------------------------------------------------- interest --- */
 /* Authors of interest: the roots and whom they follow (follow_edge), at
  * most max_authors, ordered by pubkey (stable lists, stable fingerprints).
- * Each goes to the sessions whose relay the author writes to by NIP-65,
- * kind-3 hint or observation; an author with no known relay among them
- * goes to sessions [0, n_all) (the configured upstreams: it may be
- * anywhere we can reach; hinted sessions after them only get the authors
- * that name them). lists[i] is a malloc'd comma-separated run of quoted
- * hex pubkeys (or NULL), counts[i] its length. */
+ * Only the signed NIP-65 outboxes count as placements before ring lookup.
+ * A kind-3 hint or previous observation is a last-resort lead when neither
+ * a list nor a usable ring is available. lists[i] is a malloc'd comma-
+ * separated run of quoted hex pubkeys (or NULL), counts[i] its length. */
 #define INTEREST_ROOTS \
     "WITH r(pk, o) AS (SELECT unhex(trim(value)), min(key) FROM json_each('[\"' || replace(?1, ',', '\",\"') || '\"]')" \
     "                  WHERE length(trim(value)) = 64 GROUP BY 1),"
@@ -370,48 +398,126 @@ static bool sb_add(sbuf_t *s, const char *hex) {
     return true;
 }
 
+/* Match the stored winner directly. A projection can lag a replacement,
+ * vanish or delete, and a valid empty list has no author_relay rows.
+ * Use event_expiry even before the next NIP-40 sweep. Sort only the
+ * author's key and event rowid, never whole tag lists for a large WoT. */
 #define INTEREST_SELECT \
-        " SELECT lower(hex(i.pk))," \
-        "  (SELECT group_concat(DISTINCT ar.relay_id) FROM author_relay ar WHERE ar.pubkey = i.pk AND ar.direction IN (2, 3))" \
-        " FROM i ORDER BY i.o"
+        " SELECT i.pk, (SELECT CASE WHEN x.at IS NULL OR x.at > unixepoch() THEN e.seq END" \
+        "  FROM event e LEFT JOIN event_expiry x ON x.seq = e.seq WHERE e.pubkey = i.pk AND e.kind = 10002" \
+        "  ORDER BY e.created_at DESC, e.id LIMIT 1) FROM i ORDER BY i.o"
+
+void storage_nip65_writers(const uint8_t author[32], const char *const *urls, size_t n, bool *matches) {
+    sqlite3_stmt *st = NULL;
+    if (ngdb_prepare("SELECT e.tags, x.at FROM event e LEFT JOIN event_expiry x ON x.seq=e.seq"
+                     " WHERE e.pubkey=?1 AND e.kind=10002 ORDER BY e.created_at DESC,e.id LIMIT 1",
+                     -1, &st, NULL) != SQLITE_OK) return;
+    sqlite3_bind_blob(st, 1, author, 32, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW &&
+        (sqlite3_column_type(st, 1) == SQLITE_NULL || sqlite3_column_int64(st, 1) > (int64_t) time(NULL))) {
+        const char *tags = (const char *) sqlite3_column_text(st, 0);
+        jstr_t list = jl_str_n(tags, (size_t) sqlite3_column_bytes(st, 0)), tag;
+        for (size_t off = 0; tags && (off = jl_next(list, off, NULL, &tag)) != 0; ) {
+            char url[256];
+            if (!(nip65_entry(tag, url) & DIR_WRITE)) continue;
+            for (size_t i = 0; i < n; i++) if (!strcmp(urls[i], url)) matches[i] = true;
+        }
+    }
+    sqlite3_finalize(st);
+}
+
+static bool session_urls(const int64_t *ids, int n, char (*urls)[256]) {
+    sqlite3_stmt *st = NULL;
+    if (ngdb_prepare("SELECT canonical_url FROM relay_source WHERE relay_id = ?",
+                           -1, &st, NULL) != SQLITE_OK) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < n; i++) {
+        sqlite3_bind_int64(st, 1, ids[i]);
+        int rc = sqlite3_step(st);
+        const char *url = rc == SQLITE_ROW ? (const char *) sqlite3_column_text(st, 0) : NULL;
+        ok = url && strlen(url) < sizeof urls[i];
+        if (ok) memcpy(urls[i], url, strlen(url) + 1);
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
 ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           storage_place_fn place, void *place_arg, char **lists, int *counts) {
     static const char sql_expand[] = INTEREST_CTE INTEREST_SELECT;
     static const char sql_exact[] = INTEREST_EXACT INTEREST_SELECT;
-    const char *sql = expand ? sql_expand : sql_exact;
+    static const char hints_sql[] =
+        "SELECT ar.relay_id FROM author_relay ar WHERE ar.pubkey = ? AND ar.direction IN (2, 3) AND ar.evidence_kind <> 1"
+        " AND (ar.expires_at IS NULL OR ar.expires_at > unixepoch())"
+        " AND (ar.evidence_kind <> 2 OR EXISTS (SELECT 1 FROM event h WHERE h.id = ar.evidence_event_id"
+        "  AND NOT EXISTS (SELECT 1 FROM event_expiry x WHERE x.seq = h.seq AND x.at <= unixepoch())))";
     sbuf_t sb[NG_ACQ_MAX_RELAYS];
+    char urls[NG_ACQ_MAX_RELAYS][256];
     if (n_rel < 0 || n_rel > NG_ACQ_MAX_RELAYS) return NG_E_INVALID;
+    if (!session_urls(relay_ids, n_rel, urls)) return NG_E_IO;
     memset(sb, 0, sizeof(sb));
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    ng_status_t status = NG_E_IO;
+    sqlite3_stmt *st = NULL, *winner = NULL, *hints = NULL;
+    if (ngdb_prepare(expand ? sql_expand : sql_exact, -1, &st, NULL) != SQLITE_OK ||
+        ngdb_prepare("SELECT tags FROM event WHERE seq = ?", -1, &winner, NULL) != SQLITE_OK ||
+        ngdb_prepare(hints_sql, -1, &hints, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
-        return NG_E_IO;
+        goto done;
     }
     sqlite3_bind_text(st, 1, roots_csv, -1, SQLITE_STATIC);
     sqlite3_bind_int(st, 2, max_authors);
     int rc;
-    bool ok = true;
-    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
-        const char *hex = (const char *) sqlite3_column_text(st, 0);
-        const char *rel = (const char *) sqlite3_column_text(st, 1);
-        if (!hex || strlen(hex) != 64) continue;
-        bool placed = false, got[NG_ACQ_MAX_RELAYS] = { false };
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const uint8_t *pk = sqlite3_column_blob(st, 0);
+        if (!pk || sqlite3_column_bytes(st, 0) != 32) continue;
+        char hex[65];
+        hex_encode(pk, 32, hex);
+        bool known = sqlite3_column_type(st, 1) != SQLITE_NULL;
+        bool has_write = false, got[NG_ACQ_MAX_RELAYS] = { false };
         int n_got = 0;
-        for (const char *p = rel; p && *p; ) {
-            long long id = 0;
-            while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
-            for (int i = 0; i < n_rel; i++)
-                if (relay_ids[i] == id && !got[i]) { ok = ok && sb_add(&sb[i], hex); placed = got[i] = true; n_got++; }
-            if (*p == ',') p++; else break;
+        if (known) {
+            sqlite3_bind_int64(winner, 1, sqlite3_column_int64(st, 1));
+            if (sqlite3_step(winner) != SQLITE_ROW) goto done;
+            const char *tags = (const char *) sqlite3_column_text(winner, 0);
+            if (!tags) goto done;
+            jstr_t list = jl_str_n(tags, (size_t) sqlite3_column_bytes(winner, 0)), tag;
+            for (size_t o = 0; (o = jl_next(list, o, NULL, &tag)) != 0; ) {
+                char url[256];
+                if (!(nip65_entry(tag, url) & DIR_WRITE)) continue;
+                has_write = true;
+                for (int i = 0; i < n_rel; i++)
+                    if (!got[i] && !strcmp(urls[i], url)) { got[i] = true; n_got++; }
+            }
+            sqlite3_reset(winner);
         }
-        uint8_t pk[32];
-        int pl[NG_ACQ_MAX_RELAYS], np = place && hex_decode(hex, 32, pk) ? place(pk, place_arg, got, n_got, pl, n_rel) : 0;
-        for (int k = 0; k < np; k++)              /* the ring tops his NIP-65 relays up to R (XΞS t98u, t99u) */
-            if (pl[k] >= 0 && pl[k] < n_rel && !got[pl[k]]) { ok = ok && sb_add(&sb[pl[k]], hex); placed = got[pl[k]] = true; }
-        if (!placed) for (int i = 0; i < n_all && i < n_rel; i++) ok = ok && sb_add(&sb[i], hex);
+        int pl[NG_ACQ_MAX_RELAYS], np = place ? place(pk, place_arg, got, n_got, pl, n_rel) : 0;
+        for (int k = 0; k < np; k++)
+            if (pl[k] >= 0 && pl[k] < n_rel && !got[pl[k]]) { got[pl[k]] = true; n_got++; }
+        if (!n_got && !known) {
+            sqlite3_bind_blob(hints, 1, pk, 32, SQLITE_TRANSIENT);
+            while ((rc = sqlite3_step(hints)) == SQLITE_ROW) {
+                int64_t id = sqlite3_column_int64(hints, 0);
+                for (int i = 0; i < n_rel; i++)
+                    if (relay_ids[i] == id && !got[i]) { got[i] = true; n_got++; }
+            }
+            if (rc != SQLITE_DONE) goto done;
+            sqlite3_reset(hints);
+        }
+        /* No list or its outboxes are unreachable: configured public sources
+         * remain a fallback. An explicit empty/read-only list is different. */
+        bool fallback = !n_got && (!known || has_write);
+        for (int i = 0; i < n_rel; i++) {
+            if (!got[i] && !(fallback && i < n_all)) continue;
+            if (!sb_add(&sb[i], hex)) { status = NG_E_NOMEM; goto done; }
+        }
     }
+    if (rc == SQLITE_DONE) status = NG_OK;
+done:
     sqlite3_finalize(st);
-    if (!ok) { for (int i = 0; i < n_rel; i++) free(sb[i].b); return NG_E_NOMEM; }
+    sqlite3_finalize(winner);
+    sqlite3_finalize(hints);
+    if (status != NG_OK) { for (int i = 0; i < n_rel; i++) free(sb[i].b); return status; }
     for (int i = 0; i < n_rel; i++) { lists[i] = sb[i].b; counts[i] = sb[i].count; }
     return NG_OK;
 }
@@ -424,12 +530,17 @@ ng_status_t ngdb_interest(const char *roots_csv, bool expand, int max_authors, c
  * session, and not backing off (relay_source.retry_at <= now: after a
  * failure 2^failures minutes, at most 24 h; reset by a connection). Returns the
  * number written to ids/urls/authors (at most max), -1 on error. */
+#define ACTIVE_OUTBOX(now) \
+        " JOIN event e ON e.id = ar.evidence_event_id AND e.pubkey = ar.pubkey AND e.kind = 10002" \
+        " WHERE ar.direction IN (2, 3) AND ar.evidence_kind = 1" \
+        " AND NOT EXISTS (SELECT 1 FROM event_expiry x WHERE x.seq = e.seq AND x.at <= " now ")" \
+        " AND rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= " now \
+        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id"
 #define HINTED_SELECT \
         " SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n" \
-        " FROM i JOIN author_relay ar ON ar.pubkey = i.pk AND ar.direction IN (2, 3) AND ar.evidence_kind = 1" \
+        " FROM i JOIN author_relay ar ON ar.pubkey = i.pk" \
         " JOIN relay_source rs ON rs.relay_id = ar.relay_id" \
-        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?3" \
-        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id"
+        ACTIVE_OUTBOX("?3")
 int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors) {
     static const char sql_expand[] = INTEREST_CTE HINTED_SELECT;
@@ -438,13 +549,11 @@ int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now
     static const char discovered_sql[] =
         "SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
         " FROM author_relay ar JOIN relay_source rs ON rs.relay_id = ar.relay_id"
-        " WHERE ar.direction IN (2, 3) AND ar.evidence_kind = 1"
-        " AND rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?1"
-        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
+        ACTIVE_OUTBOX("?1");
     sqlite3_stmt *st = NULL;
     if (max <= 0) return 0;
     bool all = !roots_csv || !*roots_csv;
-    if (sqlite3_prepare_v2(ngdb_conn, all ? discovered_sql : sql, -1, &st, NULL) != SQLITE_OK) {
+    if (ngdb_prepare(all ? discovered_sql : sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }
@@ -467,5 +576,5 @@ int ngdb_hinted(const char *roots_csv, bool expand, int max_authors, int64_t now
         n++;
     }
     sqlite3_finalize(st);
-    return n;
+    return n == max || rc == SQLITE_DONE ? n : -1;
 }

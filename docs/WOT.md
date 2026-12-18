@@ -212,7 +212,7 @@ NIP-11: `limitation.restricted_writes` is true while `wot = on`.
 The `wot` keys take effect at the next start (a reload says so); a change to
 `nip86_admins` rebuilds live. `wot = on` (the default) without an owner refuses to start, and
 `--check-config` refuses it too:
-`nostrogotho.conf: the web of trust (wot = on, the default) needs the
+`zionrelay.conf: the web of trust (wot = on, the default) needs the
 owner's key: set owner = <npub> or wot = off`
 
 ## 6. Reason texts
@@ -224,7 +224,7 @@ owner's key: set owner = <npub> or wot = off`
 
 ## 7. Migration
 
-| haven | wot-relay | nostrogotho |
+| haven | wot-relay | zion |
 |---|---|---|
 | `OWNER_NPUB` | `RELAY_PUBKEY` | `owner` |
 | `WOT_DEPTH` 1 / 2 / 3 | (fixed 2) | `wot_depth` 0 / 1 / 2 (haven counts the owner as hop 1; we go up to 1000) |
@@ -261,7 +261,7 @@ References read at these commits:
 - khatru 9f99b98 has no built-in WoT either. It offers policy hooks
   (policies/*.go) that wot-relay and haven build on.
 
-| aspect | wot-relay 8d86e3e | haven 59ded4d | nostrogotho trust1 |
+| aspect | wot-relay 8d86e3e | haven 59ded4d | zion trust1 |
 |---|---|---|---|
 | root(s) | RELAY_PUBKEY, one key (main.go:407) | OWNER_NPUB plus the whitelist file; their connections are merged (config.go:87,145; docs/wot.md) | owner (= relay_pubkey) plus nip86_admins |
 | hops / depth | fixed: the owner's follows and their follows (main.go:585-660) | WOT_DEPTH 0 off, 1 owner+whitelist, 2 +follows, 3 +follows' follows (simple_in_memory.go:87-124) | wot_depth 0..1000 rings (default 3), built outward, early stop |

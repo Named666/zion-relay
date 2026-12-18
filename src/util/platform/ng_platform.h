@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #if !defined(__GNUC__) && !defined(__clang__)
-#error "nostrogotho requires GCC or Clang (see PLATFORM.md)"
+#error "zion requires GCC or Clang (see PLATFORM.md)"
 #endif
 
 /* Thread-local storage (GNU __thread; C11 _Thread_local is not in C99). */

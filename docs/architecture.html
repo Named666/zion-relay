@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Architecture · nostrogotho</title>
+<title>Architecture · zionrelay</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html" aria-current="page">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<header class="sitebar"><strong>zionrelay</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html" aria-current="page">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/zionrelay">GitHub</a></header>
 <main>
 <h1>Architecture</h1>
 <p class="lede">Threads, the single writer, storage, acquisition progress, trust and restart.</p>
 <figure class="diagram"><svg viewBox="0 0 980 600" role="img" aria-labelledby="dgt">
-<title id="dgt">nostrogotho threads and data flow</title>
+<title id="dgt">zion threads and data flow</title>
 <defs>
 <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--link)"/></marker>
 <marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker>
@@ -75,7 +75,7 @@
 <li>Acquisition tables: <code>relay_source</code> (with the ring key and RTT), <code>author_relay</code>, <code>event_source</code>, <code>fetch_cursor</code>, <code>author_mark</code>, and the projection log.</li>
 <li>Projection tables: <code>follow_edge</code>, <code>event_ref</code>.</li>
 </ul>
-<p>The acquisition schema is version 6 (6 added the ring columns and dropped the unused <code>acquisition_job</code> table), with one idempotent transaction per migration step. Table by table with file:line: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 8</a>.</p>
+<p>The acquisition schema is version 6 (6 added the ring columns and dropped the unused <code>acquisition_job</code> table), with one idempotent transaction per migration step. Table by table with file:line: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 8</a>.</p>
 
 <h2 id="acq">4. Acquisition progress</h2>
 <p>For each (upstream, author), <code>author_mark</code> stores <code>t</code>, <code>lo</code>, <code>ghi</code> and <code>glo</code>:</p>
@@ -95,7 +95,7 @@
 <li>Placement: the author's NIP-65 write relays count towards R; ring successors among the sessions top up; configured relays without a key come last; with no usable member and no NIP-65 relay the old routing applies.</li>
 <li>Churn: a session whose connect failed, or a relay backing off, is skipped at the next refresh.</li>
 </ul>
-<p>Details and decisions: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>
+<p>Details and decisions: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>
 
 <h2 id="trust">5. Web of trust</h2>
 <ul>
@@ -105,7 +105,7 @@
 <li>The snapshot is an open-addressing hash table swapped under a read lock. A rebuild is triggered by a stored kind 3 / 5 / 62 from a key in the graph, at most every max(1 s, 10 x the last build time).</li>
 <li>The first build finishes before the relay serves.</li>
 </ul>
-<p>wot.c:1-44; full specification in <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+<p>wot.c:1-44; full specification in <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
 
 <h2>6. Restart handover (SIGUSR2)</h2>
 <ol>
@@ -115,10 +115,10 @@
 <li><b>exec</b> the new image in the same process, which keeps the listening and client sockets.</li>
 <li><b>Resume.</b></li>
 </ol>
-<p>A refused check leaves the relay serving. Tested by test_zdr, test_zdr_live and test_zdr_quiet. Details: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>, ARCHITECTURE.md section 5.1.</p>
+<p>A refused check leaves the relay serving. Tested by test_zdr, test_zdr_live and test_zdr_quiet. Details: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>, ARCHITECTURE.md section 5.1.</p>
 
 <h2>7. Chord-DSHT status</h2>
-<p>Built (t98u): the ring as an acquisition strategy. <code>src/util/ring.c</code> places every relay that names a NIP-11 key on the ring, measures latency rings, and answers successor-list lookups; the acquirer asks each author's responsible relays (section 4a). Segment export uses <code>vshard_range</code>; export, verify and import of author ranges work on local files. Not built: the federation profile itself (<a href="CHORD-DSHT.html">Chord-DSHT</a>, ARCHITECTURE-1.md Phase E): signed node records, peer sessions between nostrogotho instances, shard directories and replication between peers.</p>
+<p>Built (t98u): the ring as an acquisition strategy. <code>src/util/ring.c</code> places every relay that names a NIP-11 key on the ring, measures latency rings, and answers successor-list lookups; the acquirer asks each author's responsible relays (section 4a). Segment export uses <code>vshard_range</code>; export, verify and import of author ranges work on local files. Not built: the federation profile itself (<a href="CHORD-DSHT.html">Chord-DSHT</a>, ARCHITECTURE-1.md Phase E): signed node records, peer sessions between zion instances, shard directories and replication between peers.</p>
 
 <h2>8. Tests and gate</h2>
 <ul>
@@ -128,7 +128,7 @@
 <li>Interop runs use strfry and relay-tester over ws and wss.</li>
 </ul>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/zionrelay.conf">zionrelay.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>

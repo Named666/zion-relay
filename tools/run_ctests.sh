@@ -8,7 +8,8 @@ set -e
 cd "$(dirname "$0")/.."
 J=${CT_JOBS:-$(nproc)}
 F="${CT_OPT:--O1} -g -std=gnu99 -D_GNU_SOURCE -DSECP256K1_STATIC -DENABLE_MODULE_EXTRAKEYS=1 -DENABLE_MODULE_SCHNORRSIG=1 -DECMULT_WINDOW_SIZE=15 -DCOMB_BLOCKS=43 -DCOMB_TEETH=6 -I. -Isrc -Isrc/util -Isrc/net -Isrc/storage -Isrc/core -Ithirdparty -Ithirdparty/secp256k1/include -Ithirdparty/secp256k1 -Ithirdparty/secp256k1/src -w"
-LIB="src/util/ng_config.c src/core/relay_wire.c src/net/ws_proto.c src/util/json_lite.c src/util/json_util.c src/util/nostrogotho.c src/util/event_tags.c src/util/crypto.c src/core/relay_conn.c src/util/relay_body.c src/nips/*.c src/util/schnorr_batch.c src/util/ratelimit.c src/util/keyset.c src/storage/memidx.c src/storage/qcache.c src/util/negentropy.c src/storage/storage_*.c src/core/relay_core.c src/util/dedupe.c thirdparty/secp256k1/src/precomputed_ecmult.c thirdparty/secp256k1/src/precomputed_ecmult_gen.c"
+LIB="src/util/ng_config.c src/core/relay_wire.c src/net/ws_proto.c src/util/json_lite.c src/util/json_util.c src/util/zionrelay.c src/util/event_tags.c src/util/crypto.c src/core/relay_conn.c src/util/relay_body.c src/nips/*.c src/util/schnorr_batch.c src/util/ratelimit.c src/util/keyset.c src/storage/memidx.c src/storage/qcache.c src/util/negentropy.c src/storage/storage_*.c src/core/relay_core.c src/util/dedupe.c thirdparty/secp256k1/src/precomputed_ecmult.c thirdparty/secp256k1/src/precomputed_ecmult_gen.c"
+LIB="$LIB src/core/dsht.c src/util/ring.c"
 O=build/tests/obj
 rm -rf $O; mkdir -p $O
 [ build/tests/sqlite3_fts5.o -nt thirdparty/sqlite3.c ] || cc -O2 -w -DSQLITE_ENABLE_FTS5=1 -c thirdparty/sqlite3.c -o build/tests/sqlite3_fts5.o

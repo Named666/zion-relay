@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <time.h>
 #include "json_lite.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 
 /* A tag [name, value, ...] (value NULL: any tag named name). */
 bool event_has_tag(const event_t *event, const char *name, const char *value);

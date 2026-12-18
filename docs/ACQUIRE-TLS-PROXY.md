@@ -6,7 +6,7 @@ the vendored BearSSL (certificate chain verified against
 check): list `wss://relay.example` in `acquire_relays` and no proxy is needed.
 
 This page describes the optional alternative: an nginx **outbound** proxy on
-loopback that does the TLS to the upstream while nostrogotho connects to it
+loopback that does the TLS to the upstream while zion connects to it
 with plain ws:// on 127.0.0.1. Use it when the built-in client cannot reach an
 upstream: BearSSL speaks TLS 1.0-1.2, so a TLS 1.3-only relay needs it, as
 does one that wants a client certificate or another TLS policy nginx offers.
@@ -16,7 +16,7 @@ Use one nginx `server` (one local port) per upstream.
 when `tls_cert_file` is set, or sits behind a TLS-terminating proxy;
 DEPLOYMENT.md "TLS".)
 
-## nginx (1.19+; `/etc/nginx/conf.d/nostrogotho-acquire.conf`)
+## nginx (1.19+; `/etc/nginx/conf.d/zionrelay-acquire.conf`)
 
 ```nginx
 map $http_upgrade $ng_conn_upgrade { default upgrade; '' close; }
@@ -55,7 +55,7 @@ Notes:
   `proxy_pass`.
 - Upstreams that need a path (`wss://host/nostr`) use `proxy_pass https://host/nostr;`.
 
-## nostrogotho.conf
+## zionrelay.conf
 
 ```
 acquire = 1

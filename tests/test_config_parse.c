@@ -108,9 +108,16 @@ static void test_keys(void) {
 }
 
 /* XΞS t91u: wot = on and no acquire line -> acquire 1; an explicit line wins; wot off leaves it */
+static int temp_config(char path[1024]) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    if (snprintf(path, 1024, "%s/ng_cfg_XXXXXX", dir) >= 1024) return -1;
+    return mkstemp(path);
+}
+
 static bool acq_load(const char *text, bool missing, int *acquire) {
-    char path[] = "/tmp/ng_cfg_XXXXXX";
-    int fd = mkstemp(path);
+    char path[1024];
+    int fd = temp_config(path);
     if (fd < 0) return false;
     FILE *f = fdopen(fd, "w");
     if (!f) return false;
@@ -142,8 +149,8 @@ static void test_wot_acquire(void) {
 }
 
 static void test_load(void) {
-    char path[] = "/tmp/ng_cfg_XXXXXX";
-    int fd = mkstemp(path); CHECK(fd >= 0);
+    char path[1024];
+    int fd = temp_config(path); CHECK(fd >= 0);
     FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
     CHECK(f); if (!f) return;
     fputs("# comment\n\ndb_sync = normal\nworkers = 3 # trailing\nconn_pending_max = nope\nio_threads = 2\n", f);
@@ -169,9 +176,9 @@ static void test_load(void) {
 
 static void test_limits_and_info(void) {
     ng_config_t c, d; ng_config_defaults(&c);
-    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 200 && !strcmp(c.info.name, "Nostrogotho Relay") &&
+    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 200 && !strcmp(c.info.name, "Zion Relay") &&
           !strcmp(c.info.description, "A Nostr DSHT Relay.") && !strcmp(c.info.version, "0.01") &&
-          !strcmp(c.info.software, "https://github.com/Named666/nostrogotho"));
+          !strcmp(c.info.software, "https://github.com/Named666/zionrelay"));
     CHECK(ng_config_set(&c, "max_event_size", "256K") == NG_OK && c.limits.max_event_size == 256 << 10);
     CHECK(ng_config_set(&c, "max_filters", "65") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "max_event_tags", "0") == NG_E_RANGE);
@@ -438,6 +445,17 @@ static void test_relay_self_npub(void) {
     CHECK(ng_config_set(&c, "relay_self", encoded) == NG_E_INVALID);
 }
 
+static void test_dsht_replicas(void) {
+    ng_config_t c;
+    ng_config_defaults(&c);
+    CHECK(!ng_dsht_enabled(&c.acquire.dsht));
+    CHECK(ng_config_set(&c, "dsht_replicas", "0") == NG_OK);
+    CHECK(ng_dsht_enabled(&c.acquire.dsht) && c.acquire.dsht.replicas == 0);
+    CHECK(ng_config_set(&c, "dsht_replicas", "6") == NG_OK && c.acquire.dsht.replicas == 6);
+    CHECK(ng_config_set(&c, "dsht_replicas", "17") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "dsht_replicas", "-1") == NG_E_RANGE);
+}
+
 int main(void) {
     test_parse_line();
     test_parse_size();
@@ -450,6 +468,7 @@ int main(void) {
     test_duration_and_verified();
     test_mirror();
     test_relay_self_npub();
+    test_dsht_replicas();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("test_config_parse: all passed\n");
     return 0;

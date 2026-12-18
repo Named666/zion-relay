@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Specification · nostrogotho</title>
+<title>Specification · zionrelay</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html" aria-current="page">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<header class="sitebar"><strong>zionrelay</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html" aria-current="page">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/zionrelay">GitHub</a></header>
 <main>
 <h1>Specification</h1>
 <p class="lede">Wire behaviour, limits, reply prefixes and policy, as implemented.</p>
@@ -59,7 +59,7 @@
 <p>NIP-11 reports <code>restricted_writes: true</code> while the web of trust is on, and <code>auth_required: false</code> because AUTH is needed only for DMs, protected events and private groups.</p>
 
 <h2 id="nips">4. NIPs</h2>
-<p>Advertised by default: 1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Conditional: 5 (<code>verified_users_mode = enabled</code>), 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (API active). NIPs 3, 15, 22 and 28 are handled (stored and queryable) but not advertised, because they are client-side NIPs. NIP-26 is not supported. The table is generated from <code>src/nips/nip_registry.c</code>: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/NIPS.md">NIPS.md</a>. Notes per NIP: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a>.</p>
+<p>Advertised by default: 1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Conditional: 5 (<code>verified_users_mode = enabled</code>), 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (API active). NIPs 3, 15, 22 and 28 are handled (stored and queryable) but not advertised, because they are client-side NIPs. NIP-26 is not supported. The table is generated from <code>src/nips/nip_registry.c</code>: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/NIPS.md">NIPS.md</a>. Notes per NIP: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a>.</p>
 
 <h2 id="auth">5. AUTH and direct messages (nip17.c)</h2>
 <ul>
@@ -79,7 +79,7 @@
 <li>Pubkey allow list / NIP-43 members only</li>
 <li>Web of trust (DMs use the section 5 rule instead)</li>
 </ol>
-<p>Exempt from the web of trust: owner, relay key, admins, allowed keys and NIP-43 members. Ring rules: <a href="architecture.html#trust">architecture</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+<p>Exempt from the web of trust: owner, relay key, admins, allowed keys and NIP-43 members. Ring rules: <a href="architecture.html#trust">architecture</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
 
 <h2 id="sync">7. NIP-77 (negentropy)</h2>
 <p>Off by default. A C99 port of hoytech negentropy v1 that is byte-identical to the reference. <code>NEG-OPEN</code> reconciles the (created_at, id) set of one filter's events that the connection could read: DMs, private groups and expired events are excluded unless the reader may see them.</p>
@@ -96,7 +96,7 @@
 <li>Changes are written by the single writer before the reply, so they are durable.</li>
 <li><code>banpubkey</code> also edits <code>ban_file</code>.</li>
 </ul>
-<p>How-to: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/NIP-86.md">NIP-86.md</a>.</p>
+<p>How-to: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/NIP-86.md">NIP-86.md</a>.</p>
 
 <h2 id="http">9. HTTP and TLS</h2>
 <ul>
@@ -116,11 +116,11 @@
 <li>Reconnect backoff: 1 s doubling to 5 min.</li>
 <li>Authors asked: only those whose NIP-65 list names it or whom the ring makes it responsible for (3 relays per author by default, NIP-65 relays included).</li>
 <li>Ring probes: one NIP-11 GET (Accept: application/nostr+json) per relay per day at most, one at a time, 2 s apart; nothing is published.</li>
-<li>Inbound rate: 4 Mihttps://github.com/Named666/nostrogotho/blob/Chord-DSHT/s.</li>
+<li>Inbound rate: 4 Mihttps://github.com/Named666/zion-relay/blob/Chord-DSHT/s.</li>
 </ul>
 <p>Paging is by <code>until</code>. After a full page, the next page asks <code>until</code> = the oldest second of that page, so no second is skipped. Progress <code>(lo, t]</code> plus gap <code>(glo, ghi]</code> per (upstream, author) is written after the page commits. Mirror push follows the commit order (seq) and never echoes an event back to its source; NIP-70 events are never pushed.</p>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/zionrelay.conf">zionrelay.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>

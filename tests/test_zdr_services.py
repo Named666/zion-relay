@@ -84,7 +84,7 @@ def publish_until(w, ev, secs=15):
 
 def metric(r, name):
     _, body = r.http("/metrics")
-    m = re.search(r'^nostrogotho_%s\{url="%s/?"\} (\d+)$' % (re.escape(name), re.escape(U.url)), body.decode(), re.M)
+    m = re.search(r'^zionrelay_%s\{url="%s/?"\} (\d+)$' % (re.escape(name), re.escape(U.url)), body.decode(), re.M)
     return int(m.group(1)) if m else -1
 
 

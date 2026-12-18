@@ -58142,7 +58142,7 @@ static void pcache1Rekey(
   pPage->iKey = iNew;
   pPage->pNext = pCache->apHash[hNew];
   pCache->apHash[hNew] = pPage;
-  /* nostrogotho patch (thirdparty/VENDOR.md): balance_nonroot() parks a page
+  /* zion patch (thirdparty/VENDOR.md): balance_nonroot() parks a page
   ** under the lock-page number for a moment while it swaps two pages. That
   ** number is never a real page and the page is rekeyed away again before
   ** any truncate, so it must not raise iMaxKey: if it does, the next commit's

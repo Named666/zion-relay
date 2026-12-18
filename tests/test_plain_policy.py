@@ -96,7 +96,7 @@ check("B https NIP-11 works from the box's address", b"200 OK" in d and b"suppor
 d = raw(IP, r.port, METRICS, tls=True)
 check("B /metrics over https from the box's address: 403", d.startswith(b"HTTP/1.1 403 "), d[:60])
 d = raw("127.0.0.1", r.port, METRICS)
-check("B /metrics from loopback: 200", d.startswith(b"HTTP/1.1 200 ") and b"nostrogotho_" in d, d[:60])
+check("B /metrics from loopback: 200", d.startswith(b"HTTP/1.1 200 ") and b"zionrelay_" in d, d[:60])
 d = raw("127.0.0.1", r.port, METRICS, tls=True)
 check("B /metrics over https from loopback: 200", d.startswith(b"HTTP/1.1 200 "), d[:60])
 r.stop()

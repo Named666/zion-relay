@@ -59,7 +59,7 @@ try:
             if cost*n*1.15 > avail-2*1024**3:
                 results.append(dict(target=n,skipped='projected memory exceeds 2 GiB headroom',available_bytes=avail,projected_bytes=cost*n*1.15)); continue
         samples=[]; prefix=str(n); record=dict(target=n)
-        with tempfile.TemporaryDirectory(prefix='nostrogotho-soak-') as td:
+        with tempfile.TemporaryDirectory(prefix='zionrelay-soak-') as td:
             pathlib.Path(td+'/relay.conf').write_text('db_sync = full\nwot = off\n')
             env=os.environ.copy(); env.update(NG_IO_THREADS='2',NG_WORKERS='4',NG_WRITER_STATS='1')
             relay=spawn(['taskset','-c','0-3',a.relay,'--port','17547','--db',td+'/relay.sqlite','--config',td+'/relay.conf'], prefix+'-relay',env)

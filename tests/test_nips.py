@@ -195,13 +195,13 @@ def nip11_doc(r):
 
 @section
 def nip11():
-    """NIP-11 document from nostrogotho.conf + limits (A7)."""
+    """NIP-11 document from zionrelay.conf + limits (A7)."""
     r = Relay()
     head, d = nip11_doc(r)
     check("NIP-11 served with application/nostr+json", "application/nostr+json" in head.lower(), head.splitlines()[:3])
     check("defaults: name, description, software, version",
-          d.get("name") == "Nostrogotho Relay" and d.get("description") == "A Nostr DSHT Relay."
-          and d.get("software") == "https://github.com/Named666/nostrogotho" and d.get("version") == "0.01", d)
+          d.get("name") == "Zion Relay" and d.get("description") == "A Nostr DSHT Relay."
+          and d.get("software") == "https://github.com/Named666/zionrelay" and d.get("version") == "0.01", d)
     low = head.lower()
     check("CORS: Allow-Origin, Allow-Headers and Allow-Methods sent",
           "access-control-allow-origin: *" in low and "access-control-allow-headers:" in low

@@ -16,7 +16,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "ng_status.h"
 
 /* Policy caps for one compiled filter. SQ_MAX_PARAMS stays well below

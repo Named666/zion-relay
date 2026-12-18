@@ -252,7 +252,8 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
 static void nip42_plugin_on_connect(relay_conn_t *connection, void *ctx) {
     (void) ctx;
     char challenge[17];
-    if (ng_info()->nip42 != 2 || !nip42_open(connection, challenge)) return;
+    if ((ng_info()->nip42 != 2 && !ng_dsht_enabled(&ng_cfg()->acquire.dsht)) ||
+        !nip42_enabled() || !nip42_open(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "AUTH");

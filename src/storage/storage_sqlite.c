@@ -6,6 +6,7 @@
 #define _FILE_OFFSET_BITS 64
 #endif
 #include "storage_internal.h"
+#include "storage_dsht.h"
 #include "storage_vfs.h"
 #include "platform/ng_atomic.h"
 #include "storage_query.h"
@@ -38,6 +39,11 @@
  * read-write connection opened by init(); reader threads call
  * thread_open(true) to get their own read-only WAL connection. */
 NG_THREAD_LOCAL sqlite3 *ngdb_conn = NULL;
+
+int ngdb_prepare(const char *sql, int length, sqlite3_stmt **statement, const char **tail) {
+    if (!storage_dsht_refresh()) return SQLITE_ERROR;
+    return sqlite3_prepare_v2(ngdb_conn, sql, length, statement, tail);
+}
 
 /* Hex ids/pubkeys/sigs are bound as their bytes (ngdb_bind_hex), not
  * converted with unhex() in SQL: no per-execution function call. */
@@ -133,7 +139,7 @@ static const char *const ps_sql[PS_COUNT] = {
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
 
 sqlite3_stmt *ngdb_ps(int which) {
-    if (!ngdb_conn) return NULL;
+    if (!storage_dsht_refresh()) return NULL;
     if (!ps[which] && sqlite3_prepare_v3(ngdb_conn, ps_sql[which], -1, SQLITE_PREPARE_PERSISTENT,
                                          &ps[which], NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
@@ -169,6 +175,9 @@ static void apply_max_pages(sqlite3 *db) {
     sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
 static bool db_search = true;
+static bool db_sharded;
+enum { SHARD_WRITE_WAIT_MS = 15, SHARD_COMMIT_WAIT_MS = 200 };
+void storage_set_shard_mode(bool enabled) { db_sharded = enabled; }
 void storage_set_search(bool on) { db_search = on; }
 ng_atomic_bool ngdb_proj_on;
 void storage_set_projections(bool on) { ng_atomic_store(&ngdb_proj_on, on); }
@@ -339,9 +348,7 @@ void ngdb_mem_settle(void) {
     if (db_mem_on && ngdb_conn && sqlite3_get_autocommit(ngdb_conn)) mt_apply();
 }
 
-static void sql_tomb(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void) argc;
-    sqlite3_result_null(ctx);
+static void tomb_seq(sqlite3_int64 seq) {
     if (!db_mem_on) return;
     if (mt_n == mt_cap) {
         size_t nc = ng_grow_cap(mt_cap, mt_n + 1, 64);
@@ -349,7 +356,18 @@ static void sql_tomb(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         if (!p) return;                  /* the posting stays: readers' recheck drops it */
         mt_pending = p; mt_cap = nc;
     }
-    mt_pending[mt_n++] = (uint64_t) sqlite3_value_int64(argv[0]);
+    mt_pending[mt_n++] = (uint64_t) seq;
+}
+
+static void sql_tomb(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void) argc;
+    sqlite3_result_null(ctx);
+    tomb_seq(sqlite3_value_int64(argv[0]));
+}
+
+void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind) {
+    tomb_seq(seq);
+    ngdb_gen_touch(kind);
 }
 
 /* Any rollback (ROLLBACK, or SQLite's own after an I/O / full-disk error
@@ -541,15 +559,6 @@ static sqlite3_int64 max_seq(void) {
     return m;
 }
 
-int64_t storage_latest_created_at(void) {
-    sqlite3_stmt *st = NULL;
-    int64_t latest = 0;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT COALESCE(MAX(created_at), 0) FROM event", -1, &st, NULL) == SQLITE_OK &&
-        sqlite3_step(st) == SQLITE_ROW) latest = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    return latest;
-}
-
 /* Index every stored event with seq > after, in seq order. */
 static bool mem_replay(uint64_t after, size_t *n) {
     sqlite3_stmt *st = NULL;
@@ -638,6 +647,20 @@ static bool mem_index_init(void) {
     return true;
 }
 
+bool ngdb_shard_index_start(void) {
+    if (db_tag_memory && !mem_index_init()) return false;
+    sqlite3_int64 high = max_seq();
+    sqlite3_stmt *st = NULL;
+    if (ngdb_prepare("SELECT max(ticket) FROM dsht_change", -1, &st, NULL) != SQLITE_OK) return false;
+    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); return false; }
+    sqlite3_int64 ticket = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    if (ticket > high) high = ticket;
+    ngdb_seq_init(high);
+    ng_atomic_store(&db_next_seq, (uint64_t) high + 1);
+    return true;
+}
+
 /* Shutdown (writer stopped): final snapshot, then free the index. */
 static void mem_index_close(void) {
     if (!db_mem_on) return;
@@ -663,8 +686,8 @@ static void mem_index_close(void) {
  * 
  * Args: dsn - data source name / connection string
  *             Examples:
- *             - "file:nostrogotho.sqlite" -> file database
- *             - "file:nostrogotho.sqlite?mode=memory&cache=shared" -> memory
+ *             - "file:zionrelay.sqlite" -> file database
+ *             - "file:zionrelay.sqlite?mode=memory&cache=shared" -> memory
  *             - ":memory:" -> transient in-memory database
  * 
  * Returns: true on success, false if:
@@ -717,8 +740,8 @@ static void register_fns(sqlite3 *db) {
  * from before the first write until deinit (or process exit). SQLite would
  * serialise two processes, not forbid them; this makes "exactly one writer"
  * a checked fact, also across a restart (the old process releases it when it
- * closes the database, the next image takes it). Plain paths only: URIs
- * ("file:...") and in-memory names are left alone. */
+ * closes the database, the next image takes it). For a SQLite file URI, lock
+ * the resolved filename after SQLite opens it and before schema changes. */
 #ifndef _WIN32
 static int db_lock_fd = -1;
 static void db_unlock(void) { if (db_lock_fd >= 0) { close(db_lock_fd); db_lock_fd = -1; } }
@@ -774,6 +797,24 @@ static bool storage_init_sqlite3(const char *dsn) {
         fprintf(stderr, "Unable to connect to database: %s\n", sqlite3_errmsg(ngdb_conn));
         return false;
     }
+    if (dsn && !strncmp(dsn, "file:", 5) && !db_lock(sqlite3_db_filename(ngdb_conn, "main"))) {
+        sqlite3_close_v2(ngdb_conn);
+        ngdb_conn = NULL;
+        return false;
+    }
+    if (db_sharded && !storage_dsht_migrate_legacy(ngdb_conn)) {
+        fprintf(stderr, "storage: failed to prepare the self shard and its legacy data\n");
+        sqlite3_close_v2(ngdb_conn);
+        ngdb_conn = NULL;
+        storage_dsht_shutdown();
+        return false;
+    }
+    if (!db_sharded && has_table("partition") && !has_table("meta")) {
+        fprintf(stderr, "storage: %s is a derived DSHT shard. Move it aside and restore the authoritative database before starting.\n", dsn);
+        sqlite3_close_v2(ngdb_conn);
+        ngdb_conn = NULL;
+        return false;
+    }
     
     /* Page size must be set before the first table is created (it is baked
      * into the database file on creation); existing databases keep theirs. */
@@ -787,7 +828,6 @@ static bool storage_init_sqlite3(const char *dsn) {
         sqlite3_exec(ngdb_conn, page_sql, NULL, NULL, NULL);
     }
     const char *pragmas_sql =
-        "PRAGMA journal_mode = WAL;"
         "PRAGMA synchronous = FULL;"
         "PRAGMA busy_timeout = 5000;"
         "PRAGMA cache_size = -262144;"
@@ -795,7 +835,9 @@ static bool storage_init_sqlite3(const char *dsn) {
         "PRAGMA temp_store = memory;";
 
     char *errmsg = NULL;
-    if (sqlite3_exec(ngdb_conn, pragmas_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
+    if (sqlite3_exec(ngdb_conn, db_sharded ? "PRAGMA journal_mode=DELETE" : "PRAGMA journal_mode=WAL",
+                     NULL, NULL, &errmsg) != SQLITE_OK ||
+        sqlite3_exec(ngdb_conn, pragmas_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", errmsg);
         sqlite3_free(errmsg);
         sqlite3_close_v2(ngdb_conn);
@@ -904,7 +946,7 @@ static bool storage_init_sqlite3(const char *dsn) {
         !exec_or_close("INSERT OR REPLACE INTO meta (k, v) VALUES ('fts_done', (SELECT coalesce(max(seq), 0) FROM event));")) return false;
     if (!db_search && !exec_or_close("DELETE FROM meta WHERE k = 'fts_done';")) return false;
     if (!exec_or_close("COMMIT;")) return false;
-    if (db_tag_memory && !mem_index_init()) {
+    if (!db_sharded && db_tag_memory && !mem_index_init()) {
         if (ngdb_conn) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; }
         return false;
     }
@@ -921,10 +963,12 @@ static bool storage_init_sqlite3(const char *dsn) {
 static void storage_deinit_sqlite3(void) {
     mem_index_close();
     ps_finalize_all();
+    storage_dsht_thread_close();
     if (ngdb_conn) {
         sqlite3_close_v2(ngdb_conn);
         ngdb_conn = NULL;
     }
+    storage_dsht_shutdown();
     db_unlock();
 }
 
@@ -939,7 +983,7 @@ static void storage_deinit_sqlite3(void) {
  * 
  *   storage_context_t ctx = {0};
  *   storage_context_init_sqlite3(&ctx);
- *   ctx.init("file:nostrogotho.sqlite");  // opens database
+ *   ctx.init("file:zionrelay.sqlite");  // opens database
  *   // ... use ctx.get_event_by_id(), ctx.insert_record(), etc.
  *   ctx.deinit();  // closes database
  * 
@@ -956,7 +1000,7 @@ static void storage_deinit_sqlite3(void) {
  * readonly=true is used by REQ reader threads; the single writer thread
  * opens read-write. Schema/migrations are only done by init(). */
 static bool storage_thread_open_sqlite3(bool readonly) {
-    if (ngdb_conn) return true;
+    if (ngdb_conn) return storage_dsht_refresh();
     int flags = SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX |
                 (readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE);
     if (sqlite3_open_v2(db_dsn, &ngdb_conn, flags, NULL) != SQLITE_OK) {
@@ -994,12 +1038,14 @@ static bool storage_thread_open_sqlite3(bool readonly) {
             return false;
         }
         sqlite3_wal_hook(ngdb_conn, gen_wal_hook, NULL);   /* replaces wal_autocheckpoint's (emulated) */
+        if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS);
     }
-    return true;
+    return storage_dsht_refresh();
 }
 
 static void storage_thread_close_sqlite3(void) {
     ps_finalize_all();
+    storage_dsht_thread_close();
     mt_free();
     memidx_thread_done();
     if (ngdb_conn) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; }
@@ -1034,6 +1080,7 @@ static bool storage_exec_sqlite3(const char *sql) {
 static bool storage_checkpoint_sqlite3(void) {
     int log = 0, done = 0;
     if (!ngdb_conn) return false;
+    if (db_sharded) return true;
     static int min_frames = -1, idle_ms;
     static unsigned long long done_n = ~0ull, trunc_n = ~0ull;  /* commit counts at the last full backfill / truncate (this thread only) */
     if (min_frames < 0) {
@@ -1071,7 +1118,7 @@ static void storage_thread_cache_kib_sqlite3(int kib) {
 static bool storage_begin_sqlite3(void) {
     ngdb_fts_reset();
     mt_reset();
-    return storage_exec_sqlite3("BEGIN IMMEDIATE");
+    return storage_dsht_refresh() && storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE");
 }
 /* Search rows go in with the batch when no more than NG_FTS_STEP seqs are
  * waiting (steady load: no lag), and down to NG_FTS_LAG_MAX waiting when
@@ -1079,8 +1126,9 @@ static bool storage_begin_sqlite3(void) {
  * feed fails the commit (the writer rolls back and answers error:). Memory
  * mode: the batch's deletes reach the index once committed; then a slice
  * of the dead-posting sweep and the memory cap, off the commit path. */
-static NG_THREAD_LOCAL bool commit_full;
+static NG_THREAD_LOCAL bool commit_full, commit_busy;
 bool storage_commit_full(void) { return commit_full; }
+bool storage_commit_busy(void) { return commit_busy; }
 
 static long long env_ll(const char *name, long long dflt) {
     const char *v = getenv(name);
@@ -1093,13 +1141,38 @@ static long long fts_knob(int which) {   /* 0 step per batch, 1 lag max, 2 idle 
     return k[which];
 }
 
+/* A locked index file must not keep a different shard from committing.
+ * Leave its search feed queued in that case and catch up between batches. */
+static bool storage_fts_commit_step(void) {
+    if (!db_sharded) return ngdb_fts_step(fts_knob(0), fts_knob(1), true);
+    if (!storage_exec_sqlite3("SAVEPOINT shard_fts")) return false;
+    if (ngdb_fts_step(fts_knob(0), fts_knob(1), true)) return storage_exec_sqlite3("RELEASE shard_fts");
+    int rc = sqlite3_errcode(ngdb_conn) & 0xff;
+    if (rc != SQLITE_BUSY) return false;
+    ngdb_fts_reset();
+    return storage_exec_sqlite3("ROLLBACK TO shard_fts; RELEASE shard_fts");
+}
+
 static bool storage_commit_sqlite3(void) {
-    commit_full = false;
-    if (!ngdb_fts_step(fts_knob(0), fts_knob(1), true) || !storage_exec_sqlite3("COMMIT")) {
-        commit_full = ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
+    commit_full = commit_busy = false;
+    bool ok = storage_fts_commit_step();
+    if (ok) {
+        /* SQLite already holds the written shards. Give readers a chance
+         * to finish their snapshots before backing this transaction out. */
+        if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_COMMIT_WAIT_MS);
+        ok = storage_exec_sqlite3("COMMIT");
+    }
+    if (!ok) {
+        int rc = sqlite3_errcode(ngdb_conn) & 0xff;
+        commit_full = rc == SQLITE_FULL;
+        commit_busy = rc == SQLITE_BUSY;
+    }
+    if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS);
+    if (!ok) {
         return false;
     }
     ngdb_seq_commit();
+    if (db_sharded) gen_publish();
     if (db_mem_on) {
         mt_apply();
         memidx_maintain(65536);
@@ -1111,12 +1184,13 @@ static bool storage_commit_sqlite3(void) {
  * own transaction. true while rows are still waiting. */
 static bool storage_idle_sqlite3(void) {
     sqlite3_int64 backlog;
+    if (db_sharded) ngdb_fts_reset();
     if (!ngdb_conn || !ngdb_fts_backlog(&backlog) || backlog <= 0) return false;
-    if (!storage_exec_sqlite3("BEGIN IMMEDIATE")) return false;
+    if (!storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE")) return db_sharded;
     if (!ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL, false) || !storage_exec_sqlite3("COMMIT")) {
         if (!sqlite3_get_autocommit(ngdb_conn)) storage_exec_sqlite3("ROLLBACK");
         ngdb_fts_reset();
-        return false;
+        return db_sharded;
     }
     return backlog > fts_knob(2);
 }

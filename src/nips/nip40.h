@@ -2,7 +2,7 @@
 #define NIP40_H_
 
 #include <stdbool.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 
 /* ============================================================================
  * NIP-40: Expiration Timestamp

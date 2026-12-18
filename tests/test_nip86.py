@@ -210,12 +210,12 @@ def main():
     m = w.publish(bob.ev("hi from bob"))
     check("banned pubkey's EVENT -> OK false blocked:", m and m[2] is False and m[3].startswith("blocked:"), m)
     lb = result(r, "listbannedpubkeys")
-    check("listbannedpubkeys: NIP-86 ban with reason + config ban marked nostrogotho.conf",
-          rec("pubkey", bob.pk, "spam", "file") in lb and rec("pubkey", CONF_BANNED.pk, "nostrogotho.conf", "config") in lb, lb)
+    check("listbannedpubkeys: NIP-86 ban with reason + config ban marked zionrelay.conf",
+          rec("pubkey", bob.pk, "spam", "file") in lb and rec("pubkey", CONF_BANNED.pk, "zionrelay.conf", "config") in lb, lb)
     bans = open(os.path.join(r.dir, "bans.txt")).read()
     check("banpubkey wrote the ban file (npub # reason, XΞS t82u)", npub(bob.pk) + " # spam" in bans, bans)
     e, doc = err(r, "unbanpubkey", [CONF_BANNED.pk])
-    check("unbanpubkey of a config ban -> error (edit the config)", e and "nostrogotho.conf" in doc["error"], doc)
+    check("unbanpubkey of a config ban -> error (edit the config)", e and "zionrelay.conf" in doc["error"], doc)
     e, doc = err(r, "allowpubkey", [CONF_BANNED.pk])
     check("allowpubkey of a config ban -> error", e, doc)
     check("unbanpubkey -> true", ok(r, "unbanpubkey", [bob.pk])[0])
@@ -303,9 +303,9 @@ def main():
     check("blockip IPv6 and v4-mapped forms", ok(r, "blockip", ["2001:DB8::1"])[0] and ok(r, "blockip", ["::ffff:192.0.2.78", "m"])[0])
     li = result(r, "listblockedips")
     check("listblockedips: canonical addresses + config ban", rec("ip", "192.0.2.77", "abuse") in li and rec("ip", "2001:db8::1", "") in li
-          and rec("ip", "192.0.2.78", "m") in li and rec("ip", "203.0.113.9", "nostrogotho.conf", "config") in li, li)
+          and rec("ip", "192.0.2.78", "m") in li and rec("ip", "203.0.113.9", "zionrelay.conf", "config") in li, li)
     e, doc = err(r, "unblockip", ["203.0.113.9"])
-    check("unblockip of a config ban -> error", e and "nostrogotho.conf" in doc["error"], doc)
+    check("unblockip of a config ban -> error", e and "zionrelay.conf" in doc["error"], doc)
     check("unblockip -> true", ok(r, "unblockip", ["2001:db8::1"])[0] and all(x["ip"] != "2001:db8::1" for x in result(r, "listblockedips")))
 
     # ---- kinds ----

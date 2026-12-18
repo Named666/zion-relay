@@ -1,10 +1,12 @@
-/* ngb_writer - the ONE SQLite writer thread and the WAL checkpointer.
+/* ngb_writer - coordinates the local relay's SQLite transactions.
  *
  * Workers hand prechecked EVENTs (signature verified, id claimed in the
  * dedupe in-flight set) to ngb_writer_publish, which never blocks: when the
  * queue holds writer_queue_max events it answers OK false itself. The
  * writer drains the queue in batches (up to NG_BATCH_MAX, default 4096, hard
- * cap 8192) inside one transaction per batch:
+ * cap 8192). In DSHT mode each resident has a writer and receives
+ * its own sub-batch. The self writer also handles metadata and handoff.
+ * Shared policy state and indexes require ordered transactions.
  *   1. duplicate guard layer 1: a second copy of an id inside the batch is
  *      answered "duplicate" and never reaches SQLite or fan-out;
  *   2. relay_core_commit_event per event (kind dispatch, storage writes;
@@ -14,8 +16,8 @@
  *      to every worker for matching (ngb_workers_broadcast).
  * Plugin timers (relay_core_run_timers) also run on this thread.
  *
- * The checkpointer runs PASSIVE WAL checkpoints on its own connection every
- * NG_CKPT_MS (250 ms), so COMMIT never does checkpoint I/O.
+ * The writer checks whether the WAL needs checkpointing every NG_CKPT_MS
+ * (250 ms) between batches, on the same connection.
  *
  * Ownership: ngb_writer_publish takes the bcast and the connection
  * reference the core took for it; both are released by the writer (or on
@@ -56,9 +58,13 @@ bool ngb_writer_meta(ngb_meta_fn fn, void *arg);
 typedef bool (*ngb_job_fn)(struct storage_context *st, void *arg, bool in_tx);
 typedef void (*ngb_job_done_fn)(void *arg, bool durable);
 bool ngb_writer_job(ngb_job_fn fn, ngb_job_done_fn done, void *arg);
+/* Run a synchronous storage operation outside the normal event transaction. */
+bool ngb_writer_maintenance(bool (*fn)(void *), void *arg);
 
 /* EVENTs queued for the writer (any thread, relaxed). */
 int ngb_writer_depth(void);
+/* Self and ready replica writers while serving. */
+int ngb_writer_count(void);
 /* Publishes refused because the queue was full. */
 unsigned long long ngb_writer_shed(void);
 

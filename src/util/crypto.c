@@ -476,6 +476,11 @@ void sha256(const uint8_t *data, size_t len, uint8_t digest[32]) {
  * Signature Verification
  * ============================================================================ */
 
+bool crypto_pubkey_valid(const uint8_t key[32]) {
+    secp256k1_xonly_pubkey pubkey;
+    return verify_ctx && secp256k1_xonly_pubkey_parse(verify_ctx, &pubkey, key);
+}
+
 /* signature_verify - Verify a Schnorr signature (NIP-01)
  * 
  * Verifies a Schnorr signature using secp256k1 x-only public key verification.

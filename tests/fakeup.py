@@ -43,8 +43,8 @@ def match(f, e):
     return True
 
 class Upstream:
-    """tls: an ssl.SSLContext (server side) -> a wss:// upstream on ::1
-    (url wss://localhost:<port>; "localhost" resolves to ::1 first)."""
+    """With a server SSLContext, serve wss://localhost on both loopbacks.
+    The TLS tests also connect to ::1 directly, even on IPv4-first hosts."""
     def __init__(self, events=(), tls=None):
         self.events = list(events); self.msgs = []; self.conns = 0; self.tls = tls
         self.live = []; self.tls_errors = []
@@ -56,15 +56,17 @@ class Upstream:
         self.delay = {}            # sub id -> seconds to wait before answering (a slow source)
         self.info = None           # NIP-11: a dict served to a GET with Accept: application/nostr+json (None: 101 to anything)
         self.info_gets = 0
-        if tls:
-            self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.ls.bind(("::1", 0))
-        else:
-            self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.ls.bind(("127.0.0.1", 0))
-        self.port = self.ls.getsockname()[1]; self.ls.listen(16)
+        self.listeners = []
+        self.port = 0
+        for host in (("127.0.0.1", "::1") if tls else ("127.0.0.1",)):
+            ls = socket.socket(socket.AF_INET6 if host == "::1" else socket.AF_INET)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.bind((host, self.port))
+            self.port = ls.getsockname()[1]
+            ls.listen(16)
+            self.listeners.append(ls)
+            threading.Thread(target=self._accept, args=(ls,), daemon=True).start()
         self.url = f"wss://localhost:{self.port}" if tls else f"ws://127.0.0.1:{self.port}"
-        threading.Thread(target=self._accept, daemon=True).start()
 
     def drop(self):
         """Close every open upstream connection (the client reconnects)."""
@@ -74,9 +76,9 @@ class Upstream:
 
     def reqs(self): return [m for m in list(self.msgs) if m and m[0] == "REQ"]
 
-    def _accept(self):
+    def _accept(self, listener):
         while True:
-            try: c, _ = self.ls.accept()
+            try: c, _ = listener.accept()
             except OSError: return
             self.conns += 1
             threading.Thread(target=self._serve, args=(c,), daemon=True).start()
@@ -150,10 +152,10 @@ class Upstream:
                 event_ok(e))
 
     def stop(self):
-        try: self.ls.shutdown(socket.SHUT_RDWR)          # wakes accept(): no more connections
-        except OSError: pass
-        try: self.ls.close()
-        except OSError: pass
+        for ls in self.listeners:
+            try: ls.shutdown(socket.SHUT_RDWR)          # wakes accept(): no more connections
+            except OSError: pass
+            ls.close()
 
 
 def event_ok(e):

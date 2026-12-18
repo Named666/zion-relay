@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* ============================================================================
- * Linux build target for the nostrogotho relay.
+ * Linux build target for the zion relay.
  *
  * The NIP set is discovered automatically: every *.c in SRC_FOLDER"nips/" is a
  * self-registering plugin (see src/nips/nip_plugin.h) and is compiled into the
@@ -94,6 +94,7 @@ static void vendor_flags(Cmd *cmd)
     /* sqlite3.c: FTS5 for the NIP-50 search index (part of the vendored
      * amalgamation; off unless enabled). Inert for the other vendored TUs. */
     nob_cmd_append(cmd, "-DSQLITE_ENABLE_FTS5=1");
+    nob_cmd_append(cmd, "-DSQLITE_MAX_ATTACHED=64");
     nob_cmd_append(cmd, "-I"THIRD_PARTY_FOLDER, "-I"THIRD_PARTY_FOLDER"usockets/src",
                    "-I"THIRD_PARTY_FOLDER"secp256k1/include", "-I"THIRD_PARTY_FOLDER"secp256k1",
                    "-I"THIRD_PARTY_FOLDER"secp256k1/src");
@@ -128,7 +129,8 @@ static void pgo_flags(Cmd *cmd)
     SRC_FOLDER"storage/storage_write.c", SRC_FOLDER"storage/memidx.c", SRC_FOLDER"storage/storage_query.c", SRC_FOLDER"storage/storage_read.c", \
     SRC_FOLDER"storage/storage_acquire.c", SRC_FOLDER"core/acquire.c", SRC_FOLDER"net/acquire_tls.c", SRC_FOLDER"net/https_get.c", SRC_FOLDER"core/https_service.c", SRC_FOLDER"storage/storage_project.c", SRC_FOLDER"storage/storage_rank.c", SRC_FOLDER"core/projector.c", SRC_FOLDER"storage/qcache.c", SRC_FOLDER"util/ring.c", SRC_FOLDER"core/segment.c", SRC_FOLDER"util/negentropy.c", \
     SRC_FOLDER"storage/storage_vfs.c", SRC_FOLDER"util/ratelimit.c", SRC_FOLDER"util/keyset.c", \
-    SRC_FOLDER"util/nostrogotho.c", SRC_FOLDER"util/json_util.c", SRC_FOLDER"util/event_tags.c", \
+    SRC_FOLDER"core/dsht.c", SRC_FOLDER"storage/storage_dsht.c", SRC_FOLDER"storage/storage_participants.c", \
+    SRC_FOLDER"util/zionrelay.c", SRC_FOLDER"util/json_util.c", SRC_FOLDER"util/event_tags.c", \
     SRC_FOLDER"util/schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
 
 /* Vendored translation units, built once per variant into BUILD_FOLDER"obj<suffix>/". */
@@ -159,6 +161,11 @@ static size_t build_jobs(void)
 static const char *flags_dir(const char *base, const Cmd *flags)
 {
     unsigned long long h = 1469598103934665603ull;
+    /* The same flags can produce incompatible LTO bytecode with different
+     * compiler versions. Include the selected compiler in the cache key. */
+    const char *cc = getenv("CC");
+    if (!cc || !*cc) cc = "cc";
+    for (const char *c = cc; ; c++) { h = (h ^ (unsigned char) *c) * 1099511628211ull; if (!*c) break; }
     for (size_t i = 0; i < flags->count; i++)
         for (const char *c = flags->items[i]; ; c++) { h = (h ^ (unsigned char) *c) * 1099511628211ull; if (!*c) break; }
     return nob_temp_sprintf("%s_%08llx", base, h & 0xffffffffull);
@@ -267,7 +274,7 @@ static bool bearssl_lib(const char *dir, Cmd *out)
     }
     if (!nob_procs_flush(&procs)) return false;
     if (changed) {
-        nob_delete_file(lib);
+        if (nob_file_exists(lib) && !nob_delete_file(lib)) return false;
         if (!nob_cmd_run(&ar)) return false;
     }
     free(cmd.items); free(ar.items);

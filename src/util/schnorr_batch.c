@@ -67,7 +67,7 @@ int ng_schnorrsig_verify_batch(const secp256k1_context *ctx, ng_batch_scratch_t 
     /* Seed: tagged hash over every (sig, key, msg); a_i = H(seed || i). */
     secp256k1_sha256 sha;
     unsigned char seed[32];
-    static const unsigned char tag[] = "nostrogotho/schnorr-batch";
+    static const unsigned char tag[] = "zionrelay/schnorr-batch";
     secp256k1_sha256_initialize_tagged(&ctx->hash_ctx, &sha, tag, sizeof(tag) - 1);
     for (size_t i = 0; i < n; i++) {
         secp256k1_sha256_write(&ctx->hash_ctx, &sha, sig64[i], 64);

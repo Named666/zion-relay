@@ -100,7 +100,7 @@ the leaf first.
 **Certificates: loading and reload.** `tls_cert_file` (the PEM chain, leaf
 first: certbot's `fullchain.pem`, nginx's `ssl_certificate`) and
 `tls_key_file` (`privkey.pem`, nginx's `ssl_certificate_key`), in
-`nostrogotho.conf`. Required to serve the public over wss/https; not
+`zionrelay.conf`. Required to serve the public over wss/https; not
 needed with a proxy on loopback.
 The pair is checked at startup (chain parses, key decodes, the key's
 public part matches the leaf), in the restart preflight, and on every

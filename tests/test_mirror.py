@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Push mirroring (config `mirror`, docs/ARCHITECTURE.md "Mirroring"),
-end to end against local relays only (nostrogotho instances, the in-process
+end to end against local relays only (zion instances, the in-process
 fake upstream, strfry when STRFRY / /tmp/strfry/strfry exists):
 real-time push; SIGKILL + restart resumes from the durable cursor with no
 loss; an upstream down then up catches up; OK false variants (rate-limited
@@ -50,7 +50,7 @@ def ids_on(relay, flt=None):
 
 def metric(relay, name, url):
     _, body = relay.http("/metrics")
-    m = re.search(r'^nostrogotho_%s\{url="%s/?"\} (\d+)$' % (re.escape(name), re.escape(url)), body.decode(), re.M)
+    m = re.search(r'^zionrelay_%s\{url="%s/?"\} (\d+)$' % (re.escape(name), re.escape(url)), body.decode(), re.M)
     return int(m.group(1)) if m else -1
 
 
@@ -67,7 +67,7 @@ def evs(key, n, tag, kind=1, tags=None):
     return [key.ev(f"{tag} {i}", kind, tags or [], t - n + i) for i in range(n)]
 
 
-# ---- 1. real-time push to another nostrogotho ------------------------------
+# ---- 1. real-time push to another zion ------------------------------
 B = Relay("")
 A = Relay(FAST + f"mirror = {B.url} push\n")
 batch = evs(k1, 50, "rt")

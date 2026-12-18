@@ -3,6 +3,9 @@ nob.old
 nsec.key
 nsec.key.??????
 build/
+/storage/
+known_participants.dict
+.known_participants.lock
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
@@ -14,4 +17,4 @@ TODO.md
 __pycache__/
 *.sqlite-tagidx
 tools/bench/scaling-results/
-nostrogotho.conf
+zionrelay.conf

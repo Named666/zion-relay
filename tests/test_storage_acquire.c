@@ -51,11 +51,80 @@ static void test_canon(void) {
     CHECK(storage_relay_url_canon("ws://h:80", o, sizeof o) && !strcmp(o, "ws://h"));
     CHECK(storage_relay_url_canon("ws://h:7000/Path", o, sizeof o) && !strcmp(o, "ws://h:7000/Path"));
     CHECK(storage_relay_url_canon("wss://h:80", o, sizeof o) && !strcmp(o, "wss://h:80"));
+    CHECK(storage_relay_url_canon("wss://H:0443?Key=Ab", o, sizeof o) && !strcmp(o, "wss://h/?Key=Ab"));
+    CHECK(storage_relay_url_canon("ws://[::1]:80/", o, sizeof o) && !strcmp(o, "ws://[::1]"));
+    CHECK(!storage_relay_url_canon("wss://:443", o, sizeof o));
+    CHECK(!storage_relay_url_canon("wss://h:65536", o, sizeof o));
+    CHECK(!storage_relay_url_canon("wss://user@h", o, sizeof o));
+    CHECK(!storage_relay_url_canon("wss://h/#fragment", o, sizeof o));
+    CHECK(!storage_relay_url_canon("wss://[bad]/", o, sizeof o));
     CHECK(!storage_relay_url_canon("https://h", o, sizeof o));
     CHECK(!storage_relay_url_canon("ws://", o, sizeof o));
     CHECK(!storage_relay_url_canon("ws:///x", o, sizeof o));
     CHECK(!storage_relay_url_canon("ws://a b", o, sizeof o));
     CHECK(!storage_relay_url_canon("ws://abcdef", o, 8));
+}
+
+/* Return slot 1 as the ring successor. Check which placements were already
+ * counted against the budget, independently of the final selected slots. */
+static int place(const uint8_t pk[32], void *arg, const bool *placed, int n, int *out, int max) {
+    int signed_slot = *(int *) arg;
+    CHECK(pk[31] == 7 && max == 3 && n == (signed_slot >= 0));
+    for (int i = 0; i < max; i++) CHECK(placed[i] == (i == signed_slot));
+    out[0] = 1;
+    return 1;
+}
+
+static void check_interest(const char *pk, const int64_t *ids, int signed_slot, int mask, bool ring) {
+    char *lists[3] = {0};
+    int counts[3] = {0};
+    CHECK(s.interest(pk, false, 1, ids, 3, 3, ring ? place : NULL, &signed_slot, lists, counts) == NG_OK);
+    for (int i = 0; i < 3; i++) {
+        CHECK(counts[i] == ((mask >> i) & 1));
+        if (counts[i]) CHECK(lists[i] && strlen(lists[i]) == 66 && !memcmp(lists[i] + 1, pk, 64));
+        free(lists[i]);
+    }
+}
+
+static void test_outboxes(void) {
+    int64_t ids[3], hint;
+    char urls[1][256];
+    int authors;
+    event_t e;
+    mk_event(&e, 50);
+    CHECK(storage_runtime_projections(true));
+    CHECK(s.relay_source_ensure("wss://a", 1, &ids[0]) == NG_OK);
+    CHECK(s.relay_source_ensure("wss://b", 1, &ids[1]) == NG_OK);
+    CHECK(s.relay_source_ensure("wss://c", 1, &ids[2]) == NG_OK);
+    CHECK(s.insert_event(&e) == STORAGE_PUT_INSERTED);
+    CHECK(s.source_observe(e.id, ids[2], 1) == NG_OK);
+    check_interest(e.pubkey, ids, -1, 2, true);   /* observations never displace a successor */
+    check_interest(e.pubkey, ids, -1, 4, false);  /* still a useful fallback */
+    mk_event(&e, 51); e.kind = 10002;
+    e.tags_json = (char *) "[[\"r\",\"wss://A:443/\",\"read\"],[\"r\",\"wss://a\",\"write\"],"
+                           "[\"r\",\"wss://c\",\"unknown\"],[\"r\",\"wss://b\",\"read\"]]";
+    e.tags_json_len = strlen(e.tags_json);
+    CHECK(s.insert_event(&e) == STORAGE_PUT_INSERTED);
+    check_interest(e.pubkey, ids, 0, 3, true);    /* signed outbox works before the projector runs */
+    CHECK(s.project_step(100, NULL) > 0);
+    check_interest(e.pubkey, ids, 0, 1, false);
+    CHECK(s.hinted(e.pubkey, false, 1, 500, NULL, 0, 1, &hint, urls, &authors) == 1 && hint == ids[0]);
+    size_t deleted;
+    CHECK(s.delete_by_id(e.id, &deleted) && deleted == 1);
+    CHECK(s.hinted(NULL, false, 1, 500, NULL, 0, 1, &hint, urls, &authors) == 0);
+    check_interest(e.pubkey, ids, -1, 2, true);   /* stale projection, already deleted */
+    mk_event(&e, 52); e.kind = 10002;
+    CHECK(s.insert_event(&e) == STORAGE_PUT_INSERTED);
+    check_interest(e.pubkey, ids, -1, 0, false);  /* known empty, no fallback to observations */
+    check_interest(e.pubkey, ids, -1, 2, true);
+    CHECK(s.delete_by_id(e.id, &deleted) && deleted == 1);
+    mk_event(&e, 53); e.kind = 10002;
+    e.tags_json = (char *) "[[\"r\",\"wss://a\"],[\"expiration\",\"500\"]]";
+    e.tags_json_len = strlen(e.tags_json);
+    CHECK(s.insert_event(&e) == STORAGE_PUT_INSERTED && s.project_step(100, NULL) > 0);
+    CHECK(s.hinted(NULL, false, 1, 499, NULL, 0, 1, &hint, urls, &authors) == 1);
+    CHECK(s.hinted(NULL, false, 1, 500, NULL, 0, 1, &hint, urls, &authors) == 0);
+    check_interest(e.pubkey, ids, -1, 2, true);   /* NIP-40 sweep has not run */
 }
 
 int main(void) {
@@ -137,6 +206,8 @@ int main(void) {
               !strcmp(m[0].url, urls[0]));
         CHECK(n == 2 && m[1].relay_id == r[1] && !m[1].up && m[1].rtt_ms == -1 && !memcmp(m[1].key, k2, 32));
         n = s.ring_members(600, 50, 4, m);                              /* measured at 500, stale after 550 */
+        CHECK(n == 2 && m[0].rtt_ms == -1);
+        n = s.ring_members(499, 1000, 4, m);                            /* clock rollback: future RTT is unknown */
         CHECK(n == 2 && m[0].rtt_ms == -1);
         CHECK(s.ring_members(600, 1000, 1, m) == 1);
         n = s.probe_candidates(600, 501, 4, pid, pu);                   /* wss:// only, measured before 501 */
@@ -270,6 +341,7 @@ int main(void) {
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'acquisition_job'") == 0);
     CHECK(q1("SELECT rtt_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
     CHECK(q1("SELECT count(*) FROM relay_source WHERE node_key IS NULL AND rtt_ms IS NULL") >= 1);
+    test_outboxes();
     s.deinit();
 
     /* a newer schema is refused, nothing changed */

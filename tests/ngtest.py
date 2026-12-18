@@ -228,8 +228,8 @@ class Relay:
         self.dir = tempfile.mkdtemp(prefix="ngtest-")
         relays.append(self)
         self.port = port or 0                        # 0: the relay picks (start reads it back)
-        self.db = db or os.path.join(self.dir, "t.sqlite")
-        self.conf = os.path.join(self.dir, "nostrogotho.conf")
+        self.db = db(self.dir) if callable(db) else (db or os.path.join(self.dir, "t.sqlite"))
+        self.conf = os.path.join(self.dir, "zionrelay.conf")
         # NG_TEST_CONF: extra config lines for every relay (e.g. "tag_index = sqlite"
         # to run a suite against the other tag index mode).
         # "wot = off" first: the web of trust is on by default and needs an owner

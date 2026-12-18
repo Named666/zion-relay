@@ -116,7 +116,7 @@ once. Empty string fields are omitted (11.md: "Any field may be omitted").
 
 | Field (11.md) | Rendered from | Default |
 |---|---|---|
-| `name` | NIP-86 `changerelayname`, else `relay_name` | `Nostrogotho Relay` (11.md: SHOULD be under 30 characters) |
+| `name` | NIP-86 `changerelayname`, else `relay_name` | `Zion Relay` (11.md: SHOULD be under 30 characters) |
 | `description` | NIP-86 `changerelaydescription`, else `relay_description` | `A Nostr DSHT Relay.` |
 | `banner` | `relay_banner` | omitted |
 | `icon` | NIP-86 `changerelayicon`, else `relay_icon` | omitted |
@@ -124,7 +124,7 @@ once. Empty string fields are omitted (11.md: "Any field may be omitted").
 | `self` | `relay_self`, else the pubkey of `relay_secret_key_file` (they must match when both are set) | omitted |
 | `contact` | `relay_contact` (11.md: SHOULD be a URI such as `mailto:`) | omitted |
 | `supported_nips` | the registry rows whose condition holds, ascending | see NIPS.md |
-| `software` | `relay_software` (startup only) | `https://github.com/Named666/nostrogotho` (11.md: MUST be the project's homepage URL) |
+| `software` | `relay_software` (startup only) | `https://github.com/Named666/zionrelay` (11.md: MUST be the project's homepage URL) |
 | `version` | `relay_version` (startup only) | `0.01` |
 | `terms_of_service` | `terms_of_service` | omitted |
 | `limitation.max_message_length` | `max_message_length` | 5242880 |
@@ -345,8 +345,8 @@ Each method below is implemented and covered by `tests/test_nip86.py`. A mutatin
 | --- | --- | --- | --- |
 | `supportedmethods` | `[]` | names | Exactly the methods served right now: 32, or 24 while NIP-43 is off |
 | `banpubkey` | `[pk, reason?]` | `true` | Admission refuses the author (`blocked:`), also on the writer for events already queued. Removes the pubkey from the allow list. The operator and NIP-86 admins cannot be banned this way. A pubkey already banned still returns `true` |
-| `unbanpubkey` | `[pk]` | `true` | Not added to the allow list. A ban from `nostrogotho.conf` or from kind 10084 gives an error (edit the file, or publish an updated list). A pubkey that was not API-banned still returns `true` unless one of those applies |
-| `listbannedpubkeys` | `[]` | `[{pubkey, reason, source}]` | NIP-86 bans (`source`=`api`), config bans (`source`=`config`, reason `nostrogotho.conf`), and kind 10084 bans (`source`=`list`). A key in more than one is reported once, preferring `config`, then `list`, then `api`. `source` is an extra field; clients that only read `pubkey` and `reason` ignore it |
+| `unbanpubkey` | `[pk]` | `true` | Not added to the allow list. A ban from `zionrelay.conf` or from kind 10084 gives an error (edit the file, or publish an updated list). A pubkey that was not API-banned still returns `true` unless one of those applies |
+| `listbannedpubkeys` | `[]` | `[{pubkey, reason, source}]` | NIP-86 bans (`source`=`api`), config bans (`source`=`config`, reason `zionrelay.conf`), and kind 10084 bans (`source`=`list`). A key in more than one is reported once, preferring `config`, then `list`, then `api`. `source` is an extra field; clients that only read `pubkey` and `reason` ignore it |
 | `allowpubkey` | `[pk, reason?]` | `true` | While the allow list is not empty, only allow-listed authors, NIP-43 members, admins and the operator may publish. Removes the pubkey from the ban list. A config-banned pubkey gives an error |
 | `unallowpubkey` | `[pk]` | `true` | Not added to the ban list |
 | `listallowedpubkeys` | `[]` | `[{pubkey, reason, source}]` | `source` is `api` |
@@ -371,8 +371,8 @@ Each method below is implemented and covered by `tests/test_nip86.py`. A mutatin
 | `disallowkind` | `[kind]` | `true` | If the kind is on the allow list, it is removed from the allow list only (not added to the deny list). Removing the last allowed kind returns to "all kinds" except explicit denials. If it is not on the allow list, it is refused (`blocked:`) and added to the deny list |
 | `listallowedkinds` / `listdisallowedkinds` | `[]` | `[kind]` | Ascending |
 | `blockip` | `[ip, reason?]` | `true` | One exact address (no CIDR). Connections from it are refused at open, and the open ones are closed with code 1008 right after the commit. NIP-11 answers it 403. The API still serves it, so an admin behind it can unblock |
-| `unblockip` | `[ip]` | `true` | A ban from `nostrogotho.conf` gives an error |
-| `listblockedips` | `[]` | `[{ip, reason, source}]` | Canonical text (`inet_ntop`; `::ffff:a.b.c.d` becomes IPv4) plus the config bans (`source`=`config`, reason `nostrogotho.conf`). API blocks have `source`=`api` |
+| `unblockip` | `[ip]` | `true` | A ban from `zionrelay.conf` gives an error |
+| `listblockedips` | `[]` | `[{ip, reason, source}]` | Canonical text (`inet_ntop`; `::ffff:a.b.c.d` becomes IPv4) plus the config bans (`source`=`config`, reason `zionrelay.conf`). API blocks have `source`=`api` |
 
 Kinds are 0-65535, given as a JSON integer or a string of digits. Pubkeys and ids are 64 hex
 characters, case-insensitive and stored lowercase. A reason is at most 1024 bytes. Extra params
@@ -481,7 +481,7 @@ NIP-05 maps `name@domain` to a pubkey for clients; it says nothing about
 relays. nostr-rs-relay turned it into a write policy, and so does this relay,
 as nostr-rs-relay's own design document describes it. **Off by default.**
 
-| nostr-rs-relay (`[verified_users]`) | here (`nostrogotho.conf`) | default |
+| nostr-rs-relay (`[verified_users]`) | here (`zionrelay.conf`) | default |
 |---|---|---|
 | `mode = "disabled" / "passive" / "enabled"` | `verified_users_mode` | `disabled` |
 | `domain_whitelist` (TOML list) | `verified_users_domain_whitelist` (comma or space separated) | empty |

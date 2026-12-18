@@ -1,10 +1,14 @@
-# Nostrogotho — Unified Nostr Relay, Cache, Discovery and Distributed Database
+# Zion — Unified Nostr Relay, Cache, Discovery and Distributed Database
 
-**Status:** Design proposal (2026-11-18). Phases A-D are built (as-built map: docs/ARCHITECTURE.md); Phase E, the NIP-666 Chord/DSHT federation (docs/CHORD-DSHT.html), is not. Its keyspace and ring (src/util/ring.c) are in use: since t98u the ring of relays that name a NIP-11 key, with latency rings, decides which upstreams are asked for each author (docs/ARCHITECTURE.md 9.1)
-**Target:** `Named666/nostrogotho`, branch `usockets`
-**Protocol proposal:** NIP-666 (proposed, not an accepted NIP)
+**Status:** Design proposal (2026-11-18). Phases A-D are built (as-built map: docs/ARCHITECTURE.md); Phase E, the NIP-DSHT Chord/DSHT federation (docs/CHORD-DSHT.html), is not. Its keyspace and ring (src/util/ring.c) are in use: since t98u the ring of relays that name a NIP-11 key, with latency rings, decides which upstreams are asked for each author (docs/ARCHITECTURE.md 9.1)
+**Target:** `Named666/zionrelay`, branch `usockets`
+**Protocol proposal:** NIP-DSHT (proposed, not an accepted NIP)
 **Implementation:** C99, uSockets, existing SQLite backend and NIP plugins
 **Last reviewed:** 2026-11-18
+
+The current storage ring configuration and placement rules are documented in
+[Zion storage peers](DSHT-STORAGE.md). The group and prefix placement designs
+below are historical proposals.
 
 > Architectural intent, not a claim of implementation or universal Nostr completeness.
 > The ordinary NIP-01 interface is the primary client contract. Network-wide indexing,
@@ -15,11 +19,11 @@
 **One program, one event-ingestion pipeline, one logical event model, many optional capabilities.**
 
 Do **not** make relay, catcher/fetcher, cache, indexer and discovery relay separate products.
-A Nostrogotho process starts as a conventional Nostr relay. When configured to do so,
+A Zion process starts as a conventional Nostr relay. When configured to do so,
 that same process also acquires events from external relays, keeps source/provenance
 metadata, maintains local indexes and materialized social views, and serves standard
 NIP-01 requests from its local database. A collection of instances can later share
-sharded storage, query indexes, replicas and content via NIP-666. In the
+sharded storage, query indexes, replicas and content via NIP-DSHT. In the
 distributed profile, signed Nostr control events advertise a Chord-ring node
 topology, and admitted stable nodes acquire key ranges from their successors.
 
@@ -28,7 +32,7 @@ threading contracts; they are not independently required deployments.
 
 **Key constraint:** Nostr is not a globally complete or authoritative database. A valid
 Nostr signature authenticates an event, not a claim that all relevant events have been
-seen. An external relay may omit, delete, withhold or never receive an event. Nostrogotho
+seen. An external relay may omit, delete, withhold or never receive an event. Zion
 can provide coherent reads over its declared acquisition and replication coverage; it
 cannot truthfully promise complete access to every event on arbitrary Nostr relays.
 
@@ -77,20 +81,20 @@ Source files:
 
 - **A separate proprietary client cache API as the primary interface.** Primal's
   documented public plain-REQ handling is limited; ordinary `authors` and `kinds`
-  filters are rejected. Nostrogotho must keep full standard NIP-01 REQ/EOSE/live
+  filters are rejected. Zion must keep full standard NIP-01 REQ/EOSE/live
   behavior as the baseline and expose richer queries only as optional extensions.
-- **A central PostgreSQL dependency** for all modes. Nostrogotho already has a strong
+- **A central PostgreSQL dependency** for all modes. Zion already has a strong
   SQLite single-writer baseline and should retain zero-external-service self-hosting.
 - **One connection to every discovered relay by default.** Prefer bounded interest,
   source quality, relay cost, and subscription priority. Full firehose mode is opt-in.
 - **A lossy in-memory firehose as the only delivery path.** Primal's fetcher docs
   explicitly describe a bounded per-subscriber queue that drops events when full.
-  Within Nostrogotho, durable ingest and projection outbox must bridge failures.
+  Within Zion, durable ingest and projection outbox must bridge failures.
 - **Timestamp-only incremental cursors as proof of completeness.** Per-relay resume
   and overlaps are helpful, but cannot prove that an upstream didn't omit older
   events. Use NIP-77 when available and idempotent backfill otherwise.
 - **Implicitly trusting remote DB rows.** Primal's peer-import path documents skips
-  of signature verification for synchronized rows. A permissionless NIP-666 node
+  of signature verification for synchronized rows. A permissionless NIP-DSHT node
   MUST validate imported event authenticity and authenticated replication records.
 - **A fixed TrustRank/moderation policy as a storage rule.** Trust scoring is one
   configurable presentation/index projection, not an admission or consensus fact.
@@ -110,19 +114,19 @@ Consequently, distinguish:
 - **Event authenticity:** Nostr ID/signature checks.
 - **Source provenance:** which external relay or cluster peer supplied an event.
 - **Acquisition coverage:** which relay/filter/time windows have been queried or reconciled.
-- **Network authority:** which *Nostrogotho-managed* virtual shard may accept
+- **Network authority:** which *Zion-managed* virtual shard may accept
   durable writes under a particular ownership epoch.
 
 An externally cached Nostr event may be authentic without being exclusively
 'owned' by the caching node. Author-keyed ownership only defines where the
-NIP-666 network stores its own logical record; it does not control where an
+NIP-DSHT network stores its own logical record; it does not control where an
 independent Nostr client publishes or where an unrelated relay holds copies.
 
 ## 3. Product objective and operating modes
 
 ### Objective
 
-A developer can launch one Nostrogotho binary and obtain a standards-compliant
+A developer can launch one Zion binary and obtain a standards-compliant
 relay, local event database, optional network event acquisition, discovery, indexed
 feeds and a serviceable admin API. Adding nodes must not change ordinary client
 protocols; it must increase storage/replica capacity and query reach.
@@ -134,7 +138,7 @@ protocols; it must increase storage/replica capacity and query reach.
 | `relay` (default) | NIP-01 relay and local indexes | Yes |
 | `relay+acquire` | Relay + scheduled upstream subscriptions/backfill | Yes |
 | `relay+social` | Acquire + graph, discovery, ranking projections | Yes |
-| `router` | NIP-666 gateway/query coordinator | No |
+| `router` | NIP-DSHT gateway/query coordinator | No |
 | `cache` | Bounded disposable response/object cache | No durable event store |
 | `shard` | Host assigned authoritative event/index shards | Yes |
 | `replica` | Replicated shard store | Yes |
@@ -217,7 +221,7 @@ validation, admission, persistence, projection and delivery path**.
 ```text
 Client EVENT ----+            +--> SQLite authoritative event + outbox
 External relay --+--> INGEST --+--> local index/projection workers
-NIP-666 replica -+            +--> subscriptions / fanout
+NIP-DSHT replica -+            +--> subscriptions / fanout
 Backfill/NIP-77 -+            +--> relay-source and coverage metadata
 ```
 
@@ -273,7 +277,7 @@ A background fetcher is a producer, not an alternate relay implementation.
 If a query is not satisfiable from the local covered data:
 
 1. Check cached full event and local index candidates.
-2. Resolve Nostrogotho shard/index owners and eligible replicas, if clustered.
+2. Resolve Zion shard/index owners and eligible replicas, if clustered.
 3. Resolve NIP-65/observed external relay providers for relevant authors/IDs.
 4. Enqueue bounded upstream retrieval. Deduplicate concurrent identical fetches.
 5. Store verified returned events through the **same** ingestion path.
@@ -328,7 +332,7 @@ The first high-value projections:
 Projection processing must be replayable and idempotent. Every projection
 advertises an applied sequence/watermark, with repair after crash or lag.
 
-## 7. Distributed scaling: NIP-666, after local integration works
+## 7. Distributed scaling: NIP-DSHT, after local integration works
 
 The local event store becomes a partition under a **virtual shard router**.
 A physical SQLite file stays wholly local to one writer; it may hold multiple
@@ -339,9 +343,9 @@ standard NIP-01 client behavior regardless of actual storage placement.
 
 **External Nostr relay discovery:** `pubkey -> relay URLs`, learned from
 NIP-65/other evidence. This assists acquisition from arbitrary relays.
-These relays are *not* necessarily part of NIP-666 and are not shard owners.
+These relays are *not* necessarily part of NIP-DSHT and are not shard owners.
 
-**NIP-666 network discovery:** `(database_id, namespace, shard_id/object hash)
+**NIP-DSHT network discovery:** `(database_id, namespace, shard_id/object hash)
 -> candidate providers, epochs, replica progress` using Coral-inspired DSHT.
 DSHT returns provider hints, not authority, membership, or data integrity proof.
 
@@ -350,7 +354,7 @@ event' for 'relay X is the primary owner for the author's shard'.
 
 ### 7.2 Chord ring: deterministic ownership candidates
 
-**Status: proposed NIP-666 extension; not implemented.** A participating node
+**Status: proposed NIP-DSHT extension; not implemented.** A participating node
 has a Nostr-compatible x-only Schnorr public key (`node_pubkey`, 32 bytes), and
 its database-specific ring token is:
 
@@ -412,7 +416,7 @@ indexer, catcher, cache node, and relay.
 
 Recommended categories of control events (kind numbers are **candidate
 allocations only**, not registered or standardized; check the Nostr kind
-registry before freezing NIP-666):
+registry before freezing NIP-DSHT):
 
 | Candidate kind | NIP-01 class | Use | Persistence rule |
 | --- | --- | --- | --- |
@@ -420,7 +424,7 @@ registry before freezing NIP-666):
 | `26666` | Ephemeral | Heartbeats, lookup hints, liveness probes, transfer progress | Disposable; not a log |
 | `6666` | Regular | Durable join proposals, ownership votes/certificates, split/activation records | Append-only audit history |
 
-Every such event MUST contain an explicit NIP-666 protocol version and database
+Every such event MUST contain an explicit NIP-DSHT protocol version and database
 identifier, and use authenticated node identities. Control events SHOULD be
 sent directly to concerned neighbors and quorum members, and MAY be mirrored
 to configured Nostr bootstrap relays. Ordinary third-party relays cannot be
@@ -556,9 +560,9 @@ MUST NOT create a competing primary.
   MUST not report completion if a necessary historical partition was lost.
 - A formerly responsible node MAY keep a disposable event cache, but MUST
   NOT represent that cache as a current authoritative copy.
-- No NIP-666 node is entitled to declare all independent Nostr relay content
+- No NIP-DSHT node is entitled to declare all independent Nostr relay content
   globally complete. A shard handoff guarantees only records inside the
-  NIP-666 database's committed acquisition/retention scope.
+  NIP-DSHT database's committed acquisition/retention scope.
 
 ### 7.7 Ownership and consistency
 
@@ -600,7 +604,7 @@ src/
   projection/        social-graph/relationship/ranking projections
   cache/             result caching, single-flight, invalidation
   database/          virtual shards, local router (later)
-  dht/               Coral-inspired NIP-666 providers (later)
+  dht/               Coral-inspired NIP-DSHT providers (later)
   replication/       outbox/segments/epochs (later)
   content/           immutable objects and pieces (later)
 ```
@@ -832,9 +836,9 @@ reside on other nodes; failover cannot produce two unfenced writers.
 - **Cluster:** later, inject stale DSHT records and split-brain attempts; no
   two nodes may commit as primary under one authorized epoch.
 
-## 11. NIP-666 impact (standards boundary)
+## 11. NIP-DSHT impact (standards boundary)
 
-NIP-666 should standardize **node-to-node** interactions once the local
+NIP-DSHT should standardize **node-to-node** interactions once the local
 combined product is demonstrated:
 
 - Database/namespace and node identities; signed Nostr node capability events,
@@ -848,12 +852,12 @@ combined product is demonstrated:
 
 **Do not** make a particular SQLite schema, C API, Primal-specific cache
 funcall, file layout, ranking policy, or upstream acquisition schedule
-normative NIP-666 behavior. Existing NIPs (01, 11, 45, 50, 65, 66, 77)
+normative NIP-DSHT behavior. Existing NIPs (01, 11, 45, 50, 65, 66, 77)
 remain the primary client/protocol standards where applicable.
 
 The proposed `6666` / `26666` / `36666` control-event kinds are provisional
 and MUST be checked and registered/ratified before cross-project deployment.
-The previous NIP-666 proposal needs detailed framing, canonical serialization,
+The previous NIP-DSHT proposal needs detailed framing, canonical serialization,
 authentication/membership, error-handling, ownership transitions and test
 vectors before declaring a compatible v1. No claim of NIP acceptance is made.
 
@@ -881,14 +885,14 @@ Primal code and design:
 - https://github.com/PrimalHQ/primal-server/blob/main/jobs/lib/trustrank.ml
 - https://github.com/PrimalHQ/primal-server/blob/main/api/lib/anon_cache.ml
 
-Nostrogotho current surfaces:
-- https://github.com/Named666/nostrogotho/blob/usockets/src/core/relay_core.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage.h
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage_query.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/memidx.h
-- https://github.com/Named666/nostrogotho/blob/usockets/src/core/ngb_writer.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage_vfs.h
-- https://github.com/Named666/nostrogotho/blob/usockets/SCALING.md
+Zion current surfaces:
+- https://github.com/Named666/zion-relay/blob/usockets/src/core/relay_core.c
+- https://github.com/Named666/zion-relay/blob/usockets/src/storage/storage.h
+- https://github.com/Named666/zion-relay/blob/usockets/src/storage/storage_query.c
+- https://github.com/Named666/zion-relay/blob/usockets/src/storage/memidx.h
+- https://github.com/Named666/zion-relay/blob/usockets/src/core/ngb_writer.c
+- https://github.com/Named666/zion-relay/blob/usockets/src/storage/storage_vfs.h
+- https://github.com/Named666/zion-relay/blob/usockets/SCALING.md
 
 Relevant existing NIPs:
 - https://nips.nostr.com/01
@@ -908,9 +912,9 @@ Additional references (Chord join / Nostr event semantics / SQLite transfer):
 
 ## 14. Competitive baseline: Primal and strfry (reviewed 2026-11-21)
 
-This section separates *existing, source-confirmed features* from the NIP-666 end-state. Do not present unimplemented NIP-666 capabilities as existing Nostrogotho behavior.
+This section separates *existing, source-confirmed features* from the NIP-DSHT end-state. Do not present unimplemented NIP-DSHT capabilities as existing Zion behavior.
 
-| Dimension | Primal Server (`main`, OCaml 5/Eio) | strfry (`master`, C++20) | Nostrogotho (`usockets`, C99) / NIP-666 proposal |
+| Dimension | Primal Server (`main`, OCaml 5/Eio) | strfry (`master`, C++20) | Zion (`usockets`, C99) / NIP-DSHT proposal |
 |---|---|---|---|
 | Primary role | Application cache, social index, discovery and media services | General-purpose high-performance Nostr relay | General-purpose relay plus optional distributed logical database |
 | Persistent engine | PostgreSQL | LMDB, packed records and FlatBuffers | SQLite WAL; multiple physical `.db` shards **proposed** |
@@ -925,19 +929,19 @@ This section separates *existing, source-confirmed features* from the NIP-666 en
 
 ### 14.1 What to reuse rather than reinvent
 
-**Primal:** separate upstream acquisition from signed event identity; deduplicate on event ID; maintain durable, replayable projections for social graph, mentions, notifications, ranking and search; track materialization coverage/watermarks; support cached feed responses and single-flight refresh. Primal's fetcher explicitly documents that its bounded firehose queues may drop lines under backpressure: Nostrogotho's *acknowledged* canonical ingestion and shard handoff must instead use durable log/outbox offsets and replay. Its importer handles deferred references (an interaction may precede the referenced event), reversals, and replaceable state. Its jobs track completed processing windows; use similar recovery semantics without copying its multi-daemon deployment.
+**Primal:** separate upstream acquisition from signed event identity; deduplicate on event ID; maintain durable, replayable projections for social graph, mentions, notifications, ranking and search; track materialization coverage/watermarks; support cached feed responses and single-flight refresh. Primal's fetcher explicitly documents that its bounded firehose queues may drop lines under backpressure: Zion's *acknowledged* canonical ingestion and shard handoff must instead use durable log/outbox offsets and replay. Its importer handles deferred references (an interaction may precede the referenced event), reversals, and replaceable state. Its jobs track completed processing windows; use similar recovery semantics without copying its multi-daemon deployment.
 
 **strfry:** use its local-relay architecture as the operational and NIP-01 compatibility baseline: durable OK-after-commit behavior, fast indexed Nostr filters, pausable scans/backpressure, plugins/policy hooks, import/export, router streaming, zero-downtime upgrades, metrics and Negentropy reconciliation. Negentropy can efficiently verify that two replicas have equal event-ID sets for a bounded author interval; it does **not** prove equal tombstones, latest-replaceable state, index projections, or authorized ownership epochs. Those require separate manifest checks and state verification.
 
-**Unique NIP-666 work:** deterministic ring membership and primary ownership; capacity-aware physical shard placement; automatic author-range migration between SQLite files; signed membership and epoch fencing; distributed index placement and query coordination; resilient live subscriptions and EOSE across ownership transitions. None of these follows automatically from either relay mirroring or Negentropy.
+**Unique NIP-DSHT work:** deterministic ring membership and primary ownership; capacity-aware physical shard placement; automatic author-range migration between SQLite files; signed membership and epoch fencing; distributed index placement and query coordination; resilient live subscriptions and EOSE across ownership transitions. None of these follows automatically from either relay mirroring or Negentropy.
 
 ### 14.2 Key distinction: event replication is not shard ownership
 
-A strfry router can replicate events among independently administered relays, and Primal can import the same events from many sources. Neither operation makes one relay the authoritative owner of a particular author interval. Under NIP-666, `successor(pubkey)` is the *candidate* deterministic primary for a given certified ring epoch; replicas and caches may hold copies, but only the authorized primary may acknowledge authoritative writes under the chosen consistency policy. A signed Nostr node advertisement is evidence of identity and a claim, not itself a membership certificate.
+A strfry router can replicate events among independently administered relays, and Primal can import the same events from many sources. Neither operation makes one relay the authoritative owner of a particular author interval. Under NIP-DSHT, `successor(pubkey)` is the *candidate* deterministic primary for a given certified ring epoch; replicas and caches may hold copies, but only the authorized primary may acknowledge authoritative writes under the chosen consistency policy. A signed Nostr node advertisement is evidence of identity and a claim, not itself a membership certificate.
 
 ### 14.3 Operational acceptance benchmark
 
-Three local nodes must be able to: (1) admit a new node under a certified epoch; (2) identify the exact `(predecessor, joining_node]` author interval; (3) export a consistent SQLite range snapshot; (4) replay all committed mutations after snapshot sequence; (5) verify signed manifest, event-ID set, tombstones and replaceable state; (6) fence the previous primary and activate the new one; (7) continue NIP-01 publishes, historical REQ/EOSE and live subscriptions through any gateway; (8) survive restarts, duplicate deltas, interrupted transfers and stale-epoch requests. Compare correctness and measured latency against a single-node Nostrogotho baseline and strfry's documented relay/sync capabilities; do not invent throughput advantages.
+Three local nodes must be able to: (1) admit a new node under a certified epoch; (2) identify the exact `(predecessor, joining_node]` author interval; (3) export a consistent SQLite range snapshot; (4) replay all committed mutations after snapshot sequence; (5) verify signed manifest, event-ID set, tombstones and replaceable state; (6) fence the previous primary and activate the new one; (7) continue NIP-01 publishes, historical REQ/EOSE and live subscriptions through any gateway; (8) survive restarts, duplicate deltas, interrupted transfers and stale-epoch requests. Compare correctness and measured latency against a single-node Zion baseline and strfry's documented relay/sync capabilities; do not invent throughput advantages.
 
 ## 15. SQLite author-key layout and physical splitting
 

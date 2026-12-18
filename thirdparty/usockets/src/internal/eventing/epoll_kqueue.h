@@ -58,7 +58,7 @@ struct us_loop_t {
 };
 
 struct us_poll_t {
-    /* nostrogotho: no alignas here (was LIBUS_EXT_ALIGNMENT, padding the 4-byte
+    /* zionrelay: no alignas here (was LIBUS_EXT_ALIGNMENT, padding the 4-byte
      * poll to 16) so struct us_socket_t is 32 bytes instead of 48; its
      * extension (s + 1) is still 16-byte aligned in the malloc block. */
     struct {

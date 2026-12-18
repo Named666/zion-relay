@@ -1,6 +1,7 @@
 /* storage_write - SQLite write path (see storage_internal.h). Runs on the
  * single writer thread, inside its batch transaction. */
 #include "storage_internal.h"
+#include "storage_dsht.h"
 #include "dedupe.h"
 
 #include <stdio.h>
@@ -30,6 +31,8 @@
  * never commits an event the index does not know. */
 typedef struct { char name; size_t off, len; } tag_row_t;
 static NG_THREAD_LOCAL int64_t put_seq_last;     /* seq of the last event row inserted (writer) */
+static NG_THREAD_LOCAL bool put_busy;
+bool storage_put_busy_take(void) { bool busy = put_busy; put_busy = false; return busy; }
 int64_t ngdb_put_seq(int64_t v) { int64_t o = put_seq_last; put_seq_last = v; return o; }
 static NG_THREAD_LOCAL tag_row_t *tr_rows;
 static NG_THREAD_LOCAL size_t tr_cap;
@@ -67,7 +70,11 @@ static NG_THREAD_LOCAL int vanished_state = -1, tomb_state = -1;
  * and the feed never sees it. */
 static NG_THREAD_LOCAL sqlite3_int64 fts_done = -1;   /* writer cache of the mark; -1: read it */
 
-void ngdb_fts_reset(void) { fts_done = -1; }          /* rollback: the cache may be ahead */
+void ngdb_fts_reset(void) {
+    fts_done = -1;
+    /* Other shard writers can change the shared suppression tables. */
+    if (storage_dsht_sharded()) vanished_state = tomb_state = -1;
+}
 
 static bool fts_step_sql(int ps, sqlite3_int64 a, sqlite3_int64 b, sqlite3_int64 *out) {
     sqlite3_stmt *st = ngdb_ps(ps);
@@ -251,7 +258,7 @@ static bool store_tags(const event_t *ev, sqlite3_int64 seq) {
 static int table_any(int *state, const char *sql) {
     if (*state >= 0) return *state;
     sqlite3_stmt *s;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &s, NULL) != SQLITE_OK) return -1;
+    if (ngdb_prepare(sql, -1, &s, NULL) != SQLITE_OK) return -1;
     if (sqlite3_step(s) == SQLITE_ROW) *state = sqlite3_column_int(s, 0) ? 1 : 0;
     sqlite3_finalize(s);
     return *state;
@@ -342,7 +349,9 @@ static storage_put_t insert_event(const event_t *ev) {
         }
     }
 
-    sqlite3_stmt *stmt = ngdb_ps(PS_INSERT);
+    bool sharded = storage_dsht_sharded();
+    if (sharded && (!pkok || pkn != sizeof pkb || !storage_dsht_refresh())) return STORAGE_PUT_FAILED;
+    sqlite3_stmt *stmt = sharded ? storage_dsht_insert(pkb) : ngdb_ps(PS_INSERT);
     if (!stmt) return STORAGE_PUT_FAILED;
     BIND_ID(stmt, 1);
     BIND_PK(stmt, 2);
@@ -352,13 +361,17 @@ static storage_put_t insert_event(const event_t *ev) {
     sqlite3_bind_text(stmt, 6, ev->content ? ev->content : "", -1, SQLITE_STATIC);
     ngdb_bind_hex(stmt, 7, ev->sig, sigb, sizeof sigb);
     const bool mem = ngdb_tag_memory();
-    const uint64_t mseq = mem ? ngdb_seq_take() : 0;
-    if (mem) sqlite3_bind_int64(stmt, 8, (sqlite3_int64) mseq);
+    const uint64_t mseq = mem || sharded ? ngdb_seq_take() : 0;
+    if (mseq) sqlite3_bind_int64(stmt, 8, (sqlite3_int64) mseq);
     else sqlite3_bind_null(stmt, 8);
     rc = sqlite3_step(stmt);
     int changes = sqlite3_changes(ngdb_conn);
     sqlite3_reset(stmt);
     if (rc != SQLITE_DONE) {
+        if (sharded && rc == SQLITE_BUSY) {
+            put_busy = true;
+            return STORAGE_PUT_FAILED;
+        }
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return STORAGE_PUT_FAILED;
     }
@@ -366,7 +379,7 @@ static storage_put_t insert_event(const event_t *ev) {
     ngdb_gen_touch(ev->kind);
     /* The event row exists: index its tags. A
      * failed tag index fails the insert; the writer rolls the batch back. */
-    sqlite3_int64 seq = mem ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
+    sqlite3_int64 seq = mseq ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
     put_seq_last = (int64_t) seq;
     seq_inserted((int64_t) seq);
     if (mem) {
@@ -535,9 +548,10 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
 /* Run a prepared DELETE to completion and finalize it. true on success,
  * *deleted (if not NULL) = rows changed. */
 static bool run_delete(sqlite3_stmt *stmt, size_t *deleted) {
+    storage_dsht_event_changes();
     bool ok = sqlite3_step(stmt) == SQLITE_DONE;
     if (!ok) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
-    else if (deleted) *deleted = (size_t) sqlite3_changes(ngdb_conn);
+    else if (deleted) *deleted = (size_t) storage_dsht_event_changes();
     sqlite3_finalize(stmt);
     ngdb_mem_settle();
     return ok;
@@ -545,7 +559,7 @@ static bool run_delete(sqlite3_stmt *stmt, size_t *deleted) {
 
 static bool prepare(const char *sql, sqlite3_stmt **stmt) {
     *stmt = NULL;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, stmt, NULL) == SQLITE_OK) return true;
+    if (ngdb_prepare(sql, -1, stmt, NULL) == SQLITE_OK) return true;
     fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
     return false;
 }
@@ -741,8 +755,9 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
                 const char *id = (const char *) sqlite3_column_text(sel, 0);
                 if (forget && id) forget(id);
                 sqlite3_bind_int64(del, 1, (sqlite3_int64) c[i].seq);
+                storage_dsht_event_changes();
                 ok = sqlite3_step(del) == SQLITE_DONE;
-                total += (size_t) sqlite3_changes(ngdb_conn);
+                total += (size_t) storage_dsht_event_changes();
                 sqlite3_reset(del);
             } else if (rc != SQLITE_DONE) ok = false;
             sqlite3_reset(sel);
@@ -841,8 +856,9 @@ bool ngdb_delete_by_id(const char *id, size_t *deleted) {
     if (!stmt) return false;
     uint8_t idb[32];
     ngdb_bind_hex(stmt, 1, id, idb, sizeof idb);
+    storage_dsht_event_changes();
     int rc = sqlite3_step(stmt);
-    if (deleted) *deleted = rc == SQLITE_DONE ? (size_t) sqlite3_changes(ngdb_conn) : 0;
+    if (deleted) *deleted = rc == SQLITE_DONE ? (size_t) storage_dsht_event_changes() : 0;
     sqlite3_reset(stmt);
     ngdb_mem_settle();
     return rc == SQLITE_DONE;

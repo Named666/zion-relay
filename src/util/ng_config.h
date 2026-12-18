@@ -1,9 +1,9 @@
-/* ng_config - the runtime configuration contract (nostrogotho.conf).
+/* ng_config - the runtime configuration contract (zionrelay.conf).
  *
  * File format: one "key = value" per line; '#' starts a comment; blank
  * lines are ignored; surrounding whitespace is trimmed. Every key, its
  * range and its default is in the table in ng_config.c and documented in
- * nostrogotho.conf. Unknown keys and invalid values are errors (the relay
+ * zionrelay.conf. Unknown keys and invalid values are errors (the relay
  * refuses to start). Byte values accept K/M/G (binary) suffixes; thread
  * and backlog values also accept "auto" (stored as 0).
  *
@@ -130,7 +130,22 @@ typedef struct {
     "wss://nostr.data.haus,wss://freelay.sovbit.host,wss://relay.angor.io," \
     "wss://relay.nos.social"
 #define NG_DEFAULT_ACQUIRE_RELAY_COUNT 7
+#define NG_DSHT_PEERS 16
 typedef struct {
+    char key[65], url[256];
+    bool local_only;             /* a local range, never a delivery destination */
+} ng_dsht_peer_t;
+typedef struct {
+    int replicas, count;         /* -1 is unset; replicas are additional clockwise holders */
+    int local_replicas, startup_timeout;
+    ng_dsht_peer_t peers[NG_DSHT_PEERS];
+} ng_dsht_t;
+
+static inline bool ng_dsht_enabled(const ng_dsht_t *dsht) {
+    return dsht->count || dsht->replicas >= 0;
+}
+typedef struct {
+    ng_dsht_t dsht;              /* admitted storage peers, independent of public acquisition */
     int enabled;                /* acquire: 0 = off (default), 1 = on; wot = on and no explicit acquire line: 1 (XΞS t91u) */
     bool enabled_set;           /* an acquire line was read: it wins over the wot default */
     char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma- or space-separated URLs */
@@ -145,7 +160,7 @@ typedef struct {
     int history_secs;           /* acquire_history_secs: how far back acquisition reaches (XΞS t95u); 0 = all time */
     int reconnect_min_ms;       /* acquire_reconnect_min_ms: first reconnect delay */
     int reconnect_max_ms;       /* acquire_reconnect_max_ms: backoff cap */
-    int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: restart since = newest stored created_at - overlap */
+    int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: resume from each upstream's cursor minus overlap */
     /* targeted subscriptions (Phase C): authors of interest = these roots
      * and whom they follow, asked of the relays their relay evidence names */
     char interest[NG_ACQ_MAX_RELAYS * 65]; /* acquire_interest (repeatable): hex pubkeys, comma-separated */
@@ -160,7 +175,7 @@ typedef struct {
                                  * (its successor list, nearest latency ring first; default 3; 0 = off: every
                                  * configured upstream asks for the authors without NIP-65 relays), XΞS t98u */
     int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
-    int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
+    int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1) or only targeted (0, default) */
     int fetch_misses;           /* acquire_fetch_misses: ask the upstreams for ids / profiles a REQ missed locally (1, default) */
     int repair_secs;            /* acquire_repair_secs: NIP-77 repair of the acquire_filter window every N s per upstream (0 = off, default) */
     int repair_window_secs;     /* acquire_repair_window_secs: the window repaired (since = now - window) */
@@ -200,7 +215,7 @@ typedef struct {
 typedef struct {
     int enabled;                /* wot: on (default) | off */
     int depth;                  /* wot_depth: 0 owner + admins | N rings 0..N, up to NG_WOT_MAX_DEPTH (default 3; 6 generally covers the network, XΞS t98u) */
-    int vouches;                /* wot_vouches: depth >= 2, followers needed one hop inward (default 3, 0 = none) */
+    int vouches;                /* wot_vouches: depth >= 2, followers needed one hop inward (default 2, 0 = none) */
     int refresh_interval;       /* wot_refresh_interval: seconds between full rebuilds and fetches of missing lists (1 hour) */
 } ng_wot_t;
 /* Mirroring (docs/ARCHITECTURE.md "Mirroring"): one upstream per `mirror`
@@ -226,10 +241,10 @@ ng_status_t ng_mirror_parse(const char *line, ng_mirror_t *out);
 bool ng_mirror_get(const char *list, int i, ng_mirror_t *out);
 int ng_mirror_count(const char *list);
 
-#define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
+#define NG_SOFTWARE_URL "https://github.com/Named666/zionrelay"
 #define NG_VERSION      "0.01"
 /* NIP-11 name / description defaults (relay_name / relay_description). */
-#define NG_DEFAULT_NAME        "Nostrogotho Relay"
+#define NG_DEFAULT_NAME        "Zion Relay"
 #define NG_DEFAULT_DESCRIPTION "A Nostr DSHT Relay."
 
 typedef struct {

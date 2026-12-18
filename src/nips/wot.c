@@ -28,7 +28,7 @@
  * Build: one thread with its own read-only connection. start() waits for
  * the first build, so the relay never serves (nor resumes a live handover)
  * without a snapshot. Rebuilt when a stored kind 3 / 5 / 62 comes from a
- * key whose list is part of the graph (on_event_committed, writer thread:
+ * key whose list is part of the graph (on_event_visible, writer thread:
  * one probe and an atomic flag), at most every max(1 s, 10 x the last build
  * time), and in full every wot_refresh_interval. Trust-first fetch (XΞS
  * t92u): after every build, and every FETCH_RETRY_MS while lists are
@@ -55,10 +55,12 @@
 #include "nip86.h"
 #include "nip17.h"
 #include "crypto.h"
+#include "event_tags.h"
 #include "hex.h"
 #include "json_lite.h"
 #include "ng_config.h"
 #include "platform/ng_atomic.h"
+#include "ratelimit.h"
 
 #define CHUNK        500                /* authors per kind-3 scan */
 #define SCAN_CAP     100000
@@ -69,21 +71,26 @@
 #define RINGS        (NG_WOT_MAX_DEPTH + 1)   /* rings 0..1000 (XΞS t98u: up to 1000; 6 generally covers the network) */
 #define HAS_LIST     0x8000
 
-/* ---- the snapshot: open addressing on the first 8 key bytes ------------ */
+/* ---- the snapshot: open addressing with full pubkey equality ------------ */
 typedef struct { uint8_t k[32]; uint16_t hop; } slot_t;     /* hop = level + 1 (0 = empty), | HAS_LIST */
 typedef struct {
     slot_t *s;
     size_t cap, n, n_hop[RINGS + 1], lists, missing;
     int top;                            /* the largest hop with keys (interest_authors stops there) */
     long long built_at;
+    time_t expires;                     /* earliest expiration of a list used in this graph */
     unsigned build_ms;
 } snap_t;
 
-static uint64_t h8(const uint8_t k[32]) { uint64_t h; memcpy(&h, k, 8); return h * 0x9E3779B97F4A7C15ull; }
+static size_t key_slot(const uint8_t k[32], size_t cap) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 32; i++) h = (h ^ k[i]) * 1099511628211ull;
+    return (size_t) (h ^ (h >> 29)) & (cap - 1);
+}
 
 static slot_t *snap_find(const snap_t *t, const uint8_t k[32]) {
     if (!t || !t->cap) return NULL;
-    for (size_t i = (size_t) h8(k) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
+    for (size_t i = key_slot(k, t->cap);; i = (i + 1) & (t->cap - 1)) {
         if (!t->s[i].hop) return NULL;
         if (!memcmp(t->s[i].k, k, 32)) return &t->s[i];
     }
@@ -95,7 +102,7 @@ static bool snap_grow(snap_t *t) {
     if (!s) return false;
     for (size_t i = 0; i < t->cap; i++) {
         if (!t->s[i].hop) continue;
-        size_t j = (size_t) h8(t->s[i].k) & (cap - 1);
+        size_t j = key_slot(t->s[i].k, cap);
         while (s[j].hop) j = (j + 1) & (cap - 1);
         s[j] = t->s[i];
     }
@@ -112,7 +119,7 @@ static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
         return e;
     }
     if ((t->n + 1) * 2 > t->cap && !snap_grow(t)) return NULL;
-    size_t i = (size_t) h8(k) & (t->cap - 1);
+    size_t i = key_slot(k, t->cap);
     while (t->s[i].hop) i = (i + 1) & (t->cap - 1);
     memcpy(t->s[i].k, k, 32);
     t->s[i].hop = (uint16_t) hop;
@@ -123,27 +130,27 @@ static slot_t *snap_put(snap_t *t, const uint8_t k[32], int hop) {
 
 static void snap_free(snap_t *t) { if (t) { free(t->s); free(t); } }
 
-/* ---- vote counts: 8-byte key prefix, one vote per list, the ring that first reached the key */
-typedef struct { uint64_t k; uint32_t votes, last; int ring; } vote_t;
+/* A follow list can name arbitrary 32-byte values. A shared prefix is never
+ * evidence for another key. ring == 0 marks an unused slot. */
+typedef struct { uint8_t k[32]; uint32_t votes, last; int ring; } vote_t;
 typedef struct { vote_t *v; size_t cap, n; } votes_t;
 
-static vote_t *votes_get(votes_t *m, uint64_t k) {
-    k |= 1;
+static vote_t *votes_get(votes_t *m, const uint8_t k[32], int ring) {
     if ((m->n + 1) * 2 > m->cap) {
         size_t cap = m->cap ? m->cap * 2 : 4096;
         vote_t *nv = (vote_t *) calloc(cap, sizeof *nv);
         if (!nv) return NULL;
         for (size_t i = 0; i < m->cap; i++) {
-            if (!m->v[i].k) continue;
-            size_t j = (size_t) (m->v[i].k * 0x9E3779B97F4A7C15ull) & (cap - 1);
-            while (nv[j].k) j = (j + 1) & (cap - 1);
+            if (!m->v[i].ring) continue;
+            size_t j = key_slot(m->v[i].k, cap);
+            while (nv[j].ring) j = (j + 1) & (cap - 1);
             nv[j] = m->v[i];
         }
         free(m->v); m->v = nv; m->cap = cap;
     }
-    size_t i = (size_t) (k * 0x9E3779B97F4A7C15ull) & (m->cap - 1);
-    while (m->v[i].k && m->v[i].k != k) i = (i + 1) & (m->cap - 1);
-    if (!m->v[i].k) { m->v[i].k = k; m->n++; }
+    size_t i = key_slot(k, m->cap);
+    while (m->v[i].ring && memcmp(m->v[i].k, k, 32)) i = (i + 1) & (m->cap - 1);
+    if (!m->v[i].ring) { memcpy(m->v[i].k, k, 32); m->v[i].ring = ring; m->n++; }
     return &m->v[i];
 }
 
@@ -154,11 +161,16 @@ static void each_p(const char *tags, size_t len, void (*cb)(const uint8_t k[32],
     jstr_t arr = jl_str_n(tags, len), tag, el;
     for (size_t o = 0; (o = jl_next(arr, o, NULL, &tag)) != 0;) {
         if (tag.len < 2 || tag.buf[0] != '[') continue;
-        size_t t = jl_next(tag, 0, NULL, &el);
-        if (!t || el.len != 3 || memcmp(el.buf, "\"p\"", 3)) continue;
-        if (!jl_next(tag, t, NULL, &el) || el.len != 66 || el.buf[0] != '"') continue;
+        if (!tag_named(tag, "p", &el) || !el.buf || el.buf[0] != '"') continue;
+        char decoded[64 * 6 + 2];
+        const char *pk = el.buf + 1;
+        if (el.len != 66) {
+            size_t n;
+            if (el.len > sizeof decoded || !jl_unescape(el, decoded, &n) || n != 64) continue;
+            pk = decoded;
+        }
         uint8_t k[32];
-        if (hex_decode(el.buf + 1, 32, k)) cb(k, arg);
+        if (hex_decode(pk, 32, k)) cb(k, arg);
     }
 }
 
@@ -174,7 +186,7 @@ static ng_atomic_ullong c_builds, c_refused;
 static int depth(void) { return ng_cfg()->wot.depth; }
 bool wot_enforced(void) { return ng_cfg()->wot.enabled != 0; }
 
-/* Level (ring) of a key in the current snapshot: 0..6, -1 not in the graph, -2 no snapshot. */
+/* Level (ring) of a key in the current snapshot: 0..depth, -1 absent, -2 no snapshot. */
 static int level_of(const uint8_t k[32]) {
     pthread_rwlock_rdlock(&lock);
     int l = -2;
@@ -238,12 +250,16 @@ static build_t *bcur;                   /* the build in progress (the scan callb
 static void add_vote(const uint8_t k[32], void *arg) {
     build_t *b = (build_t *) arg;
     if (snap_find(b->t, k)) return;                 /* accepted at this ring or nearer */
-    vote_t *v = votes_get(&b->votes, h8(k));
-    if (!v) { b->oom = true; return; }
-    if (!v->ring) v->ring = b->level;             /* its shortest hop */
-    if (v->ring != b->level || v->last == b->list_no) return;   /* judged (rejected) at a nearer ring; one vote per list */
-    v->last = b->list_no;
-    if (++v->votes == b->need && !snap_put(b->t, k, b->level + 1)) b->oom = true;
+    if (b->need > 1) {
+        vote_t *v = votes_get(&b->votes, k, b->level);
+        if (!v) { b->oom = true; return; }
+        if (v->ring != b->level || v->last == b->list_no) return;  /* shortest hop, one vote per list */
+        v->last = b->list_no;
+        if (++v->votes != b->need) return;
+    }
+    char hex[65];
+    hex_encode(k, 32, hex);
+    if (!nip86_pubkey_ban_reason(hex) && !snap_put(b->t, k, b->level + 1)) b->oom = true;
 }
 
 static void on_list(const char *json, const event_t *ev) {
@@ -252,8 +268,13 @@ static void on_list(const char *json, const event_t *ev) {
     uint8_t a[32];
     if (!b || !ev || ev->kind != 3 || !hex_decode(ev->pubkey, 32, a)) return;
     slot_t *e = snap_find(b->t, a);
-    if (!e || (e->hop & HOP_MASK) != b->level) return;    /* not in the previous ring (ring r is hop r + 1) */
-    if (!(e->hop & HAS_LIST)) b->t->lists++;
+    if (!e || e->hop != b->level) return;   /* wrong ring or already saw this author's newest list */
+    time_t at;
+    if (event_expiration(ev, &at)) {
+        if (at <= time(NULL)) return;
+        if (!b->t->expires || at < b->t->expires) b->t->expires = at;
+    }
+    b->t->lists++;
     e->hop |= HAS_LIST;
     b->list_no++;
     each_p(ev->tags_json, ev->tags_json_len, add_vote, b);
@@ -261,14 +282,19 @@ static void on_list(const char *json, const event_t *ev) {
 
 /* Scan the newest kind 3 of these authors into on_list. */
 static bool scan_lists(char **authors, size_t n) {
-    for (size_t i = 0; i < n; i += CHUNK) {
+    const ng_limits_t *lim = ng_lim();
+    size_t chunk = CHUNK;
+    if (chunk > (size_t) lim->max_filter_items) chunk = (size_t) lim->max_filter_items;
+    if (chunk > (size_t) lim->max_req_authors) chunk = (size_t) lim->max_req_authors;
+    if (!chunk) return false;
+    for (size_t i = 0; i < n; i += chunk) {
         filter_t f;
         int kind = 3;
         memset(&f, 0, sizeof f);
         f.kinds = &kind; f.kinds_count = 1;
-        f.authors = authors + i; f.authors_count = n - i < CHUNK ? n - i : CHUNK;
+        f.authors = authors + i; f.authors_count = n - i < chunk ? n - i : chunk;
         bool over = false;
-        if (store->scan_records(&f, SCAN_CAP, on_list, &over) != NG_OK) return false;
+        if (store->scan_records(&f, SCAN_CAP, on_list, &over) != NG_OK || over) return false;
     }
     return true;
 }
@@ -302,13 +328,17 @@ static int last_list_level(void) { return depth() >= 2 ? depth() - 1 : 0; }
 
 /* Ring 0: the owner and the NIP-86 admins (hex, comma or space separated). */
 static bool put_level0(snap_t *t) {
-    if (!snap_put(t, owner_key, 1)) return false;
+    if (!nip86_pubkey_ban_reason(owner_hex) && !snap_put(t, owner_key, 1)) return false;
     const char *p = ng_info()->nip86_admins;
     while (*p) {
         while (*p == ',' || *p == ' ' || *p == '\t') p++;
         size_t n = strcspn(p, ", \t");
         uint8_t k[32];
-        if (n == 64 && hex_decode(p, 32, k) && !snap_put(t, k, 1)) return false;
+        if (n == 64 && hex_decode(p, 32, k)) {
+            char hex[65];
+            hex_encode(k, 32, hex);
+            if (!nip86_pubkey_ban_reason(hex) && !snap_put(t, k, 1)) return false;
+        }
         p += n;
     }
     return true;
@@ -322,18 +352,24 @@ static snap_t *build(void) {
     int vouches = ng_cfg()->wot.vouches;
     b.t = (snap_t *) calloc(1, sizeof *b.t);
     if (!b.t) return NULL;
-    bool ok = put_level0(b.t);
+    /* Every batch and every hop must see the same committed follow lists. */
+    int64_t seq;
+    bool use_snapshot = depth() && store->read_begin && store->read_end;
+    bool reading = use_snapshot && store->read_begin(&seq);
+    bool ok = (!use_snapshot || reading) && put_level0(b.t);
     bcur = &b;
     for (int lvl = 1; ok && !b.oom && lvl <= depth(); lvl++) {
         b.level = lvl; b.last_ring = lvl;
         b.need = lvl >= 2 && vouches > 1 ? (uint32_t) vouches : 1;
         size_t n = 0;
         char **authors = keys_at(b.t, lvl, &n);         /* ring lvl - 1 (hop lvl): the vouchers */
-        ok = authors && scan_lists(authors, n);
+        if (!authors || n != b.t->n_hop[lvl]) b.oom = true;
+        ok = !b.oom && scan_lists(authors, n);
         if (authors) keys_free(authors, n);
         if (b.votes.cap * sizeof(vote_t) > b.peak_votes) b.peak_votes = b.votes.cap * sizeof(vote_t);
         if (!b.t->n_hop[lvl + 1]) break;              /* this ring added no one: nothing further out */
     }
+    if (reading) store->read_end();
     free(b.votes.v);                                 /* kept across rings: who was judged where */
     bcur = NULL;
     if (!ok || b.oom) {
@@ -365,17 +401,35 @@ static void publish(snap_t *t) {
     ng_atomic_fetch_add(&c_builds, 1);
 }
 
-/* Ask the upstreams for missing lists (nearest levels first), when acquisition can. */
-static void fetch_missing(const snap_t *t) {
-    if (!t) return;
+/* The interest cap makes the order matter too. A replacement or promotion
+ * can change the chosen authors without changing the size of the graph. */
+static bool interest_changed(const snap_t *a, const snap_t *b) {
+    if (!a || !a->built_at || a->n != b->n || a->cap != b->cap) return true;
+    for (size_t i = 0; i < a->cap; i++) {
+        if ((a->s[i].hop & HOP_MASK) != (b->s[i].hop & HOP_MASK)) return true;
+        if (a->s[i].hop && memcmp(a->s[i].k, b->s[i].k, 32)) return true;
+    }
+    return false;
+}
+
+/* Walk missing lists in ring order, one bounded batch at a time. An
+ * unavailable first batch must not starve every author after it. */
+static void fetch_missing(const snap_t *t, size_t *cursor) {
+    if (!t || *cursor >= t->missing) *cursor = 0;
     nip_fetch_authors_fn fetch = nip_plugin_fetch_authors();
-    if (!t->missing || !fetch) return;
+    if (!t || !t->missing || !fetch) return;
     char (*a)[65] = (char (*)[65]) malloc(FETCH_MAX * sizeof *a);
     if (!a) return;
+    size_t skip = *cursor;
     int n = 0;
-    for (int hop = 1; hop <= last_list_level() + 1; hop++)
-        for (size_t i = 0; i < t->cap && n < FETCH_MAX; i++)
-            if (t->s[i].hop == hop) hex_encode(t->s[i].k, 32, a[n++]);        /* hop without HAS_LIST */
+    for (int hop = 1; hop <= last_list_level() + 1 && hop <= t->top && n < FETCH_MAX; hop++)
+        for (size_t i = 0; i < t->cap && n < FETCH_MAX; i++) {
+            if (t->s[i].hop != hop) continue;   /* excludes HAS_LIST */
+            if (skip) { skip--; continue; }
+            hex_encode(t->s[i].k, 32, a[n++]);
+        }
+    *cursor += (size_t) n;
+    if (*cursor >= t->missing) *cursor = 0;
     if (n && fetch((const char (*)[65]) a, n)) fprintf(stderr, "wot: asked the upstreams for %d missing follow list(s)\n", n);
     free(a);
 }
@@ -388,10 +442,10 @@ static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 
 static void *wot_main(void *arg) {
     (void) arg;
-    bool db = !store->thread_open || store->thread_open(true);
-    if (!db) fprintf(stderr, "wot: no read connection; trust stays at the owner\n");
+    bool db = !store->thread_open;
     long long next_full = 0, next_ok = 0, next_fetch = 0;
-    size_t last_n = 0;
+    size_t fetch_cursor = 0;
+    uint64_t ban_gen = rl_pubkey_ban_generation();
     char admins[sizeof ng_info()->nip86_admins] = "";
     for (;;) {
         long long t = now_ms();
@@ -399,27 +453,36 @@ static void *wot_main(void *arg) {
             snprintf(admins, sizeof admins, "%s", ng_info()->nip86_admins);
             ng_atomic_store(&dirty, true);
         }
-        bool full = t >= next_full, again = ng_atomic_load(&dirty) && t >= next_ok;
-        if (db && (full || again)) {
+        uint64_t bans = rl_pubkey_ban_generation();
+        if (ban_gen != bans || (cur->expires && cur->expires <= time(NULL))) ng_atomic_store(&dirty, true);
+        if (t >= next_ok && (t >= next_full || ng_atomic_load(&dirty))) {
+            ban_gen = bans;
             ng_atomic_store(&dirty, false);
-            snap_t *s = build();
+            if (!db) db = store->thread_open(true);
+            snap_t *s = db ? build() : NULL;
             if (s) {
-                fetch_missing(s);                        /* trust first: the nearest missing lists */
-                next_fetch = now_ms() + FETCH_RETRY_MS;
+                bool changed = interest_changed(cur, s);
+                publish(s);    /* Replies can arrive immediately. Admit new authors before asking. */
+                if (changed) nip_plugin_interest_bump();
+                /* The host starts acquisition after nip_plugins_start returns.
+                 * Keep the first batch for a connected upstream. */
+                if (!first_done) next_fetch = now_ms() + 1000;
+                else {
+                    fetch_missing(s, &fetch_cursor);
+                    next_fetch = now_ms() + FETCH_RETRY_MS;
+                }
                 long long gap = (long long) s->build_ms * 10;
                 next_ok = now_ms() + (gap > 1000 ? gap : 1000);
-                bool grew = s->n != last_n;
-                last_n = s->n;
-                publish(s);
-                if (grew) nip_plugin_interest_bump();    /* the acquirer refreshes its by-author lists */
+                next_full = now_ms() + (long long) ng_cfg()->wot.refresh_interval * 1000;
             } else {
+                if (!db) fprintf(stderr, "wot: no read connection; retrying in 5 seconds\n");
+                ng_atomic_store(&dirty, true);
                 next_ok = now_ms() + 5000;
             }
-            if (full) next_full = now_ms() + (long long) ng_cfg()->wot.refresh_interval * 1000;
         }
         if (db && now_ms() >= next_fetch) {            /* upstreams may have opened since: ask again */
             next_fetch = now_ms() + FETCH_RETRY_MS;
-            fetch_missing(cur);                          /* only this thread replaces cur */
+            fetch_missing(cur, &fetch_cursor);           /* only this thread replaces cur */
         }
         pthread_mutex_lock(&mu);
         if (!first_done) { first_done = true; pthread_cond_broadcast(&cv); }
@@ -510,14 +573,19 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     return false;
 }
 
-/* Writer thread: a list that is part of the graph changed. */
-static void on_event_committed(const event_t *ev, bool stored, void *ctx) {
+/* Signal only after COMMIT. The graph reader uses another connection and
+ * could otherwise consume the refresh while the old list is still visible. */
+static void on_event_visible(const event_t *ev, void *ctx) {
     (void) ctx;
-    if (!stored || (ev->kind != 3 && ev->kind != 5 && ev->kind != 62) || !wot_enforced()) return;
+    if ((ev->kind != 3 && ev->kind != 5 && ev->kind != 62 && ev->kind != 10084) || !wot_enforced()) return;
+    if (ev->kind != 3) {
+        const char *self = crypto_relay_pubkey();
+        if (self && !strcmp(self, ev->pubkey)) { ng_atomic_store(&dirty, true); return; }
+    }
     uint8_t k[32];
     if (!hex_decode(ev->pubkey, 32, k)) return;
     int l = level_of(k);
-    if (l >= 0 && l <= last_list_level()) ng_atomic_store(&dirty, true);
+    if (l >= 0 && l <= (ev->kind == 10084 ? 0 : last_list_level())) ng_atomic_store(&dirty, true);
 }
 
 static nip_plugin_t wot_plugin = {
@@ -525,7 +593,7 @@ static nip_plugin_t wot_plugin = {
     .init = init,
     .accept_publish = accept_publish,
     .can_export = can_export,
-    .on_event_committed = on_event_committed,
+    .on_event_visible = on_event_visible,
     .start = start,
     .stop = stop,
 };

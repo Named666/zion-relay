@@ -7,7 +7,7 @@
 #include <time.h>
 #include "json_lite.h"
 #include "relay_conn.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "nip01.h"
 #include "storage.h"
 #include "json_util.h"
@@ -43,7 +43,8 @@
  *   commit_check                 the writer thread
  *   can_export                   any thread (the mirror push loop)
  *   http_match, http_serve       a loop thread; the reply from any thread
- *   on_event_committed           the writer thread, after dispatch
+ *   on_event_committed           the writer thread, after dispatch inside the transaction
+ *   on_event_visible             the writer thread, after a successful commit
  *   start / stop                 the main thread; start after the workers
  *                                and the writer run, stop before they stop
  * Ownership: hook arguments are borrowed for the call; build_count and
@@ -195,6 +196,10 @@ typedef struct nip_plugin {
      * replaceable that replaced an older one), false when it was rejected or
      * was a duplicate. */
     void (*on_event_committed)(const event_t *event, bool stored, void *ctx);
+
+    /* A new persistent event committed successfully. Readers on other
+     * connections may now refresh their view of the database. */
+    void (*on_event_visible)(const event_t *event, void *ctx);
 
     /* Background work (the NIP-05 verifier). start: after the workers and
      * the writer run; false aborts startup. stop: before they stop. */

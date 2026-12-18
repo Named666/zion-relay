@@ -1,6 +1,6 @@
 # Platform contract
 
-nostrogotho's own code (everything outside `thirdparty/`) is written against
+zionrelay's own code (everything outside `thirdparty/`) is written against
 one explicit contract. Anything outside it is a bug.
 
 | Layer | What we rely on | Where it is spelled |

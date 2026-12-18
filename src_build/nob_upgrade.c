@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,7 +141,7 @@ static int usage(void)
     nob_log(INFO, "Usage: ./nob upgrade [--db FILE] [--status FILE] [--pid N] [--install PATH] [--timeout SECS] [--no-build]");
     nob_log(INFO, "  Builds the relay, checks it against the running relay's config and handover format,");
     nob_log(INFO, "  replaces its binary atomically and live-restarts it without closing connections.");
-    nob_log(INFO, "  --db FILE      the running relay's database (default $DATABASE_URL, else ./nostrogotho.sqlite);");
+    nob_log(INFO, "  --db FILE      the running relay's database (default $DATABASE_URL, or find its status in ./storage);");
     nob_log(INFO, "                 its status file is <FILE>.status");
     nob_log(INFO, "  --status FILE  the status file itself");
     nob_log(INFO, "  --pid N        the relay's pid (default: from the status file)");
@@ -169,11 +170,20 @@ int main(int argc, char **argv)
     char newabs[4096];
     if (!realpath(newbin, newabs)) { nob_log(ERROR, "no new binary at %s (build it first, or drop --no-build)", newbin); return 1; }
     newbin = newabs;                       /* the check runs in the relay's directory */
-    if (!db || !*db) db = "./nostrogotho.sqlite";
-
     char status_path[4200];
     if (status_arg) snprintf(status_path, sizeof status_path, "%s", status_arg);
-    else snprintf(status_path, sizeof status_path, "%s.status", db);
+    else if (db && *db) snprintf(status_path, sizeof status_path, "%s.status", db);
+    else {
+        glob_t matches = {0};
+        int found = glob("./storage/*.sqlite.status", 0, NULL, &matches);
+        bool unique = !found && matches.gl_pathc == 1;
+        if (unique) snprintf(status_path, sizeof status_path, "%s", matches.gl_pathv[0]);
+        globfree(&matches);
+        if (!unique) {
+            nob_log(ERROR, "could not identify a single relay status in ./storage; supply --db or --status");
+            return 1;
+        }
+    }
 
     status_t st;
     if (!read_status(status_path, &st)) {

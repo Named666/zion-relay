@@ -21,8 +21,8 @@
  *              its subscriptions, parses JSON, verifies signatures, runs REQ
  *              queries on its own read-only SQLite connection and matches
  *              broadcasts.
- *   Writer     exactly ONE thread owning the only read-write SQLite
- *              connection (ngb_writer.h).
+ *   Writers    one per resident shard, with shared commit coordination
+ *              and a self writer for metadata and handoff (ngb_writer.h).
  *
  * Cross-thread traffic is batched in both directions:
  *   loop -> worker: messages are queued per worker during a loop iteration and
@@ -38,7 +38,7 @@
  * (last broadcasts) -> the loops save every WebSocket and exit -> the
  * database closes -> exec with the saved state in a memfd
  * (NG_HANDOVER_FD). The next image restores the sockets before serving.
- * One writer at every moment: the old one has stopped before the exec.
+ * All writers have stopped before exec.
  * ============================================================================ */
 #include "platform/ng_platform.h"
 #include <pthread.h>
@@ -68,6 +68,7 @@
 #include "projector.h"
 #include "qcache.h"
 #include "ngb_writer.h"
+#include "storage_dsht.h"
 #include "ngws/ngws.h"
 #include "ratelimit.h"
 #include "platform/ng_atomic.h"
@@ -97,6 +98,7 @@ static ng_config_t opt;
 
 /* ---------------------------------------------------------------- state -- */
 static ngws_server_t *srv;              /* set once in server_run */
+static ng_atomic_bool listening, shard_failure;
 static int n_shards = 1;                /* workers running; immutable while loops run */
 static int n_query;                     /* query threads running (0: queries inline on the workers) */
 static ng_atomic_ullong next_conn_id = { 1 };   /* round-robin shard assignment */
@@ -152,21 +154,21 @@ static size_t metrics_text(char *b, size_t cap) {
     ngws_stats_t ns; memset(&ns, 0, sizeof ns); if (srv) ngws_server_stats(srv, &ns);
     size_t n = 0;
 #define M(name, type, help, val) do { if (n < cap) n += (size_t) snprintf(b + n, cap - n, \
-        "# HELP nostrogotho_" name " " help "\n# TYPE nostrogotho_" name " " type "\nnostrogotho_" name " %llu\n", \
+        "# HELP zionrelay_" name " " help "\n# TYPE zionrelay_" name " " type "\nzionrelay_" name " %llu\n", \
         (unsigned long long) (val)); } while (0)
 #define ML(name, label, val) do { if (n < cap) n += (size_t) snprintf(b + n, cap - n, \
-        "nostrogotho_" name "{" label "} %llu\n", (unsigned long long) (val)); } while (0)
+        "zionrelay_" name "{" label "} %llu\n", (unsigned long long) (val)); } while (0)
     M("connections", "gauge", "Open WebSocket connections.", ng_atomic_load(&stat_open_conns));
-    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_events_total EVENT messages answered, by outcome.\n"
-                                        "# TYPE nostrogotho_events_total counter\n");
+    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP zionrelay_events_total EVENT messages answered, by outcome.\n"
+                                        "# TYPE zionrelay_events_total counter\n");
     ML("events_total", "outcome=\"stored\"", rc.events_stored);
     ML("events_total", "outcome=\"duplicate\"", rc.events_duplicate);
     ML("events_total", "outcome=\"rejected\"", rc.events_rejected);
     M("reqs_total", "counter", "REQ messages received.", rc.reqs);
     M("counts_total", "counter", "COUNT messages received.", rc.counts);
     M("writer_queue_depth", "gauge", "Events waiting for the SQLite writer.", ngb_writer_depth());
-    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_shed_total Messages refused for overload, by stage.\n"
-                                        "# TYPE nostrogotho_shed_total counter\n");
+    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP zionrelay_shed_total Messages refused for overload, by stage.\n"
+                                        "# TYPE zionrelay_shed_total counter\n");
     ML("shed_total", "stage=\"inline\"", ng_atomic_load(&stat_shed_loop));
     ML("shed_total", "stage=\"admission\"", ng_atomic_load(&stat_shed_core));
     ML("shed_total", "stage=\"writer_full\"", ngb_writer_shed());
@@ -179,8 +181,8 @@ static size_t metrics_text(char *b, size_t cap) {
       M("wal_frames_total", "counter", "WAL pages appended by commits.", wf); }
     if (qcache_enabled()) {
         qcache_stats_t qs; qcache_stats(&qs);
-        if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_qcache_total Query cache lookups, by result.\n"
-                                            "# TYPE nostrogotho_qcache_total counter\n");
+        if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP zionrelay_qcache_total Query cache lookups, by result.\n"
+                                            "# TYPE zionrelay_qcache_total counter\n");
         ML("qcache_total", "result=\"hit\"", qs.hits);
         ML("qcache_total", "result=\"coalesced\"", qs.coalesced);
         ML("qcache_total", "result=\"miss\"", qs.misses);
@@ -193,7 +195,7 @@ static size_t metrics_text(char *b, size_t cap) {
         M("repair_runs_total", "counter", "NIP-77 repair runs started.", a.repair_runs);
         M("repair_need_total", "counter", "Events NIP-77 repair found missing here.", a.repair_need);
     }
-    if (n < cap) n += acquire_mirror_metrics(b + n, cap - n);   /* nostrogotho_mirror_*, per push upstream */
+    if (n < cap) n += acquire_mirror_metrics(b + n, cap - n);   /* zionrelay_mirror_*, per push upstream */
 #undef M
 #undef ML
     return n < cap ? n : cap;
@@ -284,7 +286,7 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
     char *doc = nostr_json ? relay_core_info_document() : NULL;   /* the running config, rendered now */
     if (doc) { ngws_http_respond(s, "200 OK", cors, "application/nostr+json", doc, strlen(doc)); free(doc); }
     else {
-        static const char msg[] = "nostrogotho relay: connect with a Nostr client (WebSocket)\n";
+        static const char msg[] = "zion relay: connect with a Nostr client (WebSocket)\n";
         ngws_http_respond(s, "200 OK", cors, "text/plain", msg, sizeof(msg) - 1);
     }
 }
@@ -307,7 +309,7 @@ static void sweep_run(ngws_task_t *t, ngws_loop_t *l) {
     ngws_loop_foreach_ws(l, sweep_one, NULL);
 }
 static void sweep_ips(void) {                     /* any thread */
-    if (!srv) return;
+    if (!ng_atomic_load(&listening)) return;
     for (int i = 0; i < n_io_loops; i++)
         if (!ng_atomic_exchange(&sweep_posted[i], true)) {
             sweep_task[i].run = sweep_run;
@@ -418,6 +420,7 @@ static void resume_run(ngws_task_t *t, ngws_loop_t *l) {
 
 static void on_worker_drained(int w) {           /* worker thread */
     (void) w;
+    if (!ng_atomic_load(&listening)) return;
     for (int i = 0; i < n_io_loops; i++)
         if (!ng_atomic_exchange(&resume_posted[i], true)) {
             resume_task[i].run = resume_run;
@@ -485,8 +488,9 @@ static void stats_log(void) {
  * which is the kernel's pick for --port 0. */
 static struct { int loops, backlog; } listen_info;
 static void on_listen(int port) {
-    fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d query=%d writer=1 backlog=%d\n",
-            port, listen_info.loops, n_shards, n_query, listen_info.backlog);
+    ng_atomic_store(&listening, true);
+    fprintf(stderr, "zion (ngws) listening on :%d  io_loops=%d workers=%d query=%d writer=%d backlog=%d\n",
+            port, listen_info.loops, n_shards, n_query, ngb_writer_count(), listen_info.backlog);
 }
 
 static long usable_cpus(void) {
@@ -597,48 +601,118 @@ static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool acq_ready;                 /* guarded by stop_mu */
 static bool projects_latched;          /* projection schema and thread are running */
 
-bool server_acquire_reload(const ng_config_t *next, const ng_config_t *previous) {
+static bool reload_projections(void *arg) {
+    return storage_runtime_projections(*(const bool *) arg);
+}
+
+static bool prepare_acquire_reload(void *arg) {
+    const ng_config_t *config = *(const ng_config_t **) arg;
+    return acquire_prepare(&config->acquire, config->mirror);
+}
+
+static bool shards_ready(void *arg) {
+    const ng_dsht_t *d = arg;
+    int required = 1 + (d->replicas < 0 ? 3 : d->replicas);
+    return ngb_writer_count() == required && storage_dsht_ready(required);
+}
+
+static bool refresh_acquire(const ng_config_t *next, const ng_config_t *previous, bool discovery) {
     bool ok = false;
     pthread_mutex_lock(&stop_mu);
-    if (!acq_ready) goto done;
-    storage_context_t *st = relay_core_storage();
-    if (!st) goto done;
-    bool enable_projects = next->acquire.enabled && !projects_latched;
-    if (st->thread_open && !st->thread_open(false)) goto done;
-    if (enable_projects) {
-        if (!storage_runtime_projections(true)) {
-            if (st->thread_close) st->thread_close();
+    if (!acq_ready) {
+        pthread_mutex_unlock(&stop_mu);
+        return false;
+    }
+    if (discovery) {
+        bool changed;
+        if (!ngb_writer_maintenance(acquire_members_changed, &changed)) goto done;
+        if (!changed) {
+            ok = true;
             goto done;
         }
+    }
+    if (ng_dsht_enabled(&next->acquire.dsht) != ng_dsht_enabled(&previous->acquire.dsht)) {
+        fprintf(stderr, "config reload: changing DSHT storage mode requires a restart\n");
+        goto done;
+    }
+    bool enable_projects = next->acquire.enabled && !projects_latched;
+    if (enable_projects) {
+        if (!ngb_writer_maintenance(reload_projections, &enable_projects)) goto done;
         projector_configure(true);
         if (!projector_start()) {
-            (void) storage_runtime_projections(false);
-            if (st->thread_close) st->thread_close();
+            bool enabled = false;
+            (void) ngb_writer_maintenance(reload_projections, &enabled);
             projector_configure(false);
             goto done;
         }
         projects_latched = true;
     }
     acquire_stop();
-    ok = acquire_prepare(&next->acquire, next->mirror) && acquire_start();
+    ok = ngb_writer_maintenance(prepare_acquire_reload, &next) && acquire_start();
     if (!ok) {
         acquire_stop();               /* discard a partly prepared new setup */
-        if (!acquire_prepare(&previous->acquire, previous->mirror) || !acquire_start()) {
+        if (!ngb_writer_maintenance(prepare_acquire_reload, &previous) || !acquire_start()) {
             acquire_stop();
             acq_ready = false;
             fprintf(stderr, "config reload: could not restore the previous acquisition sessions\n");
         }
         if (enable_projects) {
             projector_stop();
-            (void) storage_runtime_projections(false);
+            bool enabled = false;
+            (void) ngb_writer_maintenance(reload_projections, &enabled);
             projector_configure(false);
             projects_latched = false;
         }
     }
-    if (st->thread_close) st->thread_close();
 done:
+    if (discovery && ng_atomic_load(&listening) && next->acquire.dsht.startup_timeout) {
+        ng_dsht_t d = next->acquire.dsht;
+        if (!ok || !ngb_writer_maintenance(shards_ready, &d)) {
+            fprintf(stderr, "dsht: required shard layout unavailable, stopping\n");
+            ng_atomic_store(&shard_failure, true);
+            server_stop();
+        }
+    }
     pthread_mutex_unlock(&stop_mu);
     return ok;
+}
+
+bool server_acquire_reload(const ng_config_t *next, const ng_config_t *previous) {
+    return refresh_acquire(next, previous, false);
+}
+
+/* The WoT plugin builds its first snapshot after opening the local files.
+ * Let acquisition collect signed evidence before binding the public port. */
+static bool await_shards(void) {
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        const ng_config_t *config = ng_cfg();
+        ng_dsht_t d = config->acquire.dsht;
+        if (!d.startup_timeout) return true;
+        if (!refresh_acquire(config, config, true)) {
+            fprintf(stderr, "dsht: cannot prepare required shard layout\n");
+            return false;
+        }
+        if (ngb_writer_maintenance(shards_ready, &d)) return true;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - start.tv_sec >= d.startup_timeout) {
+            fprintf(stderr, "dsht: startup failed, need self plus %d admitted neighbors with writers, have %d neighbors\n",
+                    d.replicas < 0 ? 3 : d.replicas, ngb_writer_count() - 1);
+            return false;
+        }
+        sigset_t pending;
+        if (!sigpending(&pending) && (sigismember(&pending, SIGINT) || sigismember(&pending, SIGTERM))) return false;
+        struct timespec pause = {0, 500000000L};
+        nanosleep(&pause, NULL);
+    }
+}
+
+void server_refresh_members(void) {
+    if (!ng_atomic_load(&listening)) return;
+    const ng_config_t *config = ng_cfg();
+    if (config->acquire.enabled || ng_dsht_enabled(&config->acquire.dsht))
+        (void) refresh_acquire(config, config, true);
 }
 
 bool server_run(int port) {
@@ -707,16 +781,26 @@ bool server_run(int port) {
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
         if (srv && ok && !nip_plugins_start()) ok = false;      /* background plugin work (the NIP-05 verifier) */
+        /* Resolve cached identities with the first WoT snapshot before any
+         * upstream can submit new events during the initial rebalance. */
+        if (srv && ok && opt.acquire.dsht.startup_timeout && opt.wot.enabled) {
+            const ng_config_t *current = ng_cfg();
+            acquire_stop();
+            ok = ngb_writer_maintenance(prepare_acquire_reload, &current);
+        }
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
         else if (srv && ok) {
             pthread_mutex_lock(&stop_mu);
             acq_ready = true;
-            projects_latched = opt.acquire.enabled || opt.projections;
+            projects_latched = opt.acquire.enabled || opt.projections || (opt.wot.enabled && ng_dsht_enabled(&opt.acquire.dsht));
             pthread_mutex_unlock(&stop_mu);
         }
+        if (srv && ok && !await_shards()) ok = false;
         if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
         listen_info.loops = n_loops; listen_info.backlog = ngws_listen_backlog(&cfg);
         ok = ok && srv && ngws_server_run(srv);
+        ng_atomic_store(&listening, false);
+        if (ng_atomic_load(&shard_failure)) ok = false;
         free(handover_buf); handover_buf = NULL;
     }
 
@@ -759,6 +843,7 @@ static void sleep_ms(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 
  * is bounded; after a bound the next step runs anyway (a step that cannot
  * finish loses at most the connections it holds, never a commit). */
 bool server_stop_for_restart(void) {
+    if (!ng_atomic_load(&listening)) return false;
     ngws_server_t *s = __atomic_load_n(&srv, __ATOMIC_ACQUIRE);
     if (!s) return false;
     /* Plugin threads first, while every connection is still served: a NIP-05

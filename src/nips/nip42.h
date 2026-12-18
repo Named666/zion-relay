@@ -5,7 +5,7 @@
 #include <time.h>
 #include "json_lite.h"
 #include "relay_conn.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 
 /* Create and track a NIP-42 challenge for a newly opened connection. */
 bool nip42_open(relay_conn_t *connection, char challenge[17]);

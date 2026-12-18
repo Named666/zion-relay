@@ -5,7 +5,7 @@
 src/*/hex.h               ctest:test_crypto ctest:test_json_util ctest:test_relay_wire nips
 src/*/json_lite.*         ctest:test_json_util ctest:test_relay_wire ctest:test_keyset nips core nip86
 src/*/json_util.*         ctest:test_json_util nips core nip_compat nip_compat_sqlite
-src/*/nostrogotho.*       ctest:test_json_util ctest:test_storage nips
+src/*/zionrelay.*       ctest:test_json_util ctest:test_storage nips
 src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch ctest:test_keyset nips tricks nip86
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
 src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
@@ -13,7 +13,11 @@ src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
 src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr tls zdr_live zdr_services plain_policy zdr_quiet
 src/*/ng_config.*         ctest:test_config_parse config reload mirror plain_policy wot
 src/*/ratelimit.*         ctest:test_ratelimit config reload nip86 plain_policy
-src/*/ring.*              ctest:test_ring segment
+src/*/ring.*              ctest:test_ring ctest:test_ring_replicas segment dsht acquire_ring
+src/*/dsht.*              dsht dsht_discovery dsht_production dsht_ten acquire_ring
+src/*/storage_dsht.*      dsht dsht_discovery dsht_production dsht_ten
+src/*/storage_participants.* dsht_discovery dsht_production acquire_ring
+zionrelay.conf            dsht_production config
 src/*/segment.*           segment export
 src/*/negentropy.*        negentropy nip77
 src/*/dedupe.*            dedupe dedupe_norecent nips
@@ -34,9 +38,10 @@ src/*/relay_body.*        nips qcache sub_release overload
 src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86 mirror zdr_live
 src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services plain_policy zdr_quiet
 src/*/projector.*         projections follow_list interest_share
-src/*/acquire*            acquire acquire_bad acquire_targeted acquire_limits acquire_resume acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
+src/*/acquire*            acquire acquire_bad acquire_targeted acquire_limits acquire_resume acquire_cursor acquire_reload acquire_hinted acquire_ring acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
+src/*/*dsht*              dsht acquire_ring
 src/*/pushq.*             ctest:test_pushq mirror
-tests/fakeup.py           acquire_targeted acquire_hinted acquire_tls fetch interest_share rebind sub_release mirror
+tests/fakeup.py           acquire_targeted acquire_resume acquire_cursor acquire_hinted acquire_ring acquire_tls fetch interest_share rebind sub_release mirror zdr_services
 src/*/main.c              config reload backup export rebind nip_registry zdr zdr_live zdr_quiet nob_upgrade
 src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips

@@ -465,7 +465,7 @@ int bsd_would_block() {
 
 // return LIBUS_SOCKET_ERROR or the fd that represents listen socket
 // listen both on ipv6 and ipv4
-/* nostrogotho patch: listen(2) backlog was hardcoded to 512 (see thirdparty/VENDOR.md). */
+/* zion patch: listen(2) backlog was hardcoded to 512 (see thirdparty/VENDOR.md). */
 int us_listen_backlog = 512;
 void us_set_listen_backlog(int backlog) { us_listen_backlog = backlog > 0 ? backlog : 512; }
 

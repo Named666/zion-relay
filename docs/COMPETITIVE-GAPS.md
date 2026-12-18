@@ -1,6 +1,6 @@
 # Compatibility and competitive gaps (2026-11-28, America/Chicago)
 
-How nostrogotho (branch Chord-DSHT) compares with the main open-source relays,
+How zion (branch Chord-DSHT) compares with the main open-source relays,
 and what is still missing. Sources: each project's source tree and README
 (shallow clones in /tmp, read 12:40–13:20 CST), an offline conformance suite
 run against local builds, and a local benchmark. No live relay was contacted
@@ -14,9 +14,9 @@ local instance of each relay with default settings. Runner:
 
 | relay (build) | required pass / total | optional pass | required failures |
 |---|---|---|---|
-| **nostrogotho before (e0525fa)** | 34 / 39 (+4 AUTH skipped) | 19 / 38 | superseded replaceable / addressable accepted; `a`-tag delete missed a same-second target (2 tests); a version older than an address deletion accepted |
-| **nostrogotho now (49067ee+)** | **39 / 39** (+4 AUTH skipped) | 19 / 38 | none |
-| nostrogotho, `nip42 = 2` | **43 / 43** | 21 / 38 | none (all 4 AUTH checks pass) |
+| **zion before (e0525fa)** | 34 / 39 (+4 AUTH skipped) | 19 / 38 | superseded replaceable / addressable accepted; `a`-tag delete missed a same-second target (2 tests); a version older than an address deletion accepted |
+| **zion now (49067ee+)** | **39 / 39** (+4 AUTH skipped) | 19 / 38 | none |
+| zionrelay, `nip42 = 2` | **43 / 43** | 21 / 38 | none (all 4 AUTH checks pass) |
 | strfry 1.1.2-148 (4cd3cf6) | 39 / 39 (+4 skipped) | 18 / 38 | none |
 | khatru (basic-lmdb example, HEAD) | 35 / 39 | 19 / 38 | superseded replaceable / addressable accepted; deleted-by-id resend accepted; version before address deletion accepted |
 | nostr-rs-relay 0.10.0 (HEAD) | 31 / 39 | 15 / 38 | newest-first order; `limit: 0` EOSE; superseded versions; `a`-tag deletes; deleted resends |
@@ -33,11 +33,11 @@ for an OK; strfry and khatru also time out), "Closes complete subscriptions
 after EOSE" (NIP-01 keeps them open), "Replaced events still available by
 id", "Persists ephemeral events".
 
-## 2. Feature matrix (from source / README; nostrogotho from this tree)
+## 2. Feature matrix (from source / README; zion from this tree)
 
 Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 
-| | nostrogotho | strfry | khatru (framework) | nostr-rs-relay | nostream | rnostr | chorus | Citrine | gnost-relay | nostr-relay-nestjs |
+| | zion | strfry | khatru (framework) | nostr-rs-relay | nostream | rnostr | chorus | Citrine | gnost-relay | nostr-relay-nestjs |
 |---|---|---|---|---|---|---|---|---|---|---|
 | language / store | C / SQLite (WAL, one writer) | C++ / LMDB | Go / pluggable (lmdb, badger, sqlite, pg, es) | Rust / SQLite or Postgres | TS / Postgres + Redis | Rust / LMDB | Rust / LMDB | Kotlin (Android) / SQLite | Go / Postgres | TS / Postgres |
 | NIP-01 conformance (relay-tester required) | 39/39 | 39/39 | 35/39 | 31/39 | n/t | n/t | n/t | n/t | n/t | n/t |
@@ -90,7 +90,7 @@ an OK only after the WAL fsync). Numbers are filled in section 3.1.
 
 ### 3.1 Results (xbench2, 2026-11-28 13:17–13:26 CST, 2 rounds, ng = 38cf2e2)
 
-| test | nostrogotho | strfry 1.1.2-148 | khatru (lmdb) | nostr-rs-relay 0.10 |
+| test | zion | strfry 1.1.2-148 | khatru (lmdb) | nostr-rs-relay 0.10 |
 |---|---|---|---|---|
 | pub events/s (r1 / r2) | 10,020 / 15,434 (earlier round 13:07: 38,307 / 7,504) | 24,730 / 23,371 | 3,436 / 3,425 | 2,920 / 3,015 |
 | pub p50 latency | 23–82 ms | 41–44 ms | 289 ms | 331–344 ms |

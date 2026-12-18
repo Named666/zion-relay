@@ -5,7 +5,7 @@
 #include <time.h>
 #include "json_lite.h"
 #include "relay_conn.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "storage.h"
 
 /* ============================================================================

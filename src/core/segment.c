@@ -15,7 +15,7 @@
 #include "json_util.h"
 #include "ngb_conn.h"
 #include "ngb_workers.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "platform/ng_alloc.h"
 #include "platform/ng_atomic.h"
 #include "relay_conn_internal.h"
@@ -131,7 +131,7 @@ ng_status_t segment_export(const char *db_path, int bits, uint32_t shard, const 
     exp_t x; memset(&x, 0, sizeof x);
     x.dir = dir; x.first_piece = true;
     uint8_t first[32], last[32];
-    vshard_range(shard, bits, first, last);
+    ring_prefix_range(shard, bits, first, last);
     long long q0 = 0;
     sqlite3_stmt *q = NULL;
     if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) { st = NG_E_IO; goto done; }
@@ -241,11 +241,11 @@ ng_status_t segment_verify(const char *dir, const char *expect, segment_info_t *
         !jl_get_num(mj, "$.shard", &shard) || shard < 0 || shard >= (double) (1u << (int) bits) ||
         !jl_get_num(mj, "$.q0", &q0) || !jl_get_num(mj, "$.events", &events) || events < 0 ||
         !hex_ok(first) || !hex_ok(last) || !hex_ok(digest)) {
-        w = "manifest: not a NIP-666 v1 author segment"; st = NG_E_INVALID; goto done;
+        w = "manifest: not a NIP-DSHT v1 author segment"; st = NG_E_INVALID; goto done;
     }
     info.bits = (int) bits; info.shard = (uint32_t) shard; info.q0 = (long long) q0;
     uint8_t f[32], l[32], ef[32], el[32];
-    vshard_range(info.shard, info.bits, ef, el);
+    ring_prefix_range(info.shard, info.bits, ef, el);
     ring_from_hex(first, f); ring_from_hex(last, l);
     if (memcmp(f, ef, 32) || memcmp(l, el, 32)) { w = "manifest: first/last do not match bits/shard"; st = NG_E_INVALID; goto done; }
     jstr_t pieces = jl_get_tok(mj, "$.pieces");

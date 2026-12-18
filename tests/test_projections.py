@@ -37,8 +37,10 @@ ws = WS(r.port)
 def pub(e):
     m = ws.publish(e); assert m and m[0] == "OK" and m[2], m; return e
 
-rl = pub(A.ev("", 10002, [["r", "ws://r1.example"], ["r", "wss://R2.example/", "read"], ["r", "ws://r3.example", "write"],
-                         ["r", "https://not-a-relay"]], now))
+rl = pub(A.ev("", 10002, [["r", "ws://r1.example", "write"]] * 33 + [
+    ["r", "ws://R1.example:80/", "read"], ["r", "wss://R2.example/", "read"], ["r", "ws://r3.example", "write"],
+    ["r", "wss://unknown.example", "other"], ["r", "wss://empty.example", ""],
+    ["r", "wss://user@host.example/"], ["r", "https://not-a-relay"]], now))
 k3 = pub(A.ev("", 3, [["p", B.pk, "ws://hint.example"], ["p", C.pk], ["p", "zz"]], now))
 n1 = pub(B.ev("note", 1, [], now + 1))
 c1 = pub(C.ev("reply", 1, [["e", n1["id"], "", "root"], ["e", n1["id"], "", "reply"]], now + 2))
@@ -50,7 +52,7 @@ check("projector caught up", settle(r.db))
 s = snap(r.db)
 check("follow edges from kind 3", [(f, t) for f, t, _ in s["follow"]] == sorted([(A.pk, B.pk), (A.pk, C.pk)]), s["follow"])
 nip65 = sorted((u, d) for p, u, d, k, _ in s["ar"] if p == A.pk and k == 1)
-check("NIP-65 read/write/both rows, URLs canonical, non-relay ignored",
+check("NIP-65 merges directions by canonical URL before the cap, skips invalid markers and URLs",
       nip65 == sorted([("ws://r1.example", 3), ("wss://r2.example", 1), ("ws://r3.example", 2)]), nip65)
 hint = [(p, u, k) for p, u, d, k, _ in s["ar"] if k == 2]
 check("kind-3 relay hint for the followed author", hint == [(B.pk, "ws://hint.example", 2)], hint)
@@ -82,6 +84,16 @@ evs, _ = ws.req("t", {"#e": [n1["id"]]})
 check("NIP-01 #e query unchanged", sorted(e["id"] for e in evs) == sorted([d1["id"], d2["id"], rp["id"]]), [e["id"] for e in evs])
 ws.close()
 before = snap(r.db)
+r.stop()
+
+# A v1 projection could retain an invalid write marker. Upgrade only the
+# relay lists, without losing the rest of the projection or its checkpoint.
+c = sqlite3.connect(r.db)
+c.execute("UPDATE meta SET v = '1' WHERE k = 'proj_version'")
+c.execute("UPDATE author_relay SET direction = 1 WHERE evidence_kind = 1")
+c.commit(); c.close()
+r.start()
+check("v1 upgrade replays just NIP-65 evidence", settle(r.db) and snap(r.db) == before)
 r.stop()
 
 # rebuild from the events: drop the change capture offline, restart

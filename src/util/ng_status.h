@@ -1,7 +1,7 @@
 /* ng_status.h - the one error-code type for modules that report more than
  * success/failure.
  *
- * Error semantics across nostrogotho (see REFACTOR.md):
+ * Error semantics across zion (see REFACTOR.md):
  *   - bool:        true = done, false = failed; used when the caller has a
  *                  single failure path (most of the code).
  *   - pointer:     NULL = failed (allocation or invalid input).

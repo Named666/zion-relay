@@ -1,4 +1,4 @@
-/* LD_PRELOAD tracer: proves "fsync before OK" ordering for nostrogotho.
+/* LD_PRELOAD tracer: proves "fsync before OK" ordering for zionrelay.
  * Logs (CLOCK_MONOTONIC ns, tid) for:
  *   W <ns> <tid> <fd> probes...   pwrite to a *-wal file (probe tags found in the bytes)
  *   S0/S1 <ns> <tid> <fd>          fdatasync/fsync start / end on a *-wal or db file

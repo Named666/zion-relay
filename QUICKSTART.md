@@ -11,7 +11,6 @@ of the relay is not supported; use WSL2. The tests use Python 3 with
 
 ```sh
 cc -o nob nob.c && ./nob            # build/main, build/ngload, build/ngws_bench_server
-NG_SAN=address,undefined ./nob      # build/main_address,undefined (or NG_SAN=thread)
 ```
 
 ## Start Locally
@@ -20,13 +19,13 @@ The default policy is the web of trust (`wot = on`), which needs the relay's
 owner; without one the relay refuses to start. Name yourself, or turn it off:
 
 ```sh
-echo 'owner = npub1...' >> nostrogotho.conf      # or: echo 'wot = off' >> nostrogotho.conf
-./build/main --port 7447 --db ./relay.sqlite --config ./nostrogotho.conf
+echo 'owner = npub1...' >> zionrelay.conf      # or: echo 'wot = off' >> zionrelay.conf
+./build/main --port 7447 --config ./zionrelay.conf
 curl -H "Accept: application/nostr+json" http://localhost:7447/   # NIP-11
 ```
 
 `--port 0` binds any free port and prints it in the startup line
-(`listening on :N`). Every runtime setting is a key in `nostrogotho.conf`
+(`listening on :N`). Every runtime setting is a key in `zionrelay.conf`
 (the shipped file lists and explains them). The relay key is generated as
 `nsec.key` beside the config (and `relay_self` is appended to it) unless
 `relay_self` is set; the shipped file leaves it blank. Plain `ws://` is
@@ -40,6 +39,11 @@ URL (NIP-42 and NIP-62 check it). Keep the database on persistent
 storage and back it up online with `./build/main --db … --backup file`. The
 full guide (systemd, nginx, health, reload, upgrades, export/import) is
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## Replicate Between Zion Relays
+
+Use [Zion storage peers](docs/DSHT-STORAGE.md) to configure admitted peers,
+per-owner SQLite partitions, and shard bootstrap on join.
 
 ## Validate A Change
 

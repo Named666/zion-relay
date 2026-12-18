@@ -23,7 +23,7 @@ batches by `ngb_workers`) and asks the plugins (`nips/*` through `nip_plugin`).
   connection's later messages wait (order is kept); other connections on the
   worker do not. Live matches of the pending subscription are held until its
   EOSE.
-- **EVENT** is queued to the single writer thread (`ngb_writer`). It commits batches
+- **EVENT** goes to `ngb_writer` for dispatch to its resident writer. It commits batches
   in one transaction (`storage_write` → `storage_sqlite`). Once the commit is
   durable (FULL sync), the writer sends the OK.
 
@@ -39,9 +39,9 @@ output and posts it to the I/O loop that owns the socket.
 | `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: 2 x workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
 | `projector` | follow graph and interest tables |
 | `acquire` | pulls from upstream relays (section 9); pushes to mirror upstreams (section 7) |
+| `ng-shard-write` | writes one SQLite file for a DSHT owner, including self |
 | `segment` | bulk import (`--segment-import`, JSONL `--import`) |
 | memidx snapshot | writes the memidx snapshot |
-| WAL checkpoint | checkpoints the WAL |
 | `wot` builder | rebuilds the web-of-trust snapshot (section 10) and asks acquire for missing follow lists |
 | nip05 verifier | NIP-05 checks for `verified_users_mode` (off by default) |
 | config watcher in `main` | hot config reload, and the SIGUSR2 restart handover (§5.1) |
@@ -77,14 +77,14 @@ build.
 | relay_body | refcounted immutable serialized event shared by deliveries and the query cache | the bodies (refcount) | – |
 | event_tags | queries over an event's raw tags JSON (has tag, tag value, relay tag): the tag-iteration primitive | – | tags JSON → answers |
 | json_util | NIP-01 message parsing (event, filters incl. NIP-91 `&x`, folded into AND'ed tag conditions; arrays) and the JSON builder | parsed `event_t` / `filter_t` (caller frees) | text → structs, structs → text |
-| nostrogotho | the data model: `event_t`, `filter_t`, `tag_t` alloc/free, interned hex64 authors, NIP-50 search term helpers | hex64 intern table (global, mutex) | – |
+| zion | the data model: `event_t`, `filter_t`, `tag_t` alloc/free, interned hex64 authors, NIP-50 search term helpers | hex64 intern table (global, mutex) | – |
 | crypto | SHA-256, NIP-01 id serialization, Schnorr verify (single + batch-proven triple cache), relay key, PoW bits, case-insensitive `hex_to_bytes` | per-thread pre-verified set, secp context, relay secret key | event → valid/invalid |
 | schnorr_batch | multi-scalar batch verification over vendored secp256k1 | scratch space (caller-owned) | triples → all valid? |
 | ng_config | config parse, validation, published immutable snapshot, limits | atomic snapshot pointer (never freed) | file → `ng_cfg()` / `ng_lim()` |
 | dedupe | in-flight event-id claim set (one EVENT id processed at a time) | global hash set + mutex | id → claimed? |
 | ratelimit | per-IP / per-pubkey token buckets, bans (config lists + `ban_file`, hash-indexed; atomic file edits for NIP-86), published state | `rl_state_t` (published), bucket tables | key → allow? |
 | keyset | hash set of 32-byte keys with string values (linear probing, backward-shift delete) | caller-owned table | key → value |
-| ring | NIP-666 keyspace: 256-bit compare / intervals, node tokens, tag keys, Chord successor / predecessor, virtual shards, latency tiers and successor-list lookups. Used by the acquirer's ring (section 9.1: which relays to ask for each author) and segment export (`vshard_range`, segment.c:134, 248); tests/test_ring.c | caller-owned `ring_t` | key → owner(s) |
+| ring | NIP-DSHT keyspace: 256-bit compare / intervals, node tokens, tag keys, Chord successor / predecessor, virtual shards, latency tiers and successor-list lookups. Used by the acquirer's ring (section 9.1: which relays to ask for each author) and segment export (`vshard_range`, segment.c:134, 248); tests/test_ring.c | caller-owned `ring_t` | key → owner(s) |
 | pushq | the in-flight window of one push upstream: seq order, settled cursor, retries (pure bookkeeping) | caller-owned ring | sent / answers → cursor |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
 | **net** (`src/net`) | | | |
@@ -114,7 +114,8 @@ build.
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
 | ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |
 | ngb_workers | shard worker threads, job queues, batch signature pre-verify | N worker threads | jobs → relay_core |
-| ngb_writer | the single SQLite writer: batches, FULL-sync commit, OK after commit, broadcast sets, jobs run inside the batch with a completion after COMMIT (`ngb_writer_job`, NIP-86), checkpoint thread | writer + checkpoint threads | events → OK + broadcast |
+| ngb_writer | batch and commit events, then acknowledge and broadcast | self writer plus one per resident replica, coordinated commits | events → OK + broadcast |
+| storage_dsht | select owner files and expose replay tickets and query views | attached SQLite databases | author key → resident or handoff file |
 | ngb_outbox | per-loop outbound queues worker → I/O loop | per-loop queues | replies → sockets |
 | *services (in `src/core`)* | | | |
 | projector | follow/interest projections from the outbox table | projector thread, its connection | outbox rows → projection rows |
@@ -161,7 +162,7 @@ include graph does not show.
 | B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | **Done**: `src/relay_body.{c,h}` (util); qcache includes it, not `relay_conn`. |
 | B5 | `backend_ngws` → `acquire` / `projector` / `segment` (same layer now) | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |
 | B6 | `crypto` holds NIP-01 serialization with its own `json_escape_string`, PoW bit counting and a second, case-insensitive hex decoder | Two JSON escapers and two hex decoders that must agree. | **Done (hex)**: one digit source, `hex.h` (`hex_digit` strict, `hex_digit_ci` for `hex_to_bytes`), 256-byte agreement test in test_crypto. Escaper: kept; the two escapers serve different contracts (crypto: the NIP-01 id serialization; json_util: output that must decode back), and test_tricks round-trips every control character, quote, backslash, slash, U+2028/2029 and an astral character through both (id accepted, content and tags returned byte-identical). |
-| B7 | `nostrogotho` mixes the data model with NIP-50 search term helpers | Search belongs with the query compiler. | Low value to move (one caller set). Kept, noted. |
+| B7 | `zionrelay` mixes the data model with NIP-50 search term helpers | Search belongs with the query compiler. | Low value to move (one caller set). Kept, noted. |
 | B8 | `nip17`, `nip29` → `nip42` | A plugin depends on another plugin for "who is authenticated". | **Questioned, kept**: NIP-17 and NIP-29 depend on NIP-42 by specification (AUTH is how they know who is asking). The edge stays inside the nips layer; moving the pubkey into core would add an API without removing the dependency. |
 | B9 | `nip29`, `nip43`, `nip77` → `relay_core` | Plugins call into core for sending and lookup. | Allowed by the layering (nips above core). Kept. |
 | B10 | Error/OK reply building | `["OK",id,false,"prefix: msg"]` and `["CLOSED",...]` strings are built in `relay_core`, `nip01` and several plugins with `snprintf` / builder variations. | **Questioned, nothing to do**: there is already one builder, `nip_plugin_send_status`. Two real copies were merged instead: `nip_plugin_reject_event` (relay_core and nip42 each answered an unparsable EVENT) and `relay_wire_parse_reply` (segment and acquire each parsed the relay's OK). |
@@ -193,7 +194,7 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **NIP-40 expiry parse** with `strtoll` | nips/nip40.c | `["expiration","abc"]` / `""`: parses as 0, so the event is "expired" at publish | ✗ **bug**: garbage values must be ignored |
 | **NIP-40 purge**: collect at most 10000 candidates per sweep, `LIKE '%"expiration"%'` | storage_write.c | 10000 or more not-yet-expired events carrying the tag come first, so the same 10000 are re-read every sweep and expired rows behind them are never deleted (COUNT keeps counting them) | ✗ **bug** (test_nip40), fixed. The design itself was then replaced: the `event_expiry(seq, at)` index; the sweep reads due rows only |
 | **Two expiry parsers**: C on insert (`event_expiration`), SQL for the one-time backfill of an old database (`NGDB_EXPIRY_FILL_SQL`) | event_tags.c, storage_internal.h | the parsers disagree on a shape (escapes, 18/19 digits, non-string, several tags) | test_nip40: 18 shapes, C rows == SQL rows; an escaped name (`\u0065xpiration`) was missed by both (substring prefilter), ✗ **bug**, fixed |
-| **NIP-50 index kinds**: allowlist `NG_SEARCH_KINDS`, one list for the C check, the SQL fragment and meta `search_kinds` | nostrogotho.h, storage_sqlite.c | the C and SQL checks disagree (the FTS5 delete trigger then touches rows the index never got); an index built with another list | test_storage_query: C == SQL on kinds -1..70000; test_nips: index with another list rebuilt at start, then FTS5 integrity-check and docs == searchable rows; test_consistency |
+| **NIP-50 index kinds**: allowlist `NG_SEARCH_KINDS`, one list for the C check, the SQL fragment and meta `search_kinds` | zionrelay.h, storage_sqlite.c | the C and SQL checks disagree (the FTS5 delete trigger then touches rows the index never got); an index built with another list | test_storage_query: C == SQL on kinds -1..70000; test_nips: index with another list rebuilt at start, then FTS5 integrity-check and docs == searchable rows; test_consistency |
 | **FTS feed by rowid** (`+kind` in `NGDB_FTS_FEED_SQL`) | storage_internal.h | the planner takes `kindtimeidx` for `kind IN (...)` and walks every stored text event per commit | ✗ **bug** found by the loop bench (live p50 ×2), fixed; EXPLAIN test in test_storage_query |
 | **NIP-50 index fed after OK** (`meta.fts_done`, cap `NG_FTS_LAG_MAX` 100 000; drain only while queries are quiet) | storage_write.c, ngb_writer.c | a search REQ before the feed catches up misses a just-OK'd event; a crash or reused seq corrupts the mark; a delete or replace before the feed leaves a stale posting | test_fts_lag (bound, exact index at the mark, pending delete/replace/expire/vanish, idle catch-up, seq reuse, kill -9); test_nips nip50b waits for the burst to be searchable. Design: docs/PERF-REFACTOR.md §8 |
 | **SQLite pcache1Rekey patch**: a rekey to the lock-page number does not raise `iMaxKey` | thirdparty/sqlite3.c (VENDOR.md) | a page left under that key at a truncate would stay cached past the end of the file | test_sqlite_pcache: ~32k such rekeys in balance-heavy commits and rollbacks on 2 KiB pages, row counts and integrity_check on two connections |
@@ -202,7 +203,7 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **Escape plain prefix**: 8 bytes at a time find the first `"` / `\` / byte < 0x20, the rest is one memcpy; content by `content_len` when it agrees with the C string | json_util.c | a special byte in any of the 8 lanes, high-bit bytes that differ from `"`/`\` only in bit 7, a NUL (ends the string as before) | test_json_util: 5994 strings, every special at every position of lengths 0..26, append_string and the event serializer vs a byte-by-byte reference, size prediction |
 | **NIP-40 skip**: no backslash and no `"expiration"` substring → no expiration | event_tags.c | an escaped tag name (has a backslash, so it is walked) | test_nip40: escaped name, escape elsewhere, near-miss names |
 | **Writer batch policy** (`NG_BATCH_MAX` 4096, one transaction per wakeup) | ngb_writer.c | OK before commit (must never happen); batch with a duplicate | test_durability, test_nips; bench WAL frames/event |
-| **Interned hex64 authors** | nostrogotho.c | release / intern race across threads | TSan tier |
+| **Interned hex64 authors** | zionrelay.c | release / intern race across threads | TSan tier |
 | **keyset**: 32-byte keys, FNV-1a, linear probing at load ≤ 1/2, backward-shift delete (no tombstones) | util/keyset.c | a delete that breaks another key's probe chain (long runs from colliding keys); growth during a probe; short keys zero-padded to the same 32 bytes | test_keyset: 20000 random put/del/get against a brute-force model over 600 low-entropy keys (long probe runs), clear; ASan tier. Short keys are zero-padded: an IP key carries the address length in byte 16 (so `0.0.0.0` and `::` differ) and kinds have their own set |
 | **NIP-86 admission checks** take no lock while a list is empty (per-list counts in atomics) | nips/nip86.c | a ban committed while an event it covers is already queued (the worker read the count before the commit) | the writer re-checks banned ids and authors before storing (`nip86_commit_check`); test_nip86 (ban, then publish); TSan tier |
 | **Deferred HTTP reply** (`ngws_http_later`): the socket parks in `ST_HTTP_WAIT`, the reply is posted to its loop from the writer | net/ngws/ngws_handshake.c | the client closes before the reply (use after free); pipelined bytes arriving while parked; replying twice | `on_close` detaches the handle, so the late reply is freed unsent; input in WAIT is ignored; one reply per handle by API. test_nip86: 20 FIN and 20 RST hang-ups before the reply, then the relay still serves and the FIN-closed jobs committed (ASan/TSan tiers) |
@@ -297,7 +298,7 @@ index is fed after OK; that path and the later publish numbers are in §8.
 ## 7. Mirroring
 
 Config: `mirror = <ws(s)://url> [push|pull|both] [auth] [from=now|from=start] [<filter>]`,
-one line per upstream, at most 16 (nostrogotho.conf; deployment: docs/DEPLOYMENT.md
+one line per upstream, at most 16 (zionrelay.conf; deployment: docs/DEPLOYMENT.md
 "Mirroring"). Code: `core/acquire.c` (sessions), `util/pushq.c` (window),
 `storage_write.c` / `storage_read.c` (seq head, reuse, `scan_seq`).
 
@@ -370,7 +371,7 @@ blastr (fire-and-forget to a list, no retry, no persistence). Questioned:
   refused `auth-required:` are retried once it is accepted. Without `auth`,
   such a refusal is logged once and the cursor holds (lag grows in /metrics).
 - *Metrics* (`metrics = 1`), per push upstream, label `url`:
-  `nostrogotho_mirror_connected`, `_lag` (head seq − cursor), `_cursor`,
+  `zionrelay_mirror_connected`, `_lag` (head seq − cursor), `_cursor`,
   `_sent_total`, `_ok_total`, `_duplicate_total`, `_rejected_total`,
   `_retried_total`, `_skipped_total`, `_reconnects_total`; and a summary line
   per upstream at shutdown.
@@ -379,7 +380,7 @@ blastr (fire-and-forget to a list, no retry, no persistence). Questioned:
 upstream's first catch-up instead of `from=start`; recognising a peer relay by
 its AUTH key to cut the one-echo-per-event in push ↔ push; ephemeral fan-out.
 
-Tests: tests/test_mirror.py (local nostrogotho, strfry, the in-process fake
+Tests: tests/test_mirror.py (local zionrelay, strfry, the in-process fake
 upstream: real-time, SIGKILL resume, upstream down/up, OK false variants,
 filters, protected, loops, AUTH, 20k backlog, seq reuse, pull, config errors),
 tests/test_pushq.c, tests/test_config_parse.c.
@@ -474,41 +475,31 @@ Tests: tests/test_acquire_resume.py (kill mid-backfill, mid-gap, equal
 timestamps, widened history), tests/test_wot_fetch.py, tests/test_acquire_limits.py,
 tests/test_acquire_targeted.py, tests/test_acquire_repair.py, tests/test_storage_acquire.c.
 
-### 9.1 The ring: a Chord view of the relays we know (XΞS t98u, t99u)
+### 9.1 Chord placement and lookup
 
-The design (docs/ARCHITECTURE-1.md 7.2, docs/CHORD-DSHT.html `3 and "Latency rings") places nodes and keys on
-one 256-bit ring: node token = SHA-256("nip666:node:v1" || database_id || node key), a key belongs to its
-clockwise successor, R distinct successors replicate it, and lookups use nested latency views
-(RTT < 36 / < 72 / < 216 ms, then global with unknown or stale RTT), widening outward; RTT steers lookups,
-never placement. Ordinary Nostr relays do not run Chord, so the acquirer builds that view locally and uses it
-to decide **whom to ask for each author**; nothing is published and no relay needs to cooperate.
+See [storage peers](DSHT-STORAGE.md) for admission, placement and
+delivery. Both rings use the raw 32-byte relay key. Aliases for a single
+identity share a position. Read sources may advertise just a NIP-11
+`pubkey` when no usable `self` is present. Storage requires a relay
+identity and a signed advertisement for transfers.
 
-| piece | where | what |
-|---|---|---|
-| members | storage_acquire.c:437 (ring_members), acquire.c:755 (ring_plan_build) | every relay_source row whose NIP-11 named a key: `self`, else `pubkey`; 64 hex (either case) or npub (ring.c:125). **One member per relay** (canonical URL): relays sharing a key (one operator's pubkey on several relays) are distinct members at distinct positions (XΞS t99u: "they are two different relays"). |
-| position | ring.c:137, 142 | `ring_relay_token(key, url)` = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖ canonical URL); public database_id = SHA-256("nip666:database:public-v1") (`ring_public_database_id`). Chord hashes each node's address; the design scopes every token to a database_id (CHORD-DSHT.html 3, ARCHITECTURE-1.md 7.2) and keeps external relays apart from NIP-666 node tokens (7.1), hence the own domain string |
-| lookup | ring.c:169 | `ring_lookup(ring, author pubkey, tier per member, R)`: walk clockwise from the successor in the < 36 ms view, then < 72, < 216, global, until R distinct members; tier -1 = not eligible |
-| latency | ring.c:118, acquire.c:2081 | tier of the TCP connect time (from the connect call's return, after DNS, to on_open), persisted on every connect and probe (relay_source.rtt_ms, rtt_at); older than 2 days = global |
-| placement | acquire.c:823 (ring_place), storage_project.c:408 | each author of interest goes to his NIP-65 write relays first; the live ones **count towards R**; the ring successors among the sessions top him up to R, configured upstreams without a key last (spread by the pubkey). More than R NIP-65 relays: all asked, no ring pick. No usable member and no NIP-65 relay: the old routing (every configured upstream) |
-| demand | acquire.c:823, 809, 940; ring.c:157 | counted during placement for every author of interest (follows of acquire_interest seeds included): ring picks that are not sessions. The next refresh fills the discovered slots from it, **nearest latency ring first** (< 36, < 72, < 216 ms, global), then most demand (`ring_slot_order`); NIP-65 hints take the slots left ("ring member responsible for N authors") |
-| probes | acquire.c:874, 2372 | one NIP-11 GET at a time, 2 s apart, ≤ 16 per refresh, to wss:// relays (hint_url_ok) not measured for a day; a failure backs the relay off like a failed connect |
-| churn | acquire.c:2031-2107 (`down`), storage_acquire.c:437 (`up`) | a session whose last connect failed, or a relay backing off, is not eligible: its arc falls to the successors at the next refresh (`acquire_interest_refresh_secs`); it returns when it connects |
+The relay queries current NIP-65 write destinations first. Live ones count
+toward `acquire_ring_replicas` (default 3). Lookups walk clockwise in each
+latency tier below 36, 72 and 216 ms, then global. The latest TCP connect
+time excludes DNS. Unknown or stale samples go in the global tier. Failed
+sessions yield to the next live member. An available storage holder gets
+one slot if the other picks miss all holders. Even a full NIP-65 list
+can race one such holder. A relay can be explicitly named as an outbox
+without joining a ring. Configured upstreams provide bootstrap fallback.
 
-`acquire_ring_replicas` (default 3, the design pilot's R; 0..16; 0 = no ring, no probes). Probes also need
-`acquire_nip11 = 1` and `acquire_hinted_relays > 0`. Writes (key, RTT, backoff) are writer jobs; the
-lookup runs inside `int_run` on the writer thread over a sorted array (O(N log N) build per refresh, O(log N + R)
-per author; at most 4096 members). Point lookups on the author key, not the design's last(B, S) shard lookups:
-a relay serves whole authors, so there is nothing to gain from shard granularity here (open question in
-RELEASE-NOTES-trust.md 12).
+Signed outboxes have priority for hinted connection slots. Remaining
+slots go to demand from the last placement round, ordered by latency
+tier and demand. With NIP-11 and hinted acquisition enabled, the probe
+queue makes one information request at a time with a two-second gap.
+Setting `acquire_ring_replicas = 0` disables ring lookup and these probes.
+It leaves storage replication and its identity checks enabled.
 
-Tests: tests/test_ring.c (tiers at 35/36/71/72/215/216 ms, key forms, successor list, wrap, a member down,
-nearest-ring-first, 5000 random lookups against a (tier, clockwise distance) reference, public database_id and
-relay token vectors, same key at two URLs, slot order),
-tests/test_storage_acquire.c (schema v6, members, probe candidates, v5 → v6),
-tests/test_acquire_ring.py (16 authors over 6 keyed relays, two of them sharing one key: each REQ'd from
-his NIP-65 relays topped up to 3 by the successors a Python computation gives; npub / uppercase / pubkey
-fallback; no key = no member; a NIP-65-learned wss:// relay probed and connected for its arc; a member
-stopped: its authors move; ring off: 83 author-relay pairs instead of 48).
+The [working spec](CHORD-WORKING-SPEC.md) lists checks and pilot limits.
 
 ## 10. Trust, DMs and bans (summary)
 

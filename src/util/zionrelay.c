@@ -1,4 +1,4 @@
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "platform/ng_alloc.h"
 #include <string.h>
 #include <stdio.h>
@@ -254,7 +254,7 @@ char *string_dup(const char *str) {
 
 
 /* ============================================================================
- * NIP-50 search terms (see nostrogotho.h)
+ * NIP-50 search terms (see zionrelay.h)
  * ============================================================================ */
 
 bool ng_search_kind(int kind) {

@@ -99,7 +99,7 @@ check("... and the same event is accepted once checked", ok)
 REQ_GOOD = [q for q in REQS if q[0] == "good.example"]
 check("one lookup: GET /.well-known/nostr.json?name=alice over HTTP/1.0", REQ_GOOD and REQ_GOOD[0][1] == "/.well-known/nostr.json?name=alice"
       and REQ_GOOD[0][2] == "HTTP/1.0", REQ_GOOD[:1])
-check("User-Agent names the relay", REQ_GOOD and "nostrogotho" in REQ_GOOD[0][3], REQ_GOOD[:1])
+check("User-Agent names the relay", REQ_GOOD and "zionrelay" in REQ_GOOD[0][3], REQ_GOOD[:1])
 m = w.publish(alice.ev("hello", 1, [], ca=now + 1))
 check("verified author's kind 1 accepted", m and m[2], m)
 m = w.publish(alice.ev("reaction", 7, [["e", "00" * 32]], ca=now + 2))

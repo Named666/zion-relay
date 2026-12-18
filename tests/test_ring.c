@@ -1,7 +1,7 @@
 /* ring.c (Phase E keyspace): interval math with wraparound, Chord successor
  * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), token and
- * tag-key derivations against fixed SHA-256 vectors, virtual shard ranges,
- * split consistency and a brute-force cross-check; the acquisition ring (t98u):
+ * tag-key derivations against fixed SHA-256 vectors, offline prefix ranges,
+ * and a brute-force cross-check; the acquisition ring (t98u):
  * latency tiers, NIP-11 key parsing, successor lists, churn, nearest-ring-first lookups. */
 #include "../src/util/ring.c"
 #include <stdio.h>
@@ -48,39 +48,28 @@ int main(void) {
     /* duplicates refused */
     uint8_t dup[2][32]; int down[2] = { 1, 2 }; key(dup[0], 7, 7); key(dup[1], 7, 7);
     ring_t rd; CHECK(!ring_build(&rd, (const uint8_t (*)[32]) dup, down, 2), "duplicate token refused");
+    CHECK(!ring_build(&rd, (const uint8_t (*)[32]) dup, down, SIZE_MAX), "oversized ring allocation refused");
     /* derivations */
-    uint8_t db[32], pk[32], t[32]; char hex[65];
-    memset(db, 0x11, 32); memset(pk, 0x22, 32);
-    ring_node_token(db, pk, t); hex_encode(t, 32, hex);
-    CHECK(strcmp(hex, "ab6759c16fc9168d4c9b8e703ddd5a1aa81522c3336241d4b0bf976f162ecb7d") == 0, "node token vector %s", hex);
+    uint8_t t[32]; char hex[65];
     ring_tag_key("t", "nostr", t); hex_encode(t, 32, hex);
     CHECK(strcmp(hex, "a689fdf408287d9e1d61f356b3717ec9f95efd5b65188bff810e39465b649240") == 0, "tag key vector %s", hex);
     uint8_t back[32];
     CHECK(ring_from_hex(hex, back) && memcmp(back, t, 32) == 0, "hex round trip");
     CHECK(!ring_from_hex("ABCD", back), "uppercase / short hex refused");
-    /* virtual shards */
+    /* Offline segment prefixes */
     uint8_t f[32], l[32];
-    vshard_range(0x5, 4, f, l);
+    ring_prefix_range(0x5, 4, f, l);
     CHECK(f[0] == 0x50 && f[31] == 0 && l[0] == 0x5f && l[1] == 0xff && l[31] == 0xff, "bits 4: shard 5 = [0x50.., 0x5fff..]");
-    key(k, 0x5a, 0x33); CHECK(vshard_of(k, 4) == 5 && vshard_of(k, 8) == 0x5a && vshard_of(k, 0) == 0, "vshard_of by top bits");
-    vshard_range(0, 0, f, l);
+    ring_prefix_range(0, 0, f, l);
     CHECK(f[0] == 0 && l[0] == 0xff && l[31] == 0xff, "bits 0: one shard, whole keyspace");
-    vshard_range(0xABCDEF, 24, f, l);
+    ring_prefix_range(0xABCDEF, 24, f, l);
     CHECK(f[0] == 0xAB && f[2] == 0xEF && f[3] == 0 && l[2] == 0xEF && l[3] == 0xff, "bits 24");
-    /* toy vector by shard: tokens at a shard's last key reproduce 7.2 exactly */
-    uint8_t vt[4][32];
-    for (int i = 0; i < 4; i++) { vshard_range(toks[i][0], 8, f, l); memcpy(vt[i], l, 32); }
-    ring_t rv; ring_build(&rv, (const uint8_t (*)[32]) vt, own, 4);
-    int ok = vshard_owner(&rv, 0x20, 8) == 'A' && vshard_owner(&rv, 0x21, 8) == 'X' && vshard_owner(&rv, 0x60, 8) == 'X'
-          && vshard_owner(&rv, 0x61, 8) == 'B' && vshard_owner(&rv, 0x90, 8) == 'B' && vshard_owner(&rv, 0xF0, 8) == 'A';
-    CHECK(ok, "shard owners (bits 8, tokens on shard ends) = toy vector");
-    /* random cross-check: successor == brute force; every key of a shard
-     * without an inner token has the shard's owner; a split keeps owners */
+    /* Random cross-check: binary search agrees with brute force. */
     enum { NN = 37 };
     uint8_t rt[NN][32]; int ro[NN];
     for (int i = 0; i < NN; i++) { rnd(rt[i]); ro[i] = i; }
     ring_t rr; ring_build(&rr, (const uint8_t (*)[32]) rt, ro, NN);
-    int bad = 0, bad2 = 0;
+    int bad = 0;
     for (int it = 0; it < 20000; it++) {
         rnd(k);
         int best = -1;
@@ -88,17 +77,8 @@ int main(void) {
             if (ring_cmp(rt[i], k) >= 0 && (best < 0 || ring_cmp(rt[i], rt[best]) < 0)) best = i;
         if (best < 0) { best = 0; for (int i = 1; i < NN; i++) if (ring_cmp(rt[i], rt[best]) < 0) best = i; }
         if (rr.owner[ring_successor(&rr, k)] != best) bad++;
-        int bits = 12;
-        uint32_t s = vshard_of(k, bits);
-        vshard_range(s, bits, f, l);
-        size_t si = ring_successor(&rr, f);
-        bool inner = ring_cmp(rr.tok[si], f) >= 0 && ring_cmp(rr.tok[si], l) < 0;
-        if (!inner && rr.owner[ring_successor(&rr, k)] != vshard_owner(&rr, s, bits)) bad2++;
-        if (!inner && (vshard_owner(&rr, s * 2, bits + 1) != vshard_owner(&rr, s, bits) ||
-                       vshard_owner(&rr, s * 2 + 1, bits + 1) != vshard_owner(&rr, s, bits))) bad2++;
     }
     CHECK(bad == 0, "20000 random keys: binary-search successor == brute force (%d bad)", bad);
-    CHECK(bad2 == 0, "shards without an inner token: one owner for all keys, kept by a split (%d bad)", bad2);
 
     /* ---- the acquisition ring (XΞS t98u) ---- */
     {
@@ -118,19 +98,6 @@ int main(void) {
         CHECK(!ring_key_parse(nhex, 63, got) && !ring_key_parse("zz", 2, got) && !ring_key_parse("", 0, got), "short / non-hex keys refused");
         char badk[65]; memcpy(badk, nhex, 65); badk[5] = 'g';
         CHECK(!ring_key_parse(badk, 64, got), "64 chars with a non-hex digit refused");
-        /* the public database_id and relay positions (t99u): fixed vectors (Python hashlib) */
-        uint8_t pdb[32], want_db[32], t1[32], t2[32], wk[32], want_t[32];
-        ring_public_database_id(pdb);
-        hex_decode("0bcef1dfb1ca8204047736f53a3fb2e22f743a4bfa82bc4e539ca0e11a07b174", 32, want_db);
-        CHECK(!memcmp(pdb, want_db, 32), "public database_id = SHA-256(\"nip666:database:public-v1\")");
-        memset(wk, 0x22, 32);
-        ring_relay_token(wk, "wss://relay.example", t1);
-        hex_decode("bd0f308c4334e6a2bc6f137d23150c58421f1fd6979d6388deef2436feea2c8f", 32, want_t);
-        CHECK(!memcmp(t1, want_t, 32), "relay token = SHA-256(\"nip666:relay:v1\" || db || key || url) vector");
-        ring_relay_token(wk, "wss://other.example", t2);
-        CHECK(memcmp(t1, t2, 32) != 0, "two relays with the same key: distinct positions (the URL)");
-        ring_node_token(pdb, wk, t2);
-        CHECK(memcmp(t1, t2, 32) != 0, "relay domain differs from the federation node token (separate lookup domains)");
         {   /* discovered-slot order: nearest ring first, then demand, then index; no demand / unusable skipped */
             int st[6] = { 2, 0, 0, -1, 3, 1 }, sd[6] = { 9, 1, 5, 7, 4, 0 }, so[6];
             int ns = ring_slot_order(st, sd, 6, so);
@@ -189,7 +156,7 @@ int main(void) {
         CHECK(bad3 == 0, "5000 random lookups == (tier, clockwise distance) order (%d badk)", bad3);
         ring_free(&br);
     }
-    ring_free(&r3); ring_free(&r4); ring_free(&rv); ring_free(&rr);
+    ring_free(&r3); ring_free(&r4); ring_free(&rr);
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

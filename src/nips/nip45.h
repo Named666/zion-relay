@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 
 /* ============================================================================
  * NIP-45: COUNT Request / Response

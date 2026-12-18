@@ -25,7 +25,7 @@ def probe(url):
         t0 = time.monotonic()
         try:
             ws = connect(url, open_timeout=15, close_timeout=3, max_size=1 << 20,
-                         user_agent_header="nostrogotho-nip77-check")
+                         user_agent_header="zionrelay-nip77-check")
         except Exception as e:
             rec["error"] = f"connect: {type(e).__name__}: {e}"
             return rec

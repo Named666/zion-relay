@@ -8,7 +8,7 @@
 #include "crypto.h"
 #include "json_lite.h"
 #include "json_util.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "dedupe.h"
 #include "relay_conn_internal.h"
 #include "relay_core.h"
@@ -23,7 +23,7 @@
 #include "qcache.h"
 #include "platform/ng_atomic.h"
 
-/* Protocol limits: ng_lim() (ng_config.h, nostrogotho.conf). */
+/* Protocol limits: ng_lim() (ng_config.h, zionrelay.conf). */
 
 /* ============================================================================
  * NIP PLUGIN ARCHITECTURE
@@ -1210,13 +1210,17 @@ void relay_core_drop_emits_from(size_t mark) {
     if (mark < n_emits) n_emits = mark;
 }
 
-void relay_core_dedupe_settle(const event_t *event, const nip01_process_result_t *r) {
+void relay_core_settle_event(const event_t *event, const nip01_process_result_t *r) {
     if (event->kind >= 20000 && event->kind < 30000) return;
     /* Stored, already present, superseded or tombstoned: remember the id.
      * Anything else (errors, policy rejects, rollback) frees it for a retry. */
     if (r->accepted || strncmp(r->response_msg, "blocked: this event was deleted", 31) == 0)
         dedupe_resolve(event->id);
     else dedupe_release(event->id);
+    if (r->accepted && !r->duplicate) {
+        for (nip_plugin_t *p = nip_plugins(); p; p = p->next)
+            if (p->on_event_visible) p->on_event_visible(event, p->ctx);
+    }
 }
 
 /* Protocol counters for /metrics (relaxed: one add per EVENT / REQ). */
@@ -1230,10 +1234,14 @@ void relay_core_counters(relay_counters_t *out) {
     out->counts = ng_atomic_load_explicit(&ctr_count, NG_MO_RELAXED);
 }
 
-void relay_core_send_ok(relay_conn_t *conn, const event_t *event, const nip01_process_result_t *result) {
+void relay_core_send_ok_id(relay_conn_t *conn, const char *id, const nip01_process_result_t *result) {
     ng_atomic_ullong *c = !result->accepted ? &ctr_ev_rejected : result->duplicate ? &ctr_ev_dup : &ctr_ev_stored;
     ng_atomic_fetch_add_explicit(c, 1, NG_MO_RELAXED);
-    nip_plugin_send_status(conn, "OK", event->id, result->accepted, result->response_msg);
+    nip_plugin_send_status(conn, "OK", id, result->accepted, result->response_msg);
+}
+
+void relay_core_send_ok(relay_conn_t *conn, const event_t *event, const nip01_process_result_t *result) {
+    relay_core_send_ok_id(conn, event->id, result);
 }
 
 static void handle_event(relay_conn_t *connection, json_value_t *values, size_t count) {
@@ -1290,9 +1298,10 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
         return;
     }
 
-    /* Claim the (now verified) id; a copy verified concurrently on another
-     * worker loses the race here and is answered as a duplicate. */
-    if (guarded && !dedupe_claim(event.id)) {
+    /* DSHT duplicates of in-flight events must wait for the same durable
+     * shard commit. Already committed duplicates can be acknowledged here. */
+    int prior = guarded ? dedupe_claim_state(event.id) : DEDUPE_ABSENT;
+    if (prior == DEDUPE_KNOWN || (prior == DEDUPE_INFLIGHT && !ng_dsht_enabled(&ng_cfg()->acquire.dsht))) {
         ng_atomic_fetch_add_explicit(&ctr_ev_dup, 1, NG_MO_RELAXED);
         nip_plugin_send_status(connection, "OK", event.id, true, "duplicate: already have this event");
         event_release(&event);
@@ -1313,7 +1322,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     }
 
     result = relay_core_commit_event(connection, &event);
-    if (guarded) relay_core_dedupe_settle(&event, &result);
+    if (guarded) relay_core_settle_event(&event, &result);
     relay_core_send_ok(connection, &event, &result);
     {
         relay_bcast_t *em[EMIT_MAX];

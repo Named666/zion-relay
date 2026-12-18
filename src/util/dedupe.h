@@ -25,6 +25,7 @@
 enum { DEDUPE_ABSENT = 0, DEDUPE_INFLIGHT = 1, DEDUPE_KNOWN = 2 };
 
 void dedupe_init(size_t recent_capacity);   /* 0 disables the set */
+int dedupe_claim_state(const char *hex_id); /* prior state; absent claims the id */
 bool dedupe_claim(const char *hex_id);      /* true: absent -> in-flight (caller owns it) */
 void dedupe_resolve(const char *hex_id);    /* in-flight -> known (recent FIFO) */
 void dedupe_release(const char *hex_id);    /* in-flight -> absent (not stored) */

@@ -6,7 +6,7 @@
 #include "https_get.h"
 #include "acquire_tls.h"
 
-#define UA "nostrogotho NIP-05 verifier"
+#define UA "zionrelay-nip05"
 
 /* Fails closed: with acquire_tls_insecure on, the trust store is shared and
  * would accept any certificate for these lookups too. */

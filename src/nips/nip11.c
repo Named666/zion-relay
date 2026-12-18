@@ -11,6 +11,7 @@
 #include "wot.h"
 #include "nip05.h"
 #include "nip_registry.h"
+#include "dsht.h"
 
 /* ============================================================================
  * NIP-11: Relay Information Document
@@ -85,6 +86,7 @@ char *nip11_render(void) {
     free(name); free(desc); free(icon);
     key_str(&b, "pubkey", info->pubkey);
     key_str(&b, "self", info->self);
+    dsht_advertise(&b);
     key_str(&b, "contact", info->contact);
     json_builder_object_key(&b, "supported_nips");
     json_builder_start_array(&b);

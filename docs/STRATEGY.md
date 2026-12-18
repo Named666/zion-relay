@@ -1,4 +1,4 @@
-# Strategy: where nostrogotho wins relays (2026-11-30, America/Chicago)
+# Strategy: where zion wins relays (2026-11-30, America/Chicago)
 
 The aim is not only a faster relay. Every relay that runs our software, and
 every relay we work with, counts. This page covers where those relays are,
@@ -64,7 +64,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
   - NIP-59: 10%
   - NIP-29: 7%
 - 3% of relays require payment and 4% require AUTH.
-- nostrogotho lists 86 since 2026-12-05 (branch `nip86`) when `nip86 = auto` (the default) and an admin and a URL resolve; `nip86 = off` hides it.
+- zion lists 86 since 2026-12-05 (branch `nip86`) when `nip86 = auto` (the default) and an admin and a URL resolve; `nip86 = off` hides it.
 - Versions in use:
   - strfry: 1.1.3 (92), 1.1.0 (81), 1.0.4 (71).
   - nostr-rs-relay: 0.10.0 (147), 0.9.0 (82); its latest release is 0.10.0 (see COMPETITIVE-GAPS).
@@ -108,7 +108,7 @@ already unhappy. In order:
   - [F] 108 of these relays restrict writes, which matches our pubkey allow-lists and NIP-43.
 - **What to build:**
   - `--import-nostr-rs-relay <path/nostr.db>`: read its `event` table and stream the events through our normal admission path, the same as `--import`. [E] The table should hold the serialized event JSON; check this against their migrations before building. Estimated effort [E]: S, 1–2 days, mostly fixture tests with their schema versions.
-  - A config translator from its `config.toml` (limits, whitelist, NIP-42, PoW) to `nostrogotho.conf`. Estimated effort [E]: S.
+  - A config translator from its `config.toml` (limits, whitelist, NIP-42, PoW) to `zionrelay.conf`. Estimated effort [E]: S.
 - **The pitch:** your clients stop getting old profiles back and you gain search, COUNT, AUTH, sync and fairness. Your database is imported in minutes. [E] At about 20k events/s through admission (2.3 s for 50k on this box), 10M events take about 10 minutes.
 
 ### W2. Drop in for strfry: "keep your plugins, your sync and your config" [S, based on F]
@@ -121,7 +121,7 @@ already unhappy. In order:
     - [F] Disk: 3.4x less.
 - **What to build:**
   1. **DEFERRED (owner, 2026-12-05):** the strfry write-policy plugin protocol: JSON lines over stdin/stdout, as used by relay.tools. Previously planned P1; estimated effort [E]: M, 2–3 days. Analysis kept for when it is revisited; nothing else depends on it (docs/WOT.md §2.4).
-  2. A `strfry.conf` → `nostrogotho.conf` translator. It must switch on NIP-77 for migrants, because 87% of strfry relays advertise it and their peers sync against them. NIP-77 stays off by default for new installs, which is the hard constraint.
+  2. A `strfry.conf` → `zionrelay.conf` translator. It must switch on NIP-77 for migrants, because 87% of strfry relays advertise it and their peers sync against them. NIP-77 stays off by default for new installs, which is the hard constraint.
   3. Import of a strfry export, which is already done.
   4. **REQUIRED (owner, 2026-12-05), now done** (branch `mirror1`, local): push mirroring ("stream up", and haven's blastr). `mirror = <url> push|pull|both [auth] [filter]`, at-least-once with a durable cursor, unlike strfry stream (memory cursor) and blastr (fire and forget). Remaining: hot reload of mirror lines. Web of trust can later act as its filter (docs/WOT.md §6.9).
 - **Risk [S]:** strfry operators are the most technical. Benchmarks will be checked; publish only what we can reproduce (BENCHMARKS.md).
@@ -142,7 +142,7 @@ already unhappy. In order:
 - [S] Replacing khatru would mean rebuilding haven. The cheaper path is to be the best upstream for them:
   - fast NIP-77 sync targets;
   - conformance they fail (khatru 35/39) documented as interop notes.
-- NIP-86 was reconsidered and implemented (2026-12-05): all 215 haven relays advertise it, and haven/khatru admin clients can drive nostrogotho the same way.
+- NIP-86 was reconsidered and implemented (2026-12-05): all 215 haven relays advertise it, and haven/khatru admin clients can drive zion the same way.
 
 ### The benevolent part [S]
 

@@ -4,7 +4,7 @@
  * budget), and feeds what they send into the SAME pipeline as a
  * client EVENT: every upstream is a connection-like producer whose
  * ["EVENT", <event>] messages its worker parses, verifies (id, BIP-340),
- * admits and hands to the single writer. The core's OK answer tells this
+ * admits and hands to the writer for its shard. The core's OK answer tells this
  * module what happened:
  *   accepted / "duplicate:"  provenance (event_source) recorded by the writer
  *   overload / storage error not stored: the stream is replayed from its
@@ -21,8 +21,11 @@
  * the writer thread (ngb_writer_meta).
  *
  * Transport: ws:// and wss:// (acquire_tls.h: BearSSL client, verified
- * against a CA bundle). NIP-42 challenges are answered (with the relay key)
- * only on mirror lines marked auth.
+ * against a CA bundle). Mirrors marked auth answer NIP-42 challenges
+ * with the relay key.
+ * Configured DSHT peers also use NIP-42 on a socket pinned by the signed
+ * NIP-11 storage advertisement. They replicate the public author shards
+ * assigned to them and can participate in the public read planner.
  *
  * Mirroring (docs/ARCHITECTURE.md "Mirroring", config `mirror`): each
  * mirror line is one more session on this thread. pull = acquire's live +
@@ -45,6 +48,8 @@ bool acquire_prepare(const ng_acquire_t *cfg, const char *mirrors);
 /* Start the acquisition thread (after workers and writer started). It also
  * runs while acquisition is off, so a reload can enable it. */
 bool acquire_start(void);
+/* Writer callback. On success writes whether the active roster needs replacement to a bool. */
+bool acquire_members_changed(void *arg);
 /* Close every upstream and join the thread (before the writer stops). */
 void acquire_stop(void);
 
@@ -56,8 +61,9 @@ typedef struct {
 } acquire_stats_t;
 void acquire_stats(acquire_stats_t *out);
 
-/* On-demand fetch (Phase D, any thread): ask the open upstreams for these
- * event ids and for kinds 0 / 3 / 10002 of these authors (64-hex each),
+/* On-demand fetch (Phase D, any thread): ask the open upstreams for exact IDs.
+ * For kinds 0 / 3 / 10002 of these authors use signed write destinations
+ * and parallel locality-ranked successors among open sessions (64-hex each),
  * bounded and deduplicated (acquire_fetch_misses). true when at least one
  * of them is being fetched now, so the caller's reply must not claim
  * completeness (no NIP-67 "finish"). */
@@ -70,7 +76,7 @@ bool acquire_fetch_enabled(void);
 void acquire_push_notify(void);
 /* Mirror lines with push. */
 int acquire_mirror_count(void);
-/* The nostrogotho_mirror_* metric families (Prometheus text, one series
+/* The zionrelay_mirror_* metric families (Prometheus text, one series
  * per push upstream, labelled url); bytes written, at most cap. Any thread. */
 size_t acquire_mirror_metrics(char *b, size_t cap);
 

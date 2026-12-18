@@ -105,6 +105,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
     KEEP(info.relay_url); KEEP(info.self); KEEP(info.secret_key_file); KEEP(info.nip43);
+    if (cur->wot.enabled) KEEP(info.pubkey);     /* the owner is also the running trust root */
     KEEP(info.software); KEEP(info.version);
     wot_acquire_default(next);                       /* wot is kept: so is its acquire default */
     return changed;
@@ -113,6 +114,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
 
 void ng_config_defaults(ng_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->acquire.dsht.replicas = -1;
     cfg->db_sync = NG_DB_SYNC_FULL;
     cfg->query_threads = -1;
     cfg->conn_outbound_max = (size_t) 4 << 20;
@@ -456,11 +458,11 @@ bool ng_config_decode_npub(const char *npub, char hex[65]) {
     return true;
 }
 
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_ONOFF } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_ONOFF, K_PEER } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
-    size_t lo, hi;           /* K_STR / K_HEX64: hi = buffer size */
+    size_t lo, hi;           /* K_STR: hi = buffer size */
     size_t off;              /* offsetof(ng_config_t, field) */
 } cfg_key_t;
 
@@ -574,6 +576,10 @@ static const cfg_key_t keys[] = {
     { "acquire_hinted_relays", K_INT,  0, NG_ACQ_MAX_RELAYS,             F(acquire.hinted_relays) },
     { "acquire_hinted_private", K_INT, 0, 1,                             F(acquire.hinted_private) },
     { "acquire_ring_replicas", K_INT,  0, 16,                            F(acquire.ring_replicas) },
+    { "dsht_replicas",      K_INT,     0, NG_DSHT_PEERS,                 F(acquire.dsht.replicas) },
+    { "dsht_local_replicas", K_INT,    0, 1,                             F(acquire.dsht.local_replicas) },
+    { "dsht_startup_timeout", K_INT,   0, 3600,                          F(acquire.dsht.startup_timeout) },
+    { "dsht_peer",          K_PEER,    0, 0,                             F(acquire.dsht) },
     { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
     { "acquire_fetch_misses", K_INT,   0, 1,                             F(acquire.fetch_misses) },
     { "acquire_repair_secs", K_INT,    0, 604800,                        F(acquire.repair_secs) },
@@ -683,6 +689,27 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         memcpy(field + have, value, n + 1);
         return NG_OK;
     }
+    case K_PEER: {
+        ng_dsht_t *d = &cfg->acquire.dsht;
+        if (d->count >= NG_DSHT_PEERS) return NG_E_RANGE;
+        ng_dsht_peer_t p = {0};
+        char key_text[65], tail;
+        if (sscanf(value, "%64s %255s %c", key_text, p.url, &tail) != 2) return NG_E_INVALID;
+        size_t len = strlen(key_text);
+        if (!isspace((unsigned char) value[len])) return NG_E_INVALID;
+        if (len == 63) {
+            if (!ng_config_decode_npub(key_text, p.key)) return NG_E_INVALID;
+        } else {
+            if (len != 64) return NG_E_INVALID;
+            for (size_t i = 0; i < len; i++) {
+                int digit = hex_digit_ci(key_text[i]);
+                if (digit < 0) return NG_E_INVALID;
+                p.key[i] = "0123456789abcdef"[digit];
+            }
+        }
+        d->peers[d->count++] = p;
+        return NG_OK;
+    }
     case K_MIRROR: {                            /* repeatable: one entry per line */
         ng_mirror_t m;
         ng_status_t st = ng_mirror_parse(value, &m);
@@ -699,8 +726,7 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         else return NG_E_INVALID;
         return NG_OK;
     case K_NPUB:
-    case K_HEX64:
-        if (k->kind == K_NPUB && strlen(value) == 63)
+        if (strlen(value) == 63)
             return ng_config_decode_npub(value, field) ? NG_OK : NG_E_INVALID;
         if (*value && (strlen(value) != 64 || !hex_is(value, 64))) return NG_E_INVALID;
         memcpy(field, value, strlen(value) + 1);

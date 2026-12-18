@@ -10,7 +10,8 @@ from ngtest import Key, WS, Relay, check, summary, until
 
 u1, u2 = Relay(""), Relay("")
 key = Key()
-base = "acquire_fetch_misses = 0\nacquire_hinted_relays = 0\nacquire_max_connections = 2\n"
+base = ("wot = off\nconfig_reload = 0\nacquire_firehose = 1\n"
+        "acquire_fetch_misses = 0\nacquire_hinted_relays = 0\nacquire_max_connections = 2\n")
 
 def conf(enabled, url):
     return base + f"acquire = {int(enabled)}\nacquire_relays = {url}\n"

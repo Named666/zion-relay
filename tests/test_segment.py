@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NIP-666 segments (Phase E2, src/core/segment.c): a virtual shard of the author
+"""Offline segments (src/core/segment.c): a prefix range of the author
 keyspace exported from one store as a canonical, hash-verified segment
 (manifest + SHA-256-named pieces), verified offline (piece hashes, event ids
 and signatures, author range, counts, id digest; tampering is caught), and

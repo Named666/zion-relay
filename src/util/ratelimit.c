@@ -40,6 +40,7 @@ typedef struct rl_state {
     bool own_tat[RL_CLASSES];   /* this state allocated classes[c].tat */
     uint64_t seed[2];
     unsigned char (*ban_pk)[32]; size_t ban_pk_n;
+    uint64_t ban_pk_generation;
     uint32_t *ban_pk_h; size_t ban_pk_hmask;    /* open addressing: index + 1 into ban_pk (O(1) lookups) */
     unsigned char (*ban_ip)[16]; size_t ban_ip_n;
     rl_net_t *trust; size_t trust_n;
@@ -143,6 +144,11 @@ static void ip_entry(const unsigned char a[16], bool v4, unsigned char e[16]) {
 
 static int cmp32(const void *a, const void *b) { return memcmp(a, b, 32); }
 static int cmp16(const void *a, const void *b) { return memcmp(a, b, 16); }
+
+uint64_t rl_pubkey_ban_generation(void) {
+    const rl_state_t *s = state();
+    return s ? s->ban_pk_generation : 0;
+}
 
 bool rl_pubkey_banned(const char *hex) {
     const rl_state_t *S = state();
@@ -499,6 +505,9 @@ static ng_status_t configure(const rl_config_t *cfg, unsigned *bad_line) {
     S->trust = (rl_net_t *) (void *) tn.p; S->trust_n = tn.n;
     S->plain = (rl_net_t *) (void *) pn.p; S->plain_n = pn.n;
     if (st != NG_OK) { state_free(S); return st; }    /* the running state stays */
+    S->ban_pk_generation = old ? old->ban_pk_generation : 0;
+    if (!old || old->ban_pk_n != pk.n || (pk.n && memcmp(old->ban_pk, pk.p, pk.n * 32)))
+        S->ban_pk_generation++;
     S->prev = old;
     ng_atomic_store_explicit(&current, (void *) S, NG_MO_RELEASE);
     return NG_OK;

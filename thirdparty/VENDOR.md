@@ -17,10 +17,10 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
   listening (inherited across the zero-downtime restart, or from systemd). It
   creates no socket and does not touch the fd's options. Not for TLS contexts.
   Used by src/net/ngws/ngws.c (`adopt_inherited`); tested by tests/test_zdr.py.
-- Update: re-apply both after replacing src/ (grep for "nostrogotho patch").
+- Update: re-apply both after replacing src/ (grep for "zion patch").
 
 ## SQLite local patch (pcache1Rekey)
-- One change, marked "nostrogotho patch" in `pcache1Rekey`: a rekey to the
+- One change, marked "zion patch" in `pcache1Rekey`: a rekey to the
   lock-page number (PENDING_BYTE / page_size + 1) does not raise the cache's
   `iMaxKey`. `balance_nonroot` parks a page under that number for a moment
   while it swaps two pages; it is never a real page and is rekeyed away

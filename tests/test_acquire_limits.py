@@ -4,7 +4,7 @@ default (acquire_interest_max = 0; a positive value is the optional cap); the up
 limitation is read when connecting (max_subscriptions, max_message_length, max_limit) and the author
 chunks are packed into it: chunks that outnumber the REQ slots are polled in turn (one REQ a second), never dropped; a
 page the upstream clamps (max_limit) is paged by until; an upstream that refuses a REQ with "too many
-subscriptions" lowers the slot count. The upstreams here are nostrogotho relays with small limits."""
+subscriptions" lowers the slot count. The upstreams here are zion relays with small limits."""
 import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary, until

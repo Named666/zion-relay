@@ -2,7 +2,7 @@
 #define STORAGE_H_
 
 #include <stdio.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "ng_status.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -99,9 +99,9 @@ typedef struct {
 typedef struct { int64_t t, lo, ghi, glo; } storage_mark_t;   /* ghi > 0: a forward gap walk under way, from ghi down to glo */
 /* A ring member (XΞS t98u): a known relay whose NIP-11 names a relay key. */
 typedef struct { int64_t relay_id; uint8_t key[32]; int rtt_ms; bool up; char url[256]; } storage_ring_member_t;
-/* The acquirer's ring placement of one author (raw pubkey): placed[i] = relay i already has him from his
- * NIP-65 evidence (n_placed of them; they count towards the ring's R, t99u); more relay indexes written to
- * out (at most max). */
+/* The acquirer's ring placement of one author (raw pubkey). placed[i] is
+ * true for the n_placed sessions named by the current signed NIP-65 write
+ * list. The callback returns up to max additional relay indexes in out. */
 typedef int (*storage_place_fn)(const uint8_t pk[32], void *arg, const bool *placed, int n_placed, int *out, int max);
 
 /* storage_context_t - Abstract storage backend interface
@@ -125,7 +125,7 @@ typedef struct storage_context {
     
     /* init - Initialize storage backend
      * Args: dsn - connection string (varies by backend)
-     *             SQLite: "file:nostrogotho.sqlite" or ":memory:"
+     *             SQLite: "file:zionrelay.sqlite" or ":memory:"
      *             PostgreSQL: "postgresql://user:pass@host/db"
      * Returns: true on success, false on connection failure
      * Must be called exactly once before other operations
@@ -404,14 +404,14 @@ typedef struct storage_context {
     ng_status_t (*marks_gap)(int64_t relay_id, const uint8_t *pks, int n, int64_t ghi, int64_t glo);
     ng_status_t (*marks_gap_done)(int64_t relay_id, const uint8_t *pks, int n, int64_t t);
 
-    /* Social projections (Phase C; writer thread, inside its batch).
-     * project_step: apply up to max queued changes, advancing the
+    /* Social projections (Phase C). On the writer thread, inside a batch,
+     * project_step applies up to max queued changes, advancing the
      * 'social' checkpoint; the count applied (max: more may wait), -1 on
-     * error (rolled back to before the step). interest: per relay, the
-     * authors of interest (roots + their follows) whose relay evidence
-     * names it, or relays [0, n_all) when none does; lists[i] malloc'd.
-     * place (may be NULL): the ring's relays for an author beyond his NIP-65 ones (indexes into relay_ids);
-     * the author goes to his NIP-65 relays and these; only when neither names one, to [0, n_all).
+     * error (rolled back to before the step). interest is read-only and
+     * returns malloc'd lists[i] per session, using signed outboxes plus the
+     * optional ring placement callback. With neither source available,
+     * fall back to hints and configured relays [0, n_all). An explicit
+     * empty or read-only list excludes those fallback sources.
      * hinted: relays (not in exclude) where authors say they write (NIP-65),
      * all known authors when roots_csv is empty; wss:// only, not backing off after failures
      * (relay_source.retry_at <= now); up to max, most authors first. */
@@ -449,7 +449,7 @@ typedef struct storage_context {
  * Usage:
  *   storage_context_t ctx = {0};
  *   storage_context_init_sqlite3(&ctx);
- *   ctx.init("file:nostrogotho.sqlite");
+ *   ctx.init("file:zionrelay.sqlite");
  */
 /* Writer durability: true = PRAGMA synchronous=FULL (default), false =
  * NORMAL. Startup only: call before init() and before any thread runs. */
@@ -465,6 +465,8 @@ void storage_set_max_mb(int mb);
 /* NIP-50 full-text index (default on). Off: init drops the index and its
  * triggers (re-enabling rebuilds it from the stored events). */
 void storage_set_search(bool on);
+void storage_nip65_writers(const uint8_t author[32], const char *const *urls, size_t n, bool *matches);
+void storage_set_shard_mode(bool enabled);
 /* Social projections on (change-capture triggers, rebuild when switched
  * on). Startup only, before init(). */
 void storage_set_projections(bool on);
@@ -540,6 +542,8 @@ char *escape_like(const char *str, size_t len);
 /* The last failed commit_batch on this thread failed for a full database
  * (db_max_mb or a full disk): the publisher reads "error: storage full". */
 bool storage_commit_full(void);
+bool storage_commit_busy(void);
+bool storage_put_busy_take(void);
 
 /* Commits on the writer connection and the WAL pages they appended
  * (metrics: wal_frames_total / db_commits_total). */
@@ -551,8 +555,6 @@ void storage_wal_stats(unsigned long long *commits, unsigned long long *frames);
  * deleted newest row's seq comes back; 0 = none). One consumer. */
 int64_t storage_seq_head(void);
 int64_t storage_seq_reused_take(void);
-/* Highest created_at currently stored; read during startup before workers. */
-int64_t storage_latest_created_at(void);
 
 /* COUNTs answered from a projection (storage_read.c fast paths). */
 unsigned long long storage_projection_fast_reads(void);

@@ -107,10 +107,11 @@ check("replaceable: exactly one kind 0 row", [e["id"] for e in got] == [new["id"
 # NIP-40: an event that expires is not delivered once past its expiration
 # (until the sweeper deletes it, it still takes a limit slot, as on the SQL path)
 kx = Key()                                     # its own author: an unswept expired row still
-exp = kx.ev("expiring", 1, [["expiration", str(now + 2)]], now + 1)
+created = int(time.time())
+exp = kx.ev("expiring", 1, [["expiration", str(created + 2)]], created)
 m = ws.publish(exp)
 check("expiring event accepted", m and m[2] is True, m)
-until(lambda: int(time.time()) > now + 3, secs=6)
+until(lambda: int(time.time()) > created + 3, secs=6)
 got, _ = WS(r.port).req("x", {"authors": pk + [kx.pk], "kinds": [1], "limit": 3})
 check("expired event not delivered", exp["id"] not in {e["id"] for e in got})
 

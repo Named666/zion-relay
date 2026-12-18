@@ -186,14 +186,14 @@ void *us_socket_context_ext(int ssl, struct us_socket_context_t *context);
 void us_socket_context_close(int ssl, struct us_socket_context_t *context);
 
 /* Listen for connections. Acts as the main driving cog in a server. Will call set async callbacks. */
-/* nostrogotho patch: listen(2) backlog for sockets created after the call
+/* zion patch: listen(2) backlog for sockets created after the call
  * (default 512, upstream's hardcoded value). Process-wide. */
 void us_set_listen_backlog(int backlog);
 
 struct us_listen_socket_t *us_socket_context_listen(int ssl, struct us_socket_context_t *context,
     const char *host, int port, int options, int socket_ext_size);
 
-/* nostrogotho patch: listen on a socket that is already bound and listening
+/* zion patch: listen on a socket that is already bound and listening
  * (non-blocking, close-on-exec). Not for TLS contexts. */
 struct us_listen_socket_t *us_socket_context_listen_fd(int ssl, struct us_socket_context_t *context,
     LIBUS_SOCKET_DESCRIPTOR listen_socket_fd, int socket_ext_size);

@@ -1,20 +1,20 @@
-# Nostrogotho — Implementation Specification
+# Zion — Implementation Specification
 
 **Revision:** 2026-11-21 | **Status:** Proposed engineering requirements
 
-**Target:** `Named666/nostrogotho`, branch `usockets` · C99 / ngws / uSockets / SQLite
+**Target:** `Named666/zionrelay`, branch `usockets` · C99 / ngws / uSockets / SQLite
 
-**Companion:** `ARCHITECTURE.md` (2026-11-21). This specification governs the standalone implementation preceding NIP-666 Chord/Coral DSHT. It is a proposed replacement or supplement to repository implementation guidance, not a claim that the changes exist. Repository files are not changed by this document.
+**Companion:** `ARCHITECTURE.md` (2026-11-21). This specification governs the standalone implementation preceding NIP-DSHT Chord/Coral DSHT. It is a proposed replacement or supplement to repository implementation guidance, not a claim that the changes exist. Repository files are not changed by this document.
 
 **Status (reviewed 2026-11-28, updated 2026-12-12):** M0-M6 done (M3 NIP-77 opt-in), M7 partial
 (docs/DEPLOYMENT.md verified; no full comparison against strfry / nostr-rs-relay / khatru run). Since then:
 NIP-86 (all 32 methods), the web of trust, DM rules and trust-first acquisition (docs/RELEASE-NOTES-trust.md).
-Phase E (NIP-666 Chord/DSHT) is deferred; its ring is used for acquisition routing since t98u (ARCHITECTURE.md 9.1). The as-built map is docs/ARCHITECTURE.md. The per-item review
+Phase E (NIP-DSHT Chord/DSHT) is deferred; its ring is used for acquisition routing since t98u (ARCHITECTURE.md 9.1). The as-built map is docs/ARCHITECTURE.md. The per-item review
 (docs/SPEC-REVIEW.md, docs/SPEC-MAPPING.md) is in git history before 2026-12-12.
 
 ## 1. Objective and scope
 
-Deliver a production-grade standard Nostr relay that independently provides useful storage, search, policy, synchronization and optional demand-driven acquisition. Maintain one executable, one ingestion path, one local event model and ordinary NIP-01 client compatibility. Every feature must work without other Nostrogotho instances. Distribution is a subsequent extension, not a dependency.
+Deliver a production-grade standard Nostr relay that independently provides useful storage, search, policy, synchronization and optional demand-driven acquisition. Maintain one executable, one ingestion path, one local event model and ordinary NIP-01 client compatibility. Every feature must work without other Zion instances. Distribution is a subsequent extension, not a dependency.
 
 MUST denotes a release requirement; SHOULD denotes a default with documented exceptions; MAY denotes optional functionality. Proposed internal names are illustrative and must be reconciled with existing symbols before coding. Do not create modules, wrappers or generalized interfaces without a concrete caller.
 
@@ -216,7 +216,7 @@ Distinguish durable client/archival events from evictable cache. Track retention
 
 ## 12. Configuration and operations
 
-Retain existing flat `nostrogotho.conf` syntax unless a separately justified migration is approved. Proposed keys below are not implemented claims. Unknown keys fail startup; document supported types/ranges. Secrets are never placed in exported config or logs.
+Retain existing flat `zionrelay.conf` syntax unless a separately justified migration is approved. Proposed keys below are not implemented claims. Unknown keys fail startup; document supported types/ranges. Secrets are never placed in exported config or logs.
 
 | Proposed key | Initial default | Purpose |
 |---|---|---|
@@ -295,7 +295,7 @@ Go/no-go evidence: working standalone proxy, NIP-77 interoperability, fair bound
 ## 16. References and verification sources
 
 - Existing architecture: `ARCHITECTURE.md`, revision 2026-11-21.
-- Baseline repository: https://github.com/Named666/nostrogotho/tree/usockets ; pin exact commit at M0.
+- Baseline repository: https://github.com/Named666/zion-relay/tree/usockets ; pin exact commit at M0.
 - Nostr protocol: https://github.com/nostr-protocol/nips (NIP-01, 09, 11, 13, 17, 22, 40, 42, 45, 50, 62, 65, 66, 70, 77, 86). Pin individual NIP revisions at implementation; advertise only tested features.
 - Negentropy: https://github.com/hoytech/negentropy ; strfry: https://github.com/hoytech/strfry
 - Primal: https://github.com/PrimalHQ/primal-server

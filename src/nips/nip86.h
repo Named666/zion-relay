@@ -10,7 +10,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "nip_plugin.h"
 
 /* The HTTP API is served (nip86 = auto, an admin, and a public URL).
@@ -22,6 +22,8 @@ typedef nip_http_request_t nip86_request_t;
 typedef nip_http_reply_fn nip86_reply_fn;
 
 /* ---- policy (NIP-11, NIP-43) ---- */
+/* File, config, legacy database and owner-list bans. NULL if admitted. */
+const char *nip86_pubkey_ban_reason(const char *pk);
 /* NIP-86 lets this event past a members-only gate: its id or author is on
  * the allow list, or the author is a NIP-86 admin. */
 bool nip86_write_allowed(const event_t *ev);

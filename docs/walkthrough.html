@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Walkthrough · nostrogotho</title>
+<title>Walkthrough · zionrelay</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header class="sitebar"><strong>nostrogotho</strong> <a href="index.html">Overview</a> <a href="walkthrough.html" aria-current="page">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/nostrogotho">GitHub</a></header>
+<header class="sitebar"><strong>zionrelay</strong> <a href="index.html">Overview</a> <a href="walkthrough.html" aria-current="page">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/zionrelay">GitHub</a></header>
 <main>
 <h1>Walkthrough</h1>
 <p class="lede">From a fresh checkout to a running relay, then one message from socket to subscribers. Covers trust, DMs and acquisition.</p>
@@ -16,12 +16,12 @@
 
 <h2 id="setup">1. Setup</h2>
 <p>You need Linux (x86-64 or AArch64) and GCC or Clang. SQLite, secp256k1, uSockets and BearSSL are vendored in <code>thirdparty/</code> and compiled in; only libc and pthread come from the system.</p>
-<pre><code>git clone https://github.com/Named666/nostrogotho && cd nostrogotho
+<pre><code>git clone https://github.com/Named666/zion && cd zionrelay
 cc -o nob nob.c && ./nob          # build/main (+ ngload, ngws_bench_server)
 ./build/main --help               # CLI flags</code></pre>
 
 <h2 id="config">2. Configure</h2>
-<p>Settings live in <code>nostrogotho.conf</code> (<a href="config.html">reference</a>), using <code>key = value</code> lines.</p>
+<p>Settings live in <code>zionrelay.conf</code> (<a href="config.html">reference</a>), using <code>key = value</code> lines.</p>
 <ul>
 <li>Unknown keys and bad values stop the start.</li>
 <li>The file is reloaded on change or SIGHUP without dropping connections.</li>
@@ -35,7 +35,7 @@ tls_key_file  = /etc/letsencrypt/live/relay.example.com/privkey.pem</code></pre>
 <p>The relay's own signing key is generated as <code>nsec.key</code> beside the config, and <code>relay_self</code> is appended to the config, unless <code>relay_self</code> is already set. The shipped example file leaves <code>relay_self</code> blank. Without TLS keys the relay serves plain <code>ws://</code> to loopback only, so it must sit behind nginx (<code>plain_allow_from</code>, <code>trusted_proxies</code>).</p>
 
 <h2 id="run">3. Run</h2>
-<pre><code>./build/main --port 7447 --db ./nostrogotho.sqlite --config ./nostrogotho.conf
+<pre><code>./build/main --port 7447 --db ./zionrelay.sqlite --config ./zionrelay.conf
 curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, the readiness probe</code></pre>
 <p>The startup line shows the threads (<code>io_loops workers query writer</code>). The wot line shows the graph built from stored follow lists. One relay runs per database, enforced by a <code>flock</code>.</p>
 
@@ -54,7 +54,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, th
 <li><b>Ring N ≥ 2</b>: keys first reached at hop N. They are accepted when at least <code>wot_vouches</code> (2) accepted keys follow them, out to <code>wot_depth</code> (3).</li>
 </ul>
 <p>A key is judged once, at its nearest hop. Rejected keys never vouch for others.</p>
-<p>The result is an immutable in-memory snapshot, so admission is one hash probe. It is rebuilt when a relevant follow list, deletion or vanish request is stored, and every hour in full. The owner, the relay key, admins, NIP-86 allowed keys and NIP-43 members are exempt. Bans always win: <code>ban_file = bans.txt</code> (one npub per line), <code>banned_pubkeys</code>, and NIP-86 <code>banpubkey</code>, which edits the file. Rule text and how it compares with wot-relay and haven: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
+<p>The result is an immutable in-memory snapshot, so admission is one hash probe. It is rebuilt when a relevant follow list, deletion or vanish request is stored, and every hour in full. The owner, the relay key, admins, NIP-86 allowed keys and NIP-43 members are exempt. Bans always win: <code>ban_file = bans.txt</code> (one npub per line), <code>banned_pubkeys</code>, and NIP-86 <code>banpubkey</code>, which edits the file. Rule text and how it compares with wot-relay and haven: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">WOT.md</a>.</p>
 
 <h2 id="dms">6. Direct messages</h2>
 <ul>
@@ -62,7 +62,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, th
 <li><b>Refused</b>: kinds 13 and 14 published bare (they travel inside a wrap). Kind 4 is refused with <code>blocked:</code> unless <code>allow_kind4 = 1</code>.</li>
 <li><b>Served</b>: kinds 4 / 1059 / 21059 go only to an authenticated participant. For a gift wrap that means a <code>p</code> recipient; for kind 4, the author or a recipient. A REQ for them without AUTH gets <code>CLOSED "auth-required:"</code> and a challenge.</li>
 </ul>
-<p>Decisions and references: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/RELEASE-NOTES-trust.md">RELEASE-NOTES-trust.md</a> sections 1, 7 and 8.</p>
+<p>Decisions and references: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/RELEASE-NOTES-trust.md">RELEASE-NOTES-trust.md</a> sections 1, 7 and 8.</p>
 
 <h2 id="acquire">7. Acquisition</h2>
 <p>With <code>wot = on</code>, acquisition is on unless you write <code>acquire = 0</code>. The relay connects to <code>acquire_relays</code> (seven NIP-77-capable public relays by default) and fetches in this order:</p>
@@ -83,9 +83,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:7447/     # NIP-11, th
 <li><b>Metrics</b>: set <code>metrics = 1</code> to serve <code>GET /metrics</code> (Prometheus); <code>stats_log_secs</code> prints counters to stderr.</li>
 <li><b>Mirroring</b>: <code>mirror = wss://other push|pull|both ...</code> lines.</li>
 </ul>
-<p>Full guide: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>.</p>
+<p>Full guide: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>.</p>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/nostrogotho/blob/Chord-DSHT/nostrogotho.conf">nostrogotho.conf</a>. File:line references are to that revision.</footer>
+<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/zionrelay.conf">zionrelay.conf</a>. File:line references are to that revision.</footer>
 </main>
 </body>
 </html>

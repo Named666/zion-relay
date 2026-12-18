@@ -1,7 +1,7 @@
 #ifndef CRYPTO_H_
 #define CRYPTO_H_
 
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -114,6 +114,9 @@ bool hex_to_bytes(const char *hex, size_t hex_len, uint8_t *bytes,
 /* ============================================================================
  * Signature Verification (NIP-01)
  * ============================================================================ */
+
+/* Whether the 32 decoded bytes represent a secp256k1 x-only public key. */
+bool crypto_pubkey_valid(const uint8_t key[32]);
 
 /* signature_verify - Verify a Schnorr signature
  * 

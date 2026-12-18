@@ -117,11 +117,13 @@ def main():
     check("B NIP-86 banpubkey of a trusted key", rb is not None and rb.get("result") is True, str(rb))
     check("B ... is written to bans.txt as an npub with the reason", npub(A.pk) + " # spam" in bans_text(r), bans_text(r))
     check("B a ban wins over trust", rejected(w.publish(A.ev("banned"))))
+    check("B a banned voucher no longer admits X", refused(pub_until(w, lambda: X.ev("lost vouch"), refused)))
     lb = rpc(r, ADMIN, "listbannedpubkeys", [])
     check("B listbannedpubkeys shows it with source file", lb and {"pubkey": A.pk, "reason": "spam", "source": "file"} in (lb.get("result") or []), str(lb))
     ru = rpc(r, ADMIN, "unbanpubkey", [A.pk])
     check("B unbanpubkey rewrites the file", ru and ru.get("result") is True and npub(A.pk) not in bans_text(r), str(ru))
-    check("B ... and A publishes again", ok(w.publish(A.ev("unbanned"))))
+    check("B ... and the next rebuild admits A again", ok(pub_until(w, lambda: A.ev("unbanned"), ok)))
+    check("B lifting the ban restores A's vouch", ok(pub_until(w, lambda: X.ev("restored"), ok)))
     with open(os.path.join(r.dir, "bans.txt"), "a") as f: f.write("# by hand\n%s\n" % B.pk)
     check("B a hand edit of bans.txt reloads (hex accepted)", rejected(pub_until(w, lambda: B.ev("hand ban"), rejected, 10)))
     ra = rpc(r, ADMIN, "allowpubkey", [Z.pk, "friend"])
@@ -178,6 +180,39 @@ def main():
     w = WS(r.port)
     w.publish(follows(O, A.pk)); pub_until(w, lambda: follows(A, X.pk), ok)
     check("C vouches 0: every level-2 key publishes (one follower)", ok(pub_until(w, lambda: X.ev("no vouch check"), ok)))
+    w.close(); r.stop()
+
+    # A 64-bit prefix is not a key. Two different targets sharing one
+    # prefix must not combine their votes. Each scan can ask for one key.
+    r = wot("wot_vouches = 2\nmax_req_authors = 1\nmax_filter_items = 1\n")
+    w = WS(r.port)
+    collision = X.pk[:-1] + ("1" if X.pk[-1] == "0" else "0")
+    w.publish(follows(O, A.pk, B.pk))
+    pub_until(w, lambda: follows(A, X.pk, Y.pk), ok)
+    w.publish(follows(B, collision, Y.pk))
+    check("C small request limits still allow a full graph scan", ok(pub_until(w, lambda: Y.ev("two votes"), ok)))
+    check("C votes require full pubkey equality", rings(r) == [1, 2, 1] and refused(w.publish(X.ev("one vote"))), rings(r))
+    check("C owner ban list stored", ok(w.publish(O.ev("", 10084, [["p", A.pk]]))))
+    check("C the owner's list also revokes vouches", refused(pub_until(w, lambda: Y.ev("lost A"), refused)))
+    wa = WS(r.port); wa.auth(A, "ws://127.0.0.1")
+    check("C an owner ban applies to the authenticated sender behind a gift wrap",
+          refused(wa.publish(Key().ev("wrap", 1059, [["p", O.pk]])), "blocked:"))
+    wa.close()
+    with open(r.conf, "a") as f: f.write("\nowner = %s\n" % W2.pk)
+    os.kill(r.p.pid, signal.SIGHUP)
+    reloaded = until(lambda: "changed startup-only keys" in r.logtext(), 5)
+    _, info = r.http("/", {"Accept": "application/nostr+json"})
+    check("C reload keeps NIP-11 and WoT on the same owner until restart",
+          reloaded and json.loads(info).get("pubkey") == O.pk and refused(w.publish(W2.ev("not yet"))))
+    w.close(); r.stop()
+
+    r = wot("wot_depth = 1\n")
+    w = WS(r.port)
+    until_at = int(time.time()) + 4
+    w.publish(O.ev("", 3, [["p", A.pk], ["expiration", str(until_at)]]))
+    check("C a live temporary follow list admits A", ok(pub_until(w, lambda: A.ev("temporary"), ok, 3)))
+    check("C list expiry removes trust without waiting for GC or the hourly rebuild",
+          refused(pub_until(w, lambda: A.ev("after expiration"), refused, 8)) and time.time() >= until_at)
     w.close(); r.stop()
     # depth 3, 3 vouches (XΞS t85u): rings outward, judged once at the shortest hop
     r = wot("wot_depth = 3\nnip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))

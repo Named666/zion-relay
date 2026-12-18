@@ -95,7 +95,7 @@ new or changed kind 3 takes effect on the next DM.
 
 ### 1.3 Compared to the references
 
-| | haven 59ded4d inbox (init.go:540-556, policies.go) | wot-relay 8d86e3e | strfry / khatru | nostrogotho |
+| | haven 59ded4d inbox (init.go:540-556, policies.go) | wot-relay 8d86e3e | strfry / khatru | zion |
 |---|---|---|---|---|
 | AUTH to write a DM | required (MustNotBeBlacklistedToPost: "auth-required:") | no | no rule (plugin / policy hook) | required |
 | kind 4 | refused ("only gift wrapped DMs are supported") | refused | stored | accepted from the authenticated author when the recipient follows them |
@@ -509,7 +509,7 @@ that the targeted (by-author) acquire REQs ask for. Nothing else.
   blastr is fire-and-forget).
 - **Why it authenticates as the relay key.** `auth` on a mirror line answers
   the upstream's NIP-42 challenge with the relay's own key
-  (nostrogotho.conf "auth answers the upstream's NIP-42 challenge with the
+  (zionrelay.conf "auth answers the upstream's NIP-42 challenge with the
   relay's own key (relay_secret_key_file, required)"; src/core/acquire.c:1272
   signs kind 22242; :2001 refuses a mirror auth line with no key). A push has no
   user behind it: events come from many authors and the process has one
@@ -891,8 +891,8 @@ no random federation id equals and that names itself: **public database_id = SHA
 id also produces, and it says nothing about what it scopes.
 
 Relay positions use their own domain string: **token = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖
-canonical URL)**. ARCHITECTURE-1.md 7.1 keeps external relay discovery apart from NIP-666 node identity, so an
-ordinary relay never sits at the position a NIP-666 node with the same key would take
+canonical URL)**. ARCHITECTURE-1.md 7.1 keeps external relay discovery apart from NIP-DSHT node identity, so an
+ordinary relay never sits at the position a NIP-DSHT node with the same key would take
 (SHA-256("nip666:node:v1" ‖ database_id ‖ key), unchanged in ring.c:35). The URL is the canonical form (storage_relay_url_canon, storage_acquire.c:220) stored
 in relay_source (lower-case host, default port dropped), so a position is stable across restarts.
 

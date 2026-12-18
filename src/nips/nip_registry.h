@@ -8,7 +8,7 @@
  * handles, with its official title and specification URL. NIP-11
  * supported_nips is generated from it (nip11.c evaluates `when` against the
  * running config) and NIPS.md carries the same table, printed by
- * `nostrogotho --nips-markdown` and checked by tests/test_nip_registry.py,
+ * `zion --nips-markdown` and checked by tests/test_nip_registry.py,
  * so the code, the info document and the docs cannot drift apart.
  *
  * Plain data (no config access): this file sits in the core layer, so

@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "storage_query.h"
-#include "nostrogotho.h"
+#include "zionrelay.h"
 #include "sqlite3.h"
 #include "storage_internal.h"
 
