@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header class="sitebar"><strong>zionrelay</strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html" aria-current="page">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/zionrelay">GitHub</a></header>
+<header class="sitebar"><strong><a href="index.html">ZION Relay</a></strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT</a> <a href="spec.html">Spec</a> <a href="config.html" aria-current="page">Config</a> <a class="nav-gh" href="https://github.com/Named666/zion-relay">GitHub</a></header>
 <main>
 <h1>Configuration reference</h1>
 <p class="lede">Every key of <code>zionrelay.conf</code>: type, default, range and meaning. Byte values take K/M/G suffixes; duration keys take s/m/h/d/w units.</p>
@@ -86,7 +86,7 @@
 <tr id="k-relay_contact"><td><code>relay_contact</code></td><td>string</td><td><small>unset</small></td><td></td><td>e.g. mailto:ops@example.com</td></tr>
 <tr id="k-relay_icon"><td><code>relay_icon</code></td><td>string</td><td><small>unset</small></td><td></td><td>NIP-11 icon URL.</td></tr>
 <tr id="k-relay_banner"><td><code>relay_banner</code></td><td>string</td><td><small>unset</small></td><td></td><td>NIP-11 banner URL.</td></tr>
-<tr id="k-relay_software"><td><code>relay_software</code></td><td>string</td><td><code>https://github.com/Named666/zionrelay</code></td><td></td><td>NIP-11 software (startup only).</td></tr>
+<tr id="k-relay_software"><td><code>relay_software</code></td><td>string</td><td><code>https://github.com/Named666/zion-relay</code></td><td></td><td>NIP-11 software (startup only).</td></tr>
 <tr id="k-relay_version"><td><code>relay_version</code></td><td>string</td><td><code>0.01</code></td><td></td><td>NIP-11 version (startup only).</td></tr>
 <tr id="k-terms_of_service"><td><code>terms_of_service</code></td><td>string</td><td><small>unset</small></td><td></td><td>NIP-11 terms_of_service URL.</td></tr>
 <tr id="k-privacy_policy"><td><code>privacy_policy</code></td><td>string</td><td><small>unset</small></td><td></td><td>NIP-11 privacy_policy URL.</td></tr>
@@ -169,11 +169,18 @@
 <tr id="k-acquire_targeted_lookback_secs"><td><code>acquire_targeted_lookback_secs</code></td><td>integer</td><td><code>604800</code></td><td>≥ 0</td><td>Alias of acquire_history_secs (deprecated, warns). </td></tr>
 <tr id="k-wot_minimum_followers"><td><code>wot_minimum_followers</code></td><td>integer</td><td><code>2</code></td><td>0..1000000</td><td>Alias of wot_vouches (haven name). </td></tr>
 </tbody></table>
+<h3 id="cfg-dsht-storage">DSHT sharded storage (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">docs/DSHT-STORAGE.md</a>)</h3>
+<table class="cfg"><thead><tr><th>key</th><th>value</th><th>default</th><th>range</th><th>meaning</th></tr></thead><tbody>
+<tr id="k-dsht_replicas"><td><code>dsht_replicas</code></td><td>integer</td><td><code>-1</code> (off; <code>3</code> for 4-shard ring)</td><td>0..64</td><td>Number of predecessor author shards to hold alongside the node&#x27;s own self shard. With <code>3</code>, the node maintains 4 resident SQLite files and 4 writers (self + 3 predecessors).</td></tr>
+<tr id="k-dsht_local_replicas"><td><code>dsht_local_replicas</code></td><td>integer</td><td><code>0</code></td><td>0..1</td><td>When <code>1</code>, fills vacant predecessor replica slots with distinct admitted WSS identities walking backwards from self in raw public-key order.</td></tr>
+<tr id="k-dsht_startup_timeout"><td><code>dsht_startup_timeout</code></td><td>seconds</td><td><code>0</code></td><td>0..3600</td><td>Seconds to wait for discovery to fill required DSHT shard slots before binding the client port (<code>90</code> in production; <code>0</code> allows a smaller ring for development). Startup exits non-zero if unmet.</td></tr>
+<tr id="k-dsht_peer"><td><code>dsht_peer</code></td><td>&lt;hex-pubkey&gt; &lt;ws(s)://url&gt; (repeatable)</td><td><small>unset</small></td><td></td><td>Explicitly admitted DSHT storage peer (64-hex public key and canonical WebSocket URL; repeatable up to <code>NG_DSHT_PEERS</code>).</td></tr>
+</tbody></table>
 <h3 id="cfg-mirroring-push-to-pull-from-other-relays-docs-architecture-md-7">Mirroring: push to / pull from other relays (docs/ARCHITECTURE.md 7)</h3>
 <table class="cfg"><thead><tr><th>key</th><th>value</th><th>default</th><th>range</th><th>meaning</th></tr></thead><tbody>
 <tr id="k-mirror"><td><code>mirror</code></td><td>mirror line (repeatable)</td><td><small>unset</small></td><td></td><td>mirror = &lt;ws(s)://url&gt; [push|pull|both] [auth] [from=now|from=start] [&lt;filter&gt;]: push stored events to, or pull from, another relay (at most 16 lines, restart to change; docs/ARCHITECTURE.md 7).</td></tr>
 </tbody></table>
-<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/zionrelay.conf">zionrelay.conf</a>. File:line references are to that revision.</footer>
+<footer>ZION Relay documentation · Built from branch <code>Chord-DSHT-v1</code> (<code>d1d5ac2</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">WOT.md</a>.</footer>
 </main>
 </body>
 </html>

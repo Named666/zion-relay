@@ -176,7 +176,9 @@ static void apply_max_pages(sqlite3 *db) {
 }
 static bool db_search = true;
 static bool db_sharded;
-enum { SHARD_WRITE_WAIT_MS = 15, SHARD_COMMIT_WAIT_MS = 200 };
+/* A blocked event yields quickly so other ranges can progress. A commit
+ * or a maintenance write may have to wait for a full WoT read snapshot. */
+enum { SHARD_WRITE_WAIT_MS = 15, SHARD_COMMIT_WAIT_MS = 1500 };
 void storage_set_shard_mode(bool enabled) { db_sharded = enabled; }
 void storage_set_search(bool on) { db_search = on; }
 ng_atomic_bool ngdb_proj_on;
@@ -1038,7 +1040,7 @@ static bool storage_thread_open_sqlite3(bool readonly) {
             return false;
         }
         sqlite3_wal_hook(ngdb_conn, gen_wal_hook, NULL);   /* replaces wal_autocheckpoint's (emulated) */
-        if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS);
+        if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_COMMIT_WAIT_MS);
     }
     return storage_dsht_refresh();
 }
@@ -1118,7 +1120,9 @@ static void storage_thread_cache_kib_sqlite3(int kib) {
 static bool storage_begin_sqlite3(void) {
     ngdb_fts_reset();
     mt_reset();
-    return storage_dsht_refresh() && storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE");
+    if (!storage_dsht_refresh() || !storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE")) return false;
+    if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS);
+    return true;
 }
 /* Search rows go in with the batch when no more than NG_FTS_STEP seqs are
  * waiting (steady load: no lag), and down to NG_FTS_LAG_MAX waiting when
@@ -1167,7 +1171,6 @@ static bool storage_commit_sqlite3(void) {
         commit_full = rc == SQLITE_FULL;
         commit_busy = rc == SQLITE_BUSY;
     }
-    if (db_sharded) sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS);
     if (!ok) {
         return false;
     }
@@ -1195,6 +1198,7 @@ static bool storage_idle_sqlite3(void) {
     return backlog > fts_knob(2);
 }
 static bool storage_rollback_sqlite3(void) {
+    if (db_sharded && ngdb_conn) sqlite3_busy_timeout(ngdb_conn, SHARD_COMMIT_WAIT_MS);
     ngdb_fts_reset();
     ngdb_seq_rollback();
     /* COMMIT failed (e.g. SQLITE_BUSY/IOERR/FULL): the transaction may still be

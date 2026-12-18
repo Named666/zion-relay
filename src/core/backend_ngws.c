@@ -599,6 +599,7 @@ static unsigned char *handover_buf;               /* the previous image's connec
  * SIGTERM meanwhile ends ngws_server_run, whose own stops then wait here. */
 static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool acq_ready;                 /* guarded by stop_mu */
+static unsigned refresh_errors;       /* consecutive failed roster checks while serving */
 static bool projects_latched;          /* projection schema and thread are running */
 
 static bool reload_projections(void *arg) {
@@ -667,11 +668,17 @@ static bool refresh_acquire(const ng_config_t *next, const ng_config_t *previous
 done:
     if (discovery && ng_atomic_load(&listening) && next->acquire.dsht.startup_timeout) {
         ng_dsht_t d = next->acquire.dsht;
-        if (!ok || !ngb_writer_maintenance(shards_ready, &d)) {
-            fprintf(stderr, "dsht: required shard layout unavailable, stopping\n");
+        bool ready = ngb_writer_maintenance(shards_ready, &d);
+        if (ok) refresh_errors = 0;
+        else refresh_errors++;
+        /* A failed roster query is not a revocation. Retry only while the
+         * installed files, writers and acquisition sessions remain valid. */
+        if (!ready || !acq_ready || refresh_errors >= 3) {
+            fprintf(stderr, "dsht: required shard layout unavailable, stopping (writers=%d, refresh errors=%u)\n",
+                    ngb_writer_count(), refresh_errors);
             ng_atomic_store(&shard_failure, true);
             server_stop();
-        }
+        } else if (!ok) fprintf(stderr, "dsht: retrying failed membership refresh (%u/3)\n", refresh_errors);
     }
     pthread_mutex_unlock(&stop_mu);
     return ok;

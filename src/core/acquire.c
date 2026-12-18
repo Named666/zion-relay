@@ -3219,7 +3219,9 @@ static bool select_members(const ng_dsht_t *cfg, ng_dsht_t *out) {
     for (int i = 0; i < cfg->count; i++) {
         const ng_dsht_peer_t *p = &cfg->peers[i];
         if (!seed_url(p->url)) sel.connections++;
-        if (participant_pin(p->url, p->key)) sel.members.peers[sel.members.count++] = *p;
+        bool error = false;
+        if (participant_pin(p->url, p->key, &error)) sel.members.peers[sel.members.count++] = *p;
+        if (error) return false;
     }
     bool changed = false;
     ng_atomic_store(&discovery_dirty, false);

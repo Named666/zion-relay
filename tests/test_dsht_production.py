@@ -99,6 +99,15 @@ acquire_interest_refresh_secs = 1
                       ["ng-shard-1", "ng-shard-2", "ng-shard-3", "ng-writer"])
                 check("self and exact three admitted predecessor files including wrap",
                       until(lambda: {f.stem for f in storage.glob("*.sqlite")} == expected))
+                if not attempt:
+                    # A busy roster read must not masquerade as a revoked vouch.
+                    with closing(sqlite3.connect(storage / f"{local.pk}.sqlite", isolation_level=None)) as lock:
+                        lock.execute("BEGIN EXCLUSIVE")
+                        retried = until(lambda: "retrying failed membership refresh" in
+                                        (node / "relay.log").read_text(), 6)
+                        lock.execute("ROLLBACK")
+                    check("a locked membership read retries with the four files intact",
+                          retried and p.poll() is None and {f.stem for f in storage.glob("*.sqlite")} == expected)
                 with closing(WS(port)) as client:
                     for k in keys:
                         if k.pk not in expected:
@@ -117,7 +126,42 @@ acquire_interest_refresh_secs = 1
                               "required shard layout unavailable" in (node / "relay.log").read_text())
             finally:
                 stop(p)
+        busy = root / "busy"
+        p = start(busy)
+        try:
+            wait_listen(p, busy / "relay.log", timeout=25)
+            with closing(sqlite3.connect(busy / "storage" / f"{local.pk}.sqlite", isolation_level=None)) as lock:
+                lock.execute("BEGIN EXCLUSIVE")
+                stopped = until(lambda: "refresh errors=3" in (busy / "relay.log").read_text(), 20)
+                lock.execute("ROLLBACK")
+            check("three consecutive membership errors stop the relay", stopped and p.wait(timeout=15) == 1)
+        finally:
+            stop(p)
+
+        missing = root / "missing"
+        p = start(missing)
+        try:
+            wait_listen(p, missing / "relay.log", timeout=25)
+            neighbor = missing / "storage" / f"{keys[0].pk}.sqlite"
+            neighbor.rename(missing / "detached.sqlite")
+            check("losing a resident file stops serving even with an open SQLite handle",
+                  p.wait(timeout=20) == 1 and
+                  "required shard layout unavailable" in (missing / "relay.log").read_text())
+        finally:
+            stop(p)
         check("local neighbors never receive storage pushes", not any(s.got for s in upstreams))
+
+        blocked = root / "blocked"
+        (blocked / "storage" / f"{keys[0].pk}.sqlite").mkdir(parents=True)
+        p = start(blocked, "dsht_startup_timeout = 8\n")
+        try:
+            code = p.wait(timeout=20)
+            log = (blocked / "relay.log").read_text()
+            check("an unwritable neighbor database prevents serving", code == 1 and
+                  "listening on" not in log and "state=failed" in
+                  (blocked / "storage" / f"{local.pk}.sqlite.status").read_text())
+        finally:
+            stop(p)
     finally:
         for server in upstreams:
             server.stop()

@@ -12,8 +12,11 @@ line can appear during discovery. Look for `local shard files=4 (self plus
 
 - `dsht_startup_timeout = 90` gives discovery 90 seconds to fill the three
   slots. Startup fails with exit code 1 if the requirement is unmet. While
-  serving, the membership watcher also stops the relay on loss of a required
-  shard or writer. A timeout of 0 allows a smaller ring for development.
+  serving, the membership watcher stops the relay if it detects a missing
+  file, writer or required neighbor. If a roster query fails while all
+  files, writers and acquisition remain available, the watcher retries
+  and stops on the third consecutive failure. A successful refresh resets
+  the count. A timeout of 0 allows a smaller ring for development.
 - `dsht_local_replicas = 1` fills any vacant slots with distinct admitted
   WSS identities. Zion walks backwards from self in raw key order, wrapping
   to the largest key. A valid NIP-11 `self` takes precedence over the

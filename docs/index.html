@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<header class="sitebar"><strong>ZION Relay</strong> <a href="index.html" aria-current="page">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="spec.html">Specification</a> <a href="config.html">Configuration</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT (proposal)</a> <a href="https://github.com/Named666/zionrelay">GitHub</a></header>
+<header class="sitebar"><strong><a href="index.html">ZION Relay</a></strong> <a href="index.html" aria-current="page">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT</a> <a href="spec.html">Spec</a> <a href="config.html">Config</a> <a class="nav-gh" href="https://github.com/Named666/zion-relay">GitHub</a></header>
 <main>
 <h1>ZION Relay</h1>
 <p class="lede">A C99 Nostr relay with SQLite storage, a web-of-trust write policy and trust-first acquisition.</p>
@@ -22,23 +22,38 @@
 </div>
 <h2>At a glance</h2>
 <table>
-<tr><th>Transport</th><td>ngws: in-tree WebSocket server on vendored uSockets/epoll. TLS 1.2 uses vendored BearSSL on the same port. Plain <code>ws://</code> is accepted from loopback only; other clients get <code>426</code>.</td></tr>
-<tr><th>Storage</th><td>One SQLite database in WAL mode with one writer thread. <code>synchronous=FULL</code> by default, and OK is sent only after the commit is durable.</td></tr>
-<tr><th>Write policy</th><td>Web of trust (default on). The owner, whom the owner follows, and keys vouched for by 2 trusted keys, out to 3 hops. Bans always win.</td></tr>
-<tr><th>DMs</th><td>NIP-17 gift wraps from an authenticated sender the recipient follows, served only to participants. Kind 4 is off.</td></tr>
-<tr><th>Acquisition</th><td>On with wot. Fetches missing follow lists first, then trusted authors' events, 7 days back (or all time), each from his NIP-65 relays and his 3 ring-responsible relays. Progress is kept per upstream and author and resumes after a kill.</td></tr>
-<tr><th>Limits</th><td>200 subscriptions per connection, 20 filters, 500 events per filter, 5 MiB messages: strfry's defaults.</td></tr>
-<tr><th>NIPs (default)</th><td>1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Also 43 with <code>nip43 = 1</code>, 77 with <code>sync_enabled = 1</code>, and 86 while its API is active (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/NIPS.md">NIPS.md</a>).</td></tr>
+  <tbody>
+    <tr><th>Transport</th><td><code>ngws</code>: in-tree WebSocket server on vendored uSockets/epoll. TLS 1.2 uses vendored BearSSL on the same port. Plain <code>ws://</code> is accepted from loopback only; other clients receive <code>426</code>.</td></tr>
+    <tr><th>Storage</th><td>Standalone mode uses one SQLite database in WAL mode with one writer thread (<code>synchronous=FULL</code>, <code>OK</code> after commit). DSHT mode (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>) uses per-owner SQLite shard files with rollback journals and one writer per resident owner (self + up to 3 predecessors).</td></tr>
+    <tr><th>Write policy</th><td>Web of trust (default on). Owner, owner's follows, and keys vouched for by 2 trusted keys out to 3 hops. Bans always win.</td></tr>
+    <tr><th>DMs</th><td>NIP-17 gift wraps from an authenticated sender the recipient follows, served only to participants. Kind 4 is off by default.</td></tr>
+    <tr><th>Acquisition</th><td>On with WoT. Fetches missing follow lists first, then trusted authors' events from NIP-65 relays and 3 public-key ring peers across 4 latency views. Progress resumes per upstream and author.</td></tr>
+    <tr><th>Limits</th><td>200 subscriptions per connection, 20 filters per REQ, 500 events per filter, 5 MiB messages (strfry-compatible defaults).</td></tr>
+    <tr><th>NIPs (default)</th><td>1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Optional: 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (when admin &amp; URL are set). See <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NIPS.md">NIPS.md</a>.</td></tr>
+  </tbody>
 </table>
 <h2>Markdown sources</h2>
 <table>
-<tr><th>Reference</th><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/QUICKSTART.md">QUICKSTART</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">ARCHITECTURE</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">WOT</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/RELEASE-NOTES-trust.md">RELEASE-NOTES-trust</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/NIPS.md">NIPS</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/PLATFORM.md">PLATFORM</a></td></tr>
-<tr><th>Operations</th><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/DEPLOYMENT.md">DEPLOYMENT</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/TLS.md">TLS</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/NIP-86.md">NIP-86</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/creating_nip_plugin.md">creating_nip_plugin</a></td></tr>
-<tr><th>Measurements</th><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/BENCHMARKS.md">BENCHMARKS</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/SCALING.md">SCALING</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/FAIRNESS.md">FAIRNESS</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/PERF-REFACTOR.md">PERF-REFACTOR</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/QUERY-RESEARCH.md">QUERY-RESEARCH</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/NIP77-LIVE.md">NIP77-LIVE</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ACQUIRE-TLS-PROXY.md">ACQUIRE-TLS-PROXY</a></td></tr>
-<tr><th>Design records</th><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE-1.md">ARCHITECTURE-1</a> (original proposal), <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/IMPLEMENTATION-SPEC.md">IMPLEMENTATION-SPEC</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/STRATEGY.md">STRATEGY</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/COMPETITIVE-GAPS.md">COMPETITIVE-GAPS</a></td></tr>
+  <thead>
+    <tr><th>Document</th><th>What it covers</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a></td><td>Repository layout, quick build, NIP summary, limits, and roadmap.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/QUICKSTART.md">QUICKSTART.md</a></td><td>Build, configure, run, and validate a change in five minutes.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">docs/CHORD-WORKING-SPEC.md</a></td><td>Current Chord-DSHT behavior, Linux/WSL validation results, and open pilot gates.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">docs/DSHT-STORAGE.md</a></td><td>Zion storage peers: per-owner SQLite partitions, <code>dsht_*</code> keys, and shard bootstrap on join.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a></td><td>Layers, threads, request paths, storage, and shortcuts with their tests.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">docs/WOT.md</a></td><td>Web of trust rules, NIP-17 DMs, bans, and trust-first acquisition.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DEPLOYMENT.md">docs/DEPLOYMENT.md</a></td><td>Running a public relay: TLS, systemd, nginx, backup, reload, and zero-downtime upgrades.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/TLS.md">docs/TLS.md</a></td><td>Built-in BearSSL TLS server and client design.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/NIP-86.md">docs/NIP-86.md</a></td><td>NIP-86 management API operator guide (32 methods).</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NIPS.md">NIPS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a></td><td>Generated NIP support table and per-NIP compatibility notes.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/BENCHMARKS.md">BENCHMARKS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/SCALING.md">SCALING.md</a></td><td>Measured throughput, latency, and scaling numbers.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/RELEASE-NOTES-trust.md">docs/RELEASE-NOTES-trust.md</a></td><td>Decision log for Web of Trust, DMs, acquisition, and ring choices.</td></tr>
+  </tbody>
 </table>
 
-<footer>Built from the Markdown docs and the code of branch trust1 at b0b4c3f (2026-12-12). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/docs/WOT.md">docs/WOT.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT/zionrelay.conf">zionrelay.conf</a>. File:line references are to that revision.</footer>
+<footer>ZION Relay documentation · Built from branch <code>Chord-DSHT-v1</code> (<code>d1d5ac2</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">WOT.md</a>.</footer>
 </main>
 </body>
 </html>

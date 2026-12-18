@@ -16,13 +16,15 @@ a loopback URL. An isolated SQLite backup reproduced 37,873 initial events,
 previous ten-node fixture used explicit pins and missed this case.
 
 - [x] Reproduce with the actual configuration and an isolated data copy.
-- [ ] Allow verified, WoT-admitted WSS identities to fill vacant local
+- [x] Allow verified, WoT-admitted WSS identities to fill vacant local
   predecessor slots. Keep signed storage proof mandatory for peer transfers.
-- [ ] Require four actual resident databases and four ready writers before
+- [x] Require four actual resident databases and four ready writers before
   listening. Fail startup on discovery timeout or shard initialization error.
-- [ ] Check the current configuration with saved data and empty storage,
+- [x] Check the current configuration with saved data and empty storage,
   restart, insufficient identities, revocation, and the ten-process cluster.
   Count a lone self file as a failed deployment.
+
+### Placement and admission
 
 - [x] Inspect the running paths and reconcile the two counts. On the global
   ring take the first relay key >= the author, wrapping to the smallest.
@@ -123,6 +125,8 @@ with coincurve installed.
 ~~~sh
 gcc -o nob nob.c
 ./nob linux
+./build/main --check-config --config zionrelay.conf
+python tests/test_dsht_production.py
 python tests/test_dsht_ten.py
 python tests/test_dsht_discovery.py
 python tests/test_dsht.py
@@ -167,3 +171,50 @@ inside vendored SQLite during LTO; no project build errors occurred.
   plus three backups, standalone WAL versus DSHT rollback journals, NIP-65
   priority, lookup fan-out, and proposal status for snapshots and partial
   results. The proposal scenes remain labeled as proposed.
+
+## 2026-12-18 verification of the shipped configuration
+
+**Local four-shard gate passed. Public federation remains unverified.**
+The optimized Linux build and `--check-config` passed. Runs used the
+current config with an ephemeral port and isolated storage. The installed
+databases were inspected read-only. The earlier one-file reproduction and
+the current snapshot are different datasets. These checks cannot establish
+event retention between the two snapshots.
+
+- Empty storage reached four distinct key-named databases through live
+  discovery in about ten seconds. The listener started with one self writer
+  and three neighbor writers. All four files contained rows. SQLite checks
+  and clockwise author placement passed for 1,323 events at shutdown.
+- A copy of the installed files passed two starts with four writers and
+  continued acquisition. Both short runs stopped cleanly. No SQLite lock
+  errors appeared after increasing the sharded maintenance and commit wait
+  to 1,500 ms. The event write wait remains 15 ms. The earlier installed
+  process recorded `state=failed`. Its cause is unknown without the log.
+- The installed snapshot passed SQLite quick checks and had 23,138 distinct
+  event IDs with no overlap. All authors mapped to their first clockwise
+  key in the resident layout. The files matched self and the three nearest
+  predecessors in the participant dictionary.
+
+| Role | File stem prefix | Events |
+| --- | --- | ---: |
+| Self | `da165ee4` | 46 |
+| First predecessor | `d9210506` | 370 |
+| Second predecessor | `d49a9023` | 53 |
+| Third predecessor | `d3ec9912` | 22,669 |
+
+The four-key fallback places the wraparound range on the third predecessor,
+which holds about 98% of the events here. The installed database had 78
+distinct admitted keys and zero signed storage advertisements. The configured
+relay URL is loopback. Before claiming public replication, configure a
+reachable WSS URL, verify authenticated storage neighbors and demonstrate
+remote replay with the deployment's WoT policy. Disable local fallback
+when remote participation is a hard requirement.
+
+The isolated production configuration fixture passed 19/19. It exercised
+startup with too few trusted keys, an unwritable path, exact writer and
+file identities, committed publishes, restart, revocation, loss of an open
+file, transient lock recovery and shutdown after three failed refreshes.
+The ten-node signed fixture passed 15/15 with all 90 directed connections
+and 44 expected rows after recovery. WoT admission was tested separately.
+DSHT passed 56/56 each over WS and WSS, discovery 12/12, acquisition ring
+26/26, reload 11/11, migration 17/17 and runtime config tests passed.

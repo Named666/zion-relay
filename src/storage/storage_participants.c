@@ -144,7 +144,7 @@ static bool trusted(const char *key) {
 /* The signer of a follow-list hint can differ from the hinted pubkey.
  * Use only surviving, unexpired signed rows. Merely receiving an event
  * from a server does not imply that its author vouched for the server. */
-bool participant_vouched(int64_t id) {
+static bool vouched(int64_t id, bool *error) {
     if (!wot_enforced()) return true;
     sqlite3_stmt *st = NULL;
     if (ngdb_prepare(
@@ -153,32 +153,48 @@ bool participant_vouched(int64_t id) {
         " (a.evidence_kind=2 AND e.kind=3) OR a.evidence_kind=3)"
         " AND (a.expires_at IS NULL OR a.expires_at>unixepoch())"
         " AND NOT EXISTS (SELECT 1 FROM event_expiry x WHERE x.seq=e.seq AND x.at<=unixepoch())",
-        -1, &st, NULL) != SQLITE_OK) return false;
+        -1, &st, NULL) != SQLITE_OK) {
+        *error = true;
+        return false;
+    }
     sqlite3_bind_int64(st, 1, id);
     bool ok = false;
-    while (!ok && sqlite3_step(st) == SQLITE_ROW) ok = trusted((const char *) sqlite3_column_text(st, 0));
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (trusted((const char *) sqlite3_column_text(st, 0))) { ok = true; break; }
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) *error = true;
     sqlite3_finalize(st);
     return ok;
 }
 
-static bool admitted(int64_t id, const char *key, const char *owner) {
-    if (!key || strlen(key) != 64 || nip86_pubkey_ban_reason(key) ||
-        (owner && *owner && nip86_pubkey_ban_reason(owner))) return false;
-    return !wot_enforced() || trusted(key) || trusted(owner) || participant_vouched(id);
+bool participant_vouched(int64_t id) {
+    bool error = false;
+    return vouched(id, &error);
 }
 
-bool participant_pin(const char *url, const char *key) {
+static bool admitted(int64_t id, const char *key, const char *owner, bool *error) {
+    if (!key || strlen(key) != 64 || nip86_pubkey_ban_reason(key) ||
+        (owner && *owner && nip86_pubkey_ban_reason(owner))) return false;
+    return !wot_enforced() || trusted(key) || trusted(owner) || vouched(id, error);
+}
+
+bool participant_pin(const char *url, const char *key, bool *error) {
     sqlite3_stmt *st = NULL;
     if (ngdb_prepare("SELECT r.relay_id,lower(hex(i.operator)),lower(hex(i.identity))"
                      " FROM relay_source r LEFT JOIN relay_identity i USING(relay_id)"
-                     " WHERE r.canonical_url=?", -1, &st, NULL) != SQLITE_OK) return false;
+                     " WHERE r.canonical_url=?", -1, &st, NULL) != SQLITE_OK) {
+        *error = true;
+        return false;
+    }
     sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
-    bool ok = rc == SQLITE_DONE && admitted(-1, key, NULL);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) *error = true;
+    bool ok = rc == SQLITE_DONE && admitted(-1, key, NULL, error);
     if (rc == SQLITE_ROW) {
         const char *observed = (const char *) sqlite3_column_text(st, 2);
         ok = admitted(sqlite3_column_int64(st, 0), key,
-                      observed && !strcmp(observed, key) ? (const char *) sqlite3_column_text(st, 1) : NULL);
+                      observed && !strcmp(observed, key) ? (const char *) sqlite3_column_text(st, 1) : NULL, error);
     }
     sqlite3_finalize(st);
     return ok;
@@ -202,7 +218,9 @@ bool participants_refresh(const char *path, participant_fn add, void *arg, bool 
         const uint8_t *key = sqlite3_column_blob(st, 3);
         const char *hex = (const char *) sqlite3_column_text(st, 4);
         const char *owner = (const char *) sqlite3_column_text(st, 5);
-        bool allow = key && sqlite3_column_bytes(st, 3) == 32 && admitted(id, hex, owner);
+        bool error = false;
+        bool allow = key && sqlite3_column_bytes(st, 3) == 32 && admitted(id, hex, owner, &error);
+        if (error) { ok = false; break; }
         if (allow ? (!old || memcmp(old, key, 32)) : old != NULL) {
             if (ngdb_relay_key(id, allow ? key : NULL) != NG_OK) { ok = false; break; }
             *changed = true;
