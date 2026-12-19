@@ -355,22 +355,30 @@ event' for 'relay X is the primary owner for the author's shard'.
 ### 7.2 Chord ring: deterministic ownership candidates
 
 **Status: proposed NIP-DSHT extension; not implemented.** A participating node
-has a Nostr-compatible x-only Schnorr public key (`node_pubkey`, 32 bytes), and
-its database-specific ring token is:
+has a Nostr-compatible x-only Schnorr public key (`node_pubkey`, 32 bytes; its
+npub), and its ring position is that public key itself:
 
 ```text
-node_token = SHA256(ASCII("nip666:node:v1") || database_id[32] || node_pubkey[32])
+ring position = node_pubkey[32]      (the npub decoded to its 32 bytes, or 64 hex)
 ```
 
-The `node_pubkey` is NOT an author's `npub`. Author events are routed on the
-raw 32-byte author public key, without rehashing that author key. Every ring
+It is not hashed: an npub is already 256 bits (32 bytes) (XΞS t101u, t102u: "Ring
+position is the npub because it is 256 bits (32 bytes) and does NOT need to be
+hashed."). A relay's key is its NIP-11 `self`, else `pubkey`. This branch reads
+those two fields only (src/core/acquire.c); it does not read an `owner` field.
+A relay with no valid hex public key or npub is not a ring member. The earlier
+hashed, database-specific node token,
+`SHA256(ASCII("nip666:node:v1") || database_id[32] || node_pubkey[32])`, is
+replaced. Author events are routed on the raw 32-byte author public key, without
+rehashing that author key, so an author lookup compares the author key with relay
+positions directly. Every ring
 coordinate is compared as an unsigned, big-endian 256-bit integer. All
 identifiers must be scoped to the same `database_id` and routing-map epoch.
 
-Within a ring of eligible owner tokens, the **candidate** for key `k` is its
+Within a ring of eligible owner positions (node public keys), the **candidate** for key `k` is its
 clockwise successor. For node `N`, the interval is `(pred(N), N]` (wraparound
 is allowed). A joining `N` gets `(pred(N), N]` from its **immediate successor**
-`S`, not an arbitrary nearby node. `S` retains `(N, S]`. Stable sorted token
+`S`, not an arbitrary nearby node. `S` retains `(N, S]`. Stable sorted position
 order makes lookup deterministic; predecessor/successor/finger pointers can
 be learned from signed node announcements and refined by Chord stabilization.
 
@@ -380,13 +388,14 @@ continues to own the unsplit interval. A new ring-map version is committed
 only after handoff safety checks. An unreachable node is not automatically
 removed from the certified topology.
 
-Initial implementation: one token per admitted storage node, then optional
-**capacity-weighted virtual nodes**. With virtual nodes, a physical machine may
-join with multiple tokens and inherit multiple small intervals from different
-successors, so the one-successor rule applies per *token*, not per machine.
-Never put a token on a node that cannot meet the shard's minimum capacity or
+Initial implementation: one position (its public key) per admitted storage node.
+The earlier optional **capacity-weighted virtual nodes** (several positions per
+machine, derived by hashing) conflict with positions being public keys and are
+withdrawn (XΞS t101u).
+Never put a position on a node that cannot meet the shard's minimum capacity or
 availability policy. In a permissionless network, cheap key generation allows
-node-token grinding; stability probes alone do not give Sybil resistance.
+position grinding (choosing a key that sits next to a target); stability probes
+alone do not give Sybil resistance.
 
 Additional query namespaces (event ID, temporal buckets, tag values,
 relationships, rankings) use separate logical shard maps and may reuse this
@@ -397,7 +406,7 @@ must not imply moving all global indexes or dropping their references.
 
 ```text
 Nodes: A=0x20, B=0x90, C=0xE0
-New token: X=0x60
+New position: X=0x60
 Before: B owns (0x20, 0x90]
 After:  X owns (0x20, 0x60]; B owns (0x60, 0x90]
 Key 0x20 -> A; 0x21 -> X; 0x60 -> X; 0x61 -> B; 0x90 -> B
@@ -440,7 +449,7 @@ similar to (illustration only; no valid event signature supplied):
   "version": 1,
   "type": "node_advertisement",
   "database_id": "<64-hex>",
-  "ring_token": "<64-hex>",
+  "ring_token": "<64-hex: the node's own public key, not hashed>",
   "endpoints": ["wss://node.example.net/peer"],
   "roles": ["gateway", "storage", "index"],
   "capacity_bytes": 10737418240,
@@ -567,7 +576,7 @@ MUST NOT create a competing primary.
 ### 7.7 Ownership and consistency
 
 - Raw author public keys are 32 bytes and serve as author-ring coordinates;
-  **node ring tokens** are separately derived from `database_id` and node key.
+  **node ring positions** are the nodes' own public keys (npubs), not hashed (7.2).
 - Event ID, time, kind, tags and graph/ranking indexes are separately partitioned.
 - Each managed shard has one authoritative writer and monotonically increasing
   epoch under the declared coordination profile.
@@ -769,14 +778,14 @@ outage does not block already-cached queries; no false global completeness.
 - [~] Add local virtual shards and independent logical index partitions.
       `src/util/ring.c`: 256-bit keyspaces (author = raw pubkey, event = raw id,
       tag = SHA256("nip666:tag:v1" || name || 0x00 || value)), Chord
-      successor ownership, node tokens (7.2), and virtual shards = the 2^bits
+      successor ownership, node positions = their public keys (7.2), and virtual shards = the 2^bits
       (0..24) top-bit ranges of a keyspace, owned by the successor of their
       last key (whole shards move; a split keeps owners when no token falls
       inside). An author shard is a pubkey range of the existing
       (pubkey, kind, created_at) index: no schema change. tests/test_ring.c.
       Open: event/tag partitions have keys but no partitioned storage yet.
       In use since t98u: the ring of relays that name a NIP-11 key (self, else
-      pubkey) at ring_public_token, successor-list lookups with latency tiers
+      pubkey) at that key itself (not hashed, 7.2), successor-list lookups with latency tiers
       (< 36 / < 72 / < 216 ms / global) pick each author's upstreams
       (docs/ARCHITECTURE.md 9.1, tests/test_acquire_ring.py).
 - [~] Add immutable segment format and verified snapshot transfer.
@@ -945,7 +954,7 @@ Three local nodes must be able to: (1) admit a new node under a certified epoch;
 
 ## 15. SQLite author-key layout and physical splitting
 
-**Decision:** use the complete 32-byte Nostr author public key as the *logical* partition key. No extra encoding or hashing of the event author's key is required. The Chord node token may still be independently hashed for uniform node placement. For each admitted event `e`, `owner(e) = successor(e.pubkey)` under a particular certified membership epoch, subject to replica/retention policies. The author key remains immutable and the event ID/signature remain unchanged when the event moves.
+**Decision:** use the complete 32-byte Nostr author public key as the *logical* partition key. No extra encoding or hashing of the event author's key is required. The Chord ring position is the relay's own public key (npub), not hashed either: an npub is already 256 bits (32 bytes) (XΞS t101u, t102u; the earlier "may still be independently hashed" is withdrawn). For each admitted event `e`, `owner(e) = successor(e.pubkey)` under a particular certified membership epoch, subject to replica/retention policies. The author key remains immutable and the event ID/signature remain unchanged when the event moves.
 
 ### 15.1 Sorting versus indexing versus file partitioning
 
@@ -978,7 +987,7 @@ For a split, create a new target SQLite database and copy only qualifying canoni
 - Queries such as `latest 100`, kind/time, hashtags, `#p` mentions, search and trending are **not** efficiently solved by author placement alone. Build independently partitioned secondary indexes and/or bounded scatter-gather with correct global ordering and limits; avoid claiming a local top-K is a global top-K.
 - `e`/`p` tags refer to events/authors on other shards; materialized social relationships need id-to-owner lookup, event-reference indexes, or asynchronous projections.
 - Preserve deletions, expiring events, replaceable/addressable versions and subscription handoff watermarks; copying only surviving event rows can resurrect deleted content or lose newer replaceable state.
-- Author-range partitioning gives predictable routing but not even storage or write load: popular authors can be hot. Multiple Chord virtual tokens redistribute *groups* of authors, not one hot author's events. Separate read replicas and selective derived-index partitioning may be required.
+- Author-range partitioning gives predictable routing but not even storage or write load: popular authors can be hot. Multiple Chord virtual positions (withdrawn: positions are public keys, 7.2) would redistribute *groups* of authors, not one hot author's events. Separate read replicas and selective derived-index partitioning may be required.
 - Scope ownership to a **particular logical database/network**. The system can assert completeness only for events admitted to that database, not all events on unrelated Nostr relays.
 
 ## 16. Comparison references and verification

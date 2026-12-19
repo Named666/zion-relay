@@ -2,58 +2,241 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ZION Relay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ZION Relay — Zero-trust Identity Oriented Network</title>
+<meta name="description" content="ZION Relay (Zero-trust Identity Oriented Network): a C99 + SQLite Nostr relay with Web of Trust write policy, NIP-17 DMs, trust-first acquisition, and Chord-DSHT sharded storage.">
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
 <header class="sitebar"><strong><a href="index.html">ZION Relay</a></strong> <a href="index.html" aria-current="page">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="architecture.html">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT</a> <a href="spec.html">Spec</a> <a href="config.html">Config</a> <a class="nav-gh" href="https://github.com/Named666/zion-relay">GitHub</a></header>
 <main>
-<h1>ZION Relay</h1>
-<p class="lede">A C99 Nostr relay with SQLite storage, a web-of-trust write policy and trust-first acquisition.</p>
+<section class="hero" aria-label="ZION Relay interactive explainer">
+  <div class="hero-top">
+    <div>
+      <h1 class="hero-title">ZION <span>Relay</span></h1>
+      <p class="subtitle">Zero-trust Identity Oriented Network</p>
+    </div>
+    <div class="badges">
+      <span class="badge badge-cyan">C99 · SQLite · Nostr · One Process</span>
+      <span class="badge badge-built">Built · On The Branch</span>
+      <span class="badge badge-design">Phase E · Proposed</span>
+    </div>
+  </div>
+  <p class="lede">A single-process C99 Nostr relay with SQLite durability, Web of Trust write gating, NIP-17 direct messages, trust-first acquisition, and a public-key Chord-DSHT ring.</p>
 
-<p>ZION is a Nostr-compatible relay in C (gnu99) with SQLite storage. It runs as one process with no external services. It contains its own WebSocket and TLS server, a web-of-trust write policy, NIP-17 direct-message rules, and an acquisition engine that fetches the events of the people you trust from other relays. Optional features are NIP-77 sync, NIP-86 management, mirroring and a zero-downtime restart.</p>
+  <div class="explainer-stage">
+    <div id="wrap">
+      <canvas id="c" width="1280" height="720" aria-label="Animated explainer for ZION Relay, a zero-trust identity oriented Nostr relay"></canvas>
+      <div id="pb"><div id="bar"></div></div>
+    </div>
+    <div class="row">
+      <button id="pv" type="button">◀ Scene</button>
+      <button id="pp" type="button">Pause</button>
+      <button id="nx" type="button">Scene ▶</button>
+      <button id="rp" type="button">Replay</button>
+      <button id="fs" type="button">Fullscreen</button>
+    </div>
+    <p class="explainer-hint">Click the canvas or press Space to pause/resume · Use ◀ Scene / Scene ▶ to jump across all 12 scenes</p>
+  </div>
+</section>
+
+<h2>What ZION Relay does</h2>
+<p>Everything runs in one C99 process with vendored SQLite, libsecp256k1, uSockets, and BearSSL — no external daemon or database server required.</p>
 <div class="cards">
-<div class="card"><h3><a href="walkthrough.html">Walkthrough</a></h3><p>Build, configure and run the relay, then follow one event from socket to disk to subscribers. Covers the web of trust, DMs and acquisition.</p></div>
-<div class="card"><h3><a href="spec.html">Specification</a></h3><p>Wire behaviour: messages, ordering, OK / CLOSED prefixes, limits, NIPs, AUTH, DMs, NIP-77, NIP-86 and HTTP.</p></div>
-<div class="card"><h3><a href="config.html">Configuration</a></h3><p>All 129 keys with type, default, range and meaning, generated from the code.</p></div>
-<div class="card"><h3><a href="architecture.html">Architecture</a></h3><p>Threads, the single writer, storage schema, acquisition progress, restart handover. Includes a diagram.</p></div>
-<div class="card"><h3><a href="CHORD-DSHT.html">Chord-DSHT</a></h3><p>The ring and latency rings drive acquisition today; the peer federation profile (Phase E) is a design.</p></div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>Solid Relay Core</h3>
+    <p>In-tree <code>ngws</code> WebSocket + TLS 1.2 server on epoll/uSockets. Writer commits with <code>synchronous=FULL</code> before returning <code>OK true</code>, then fans out to live subscribers.</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>Web of Trust Rings</h3>
+    <p>Default-on write policy: the owner, whom the owner follows, and keys vouched for by 2 trusted keys out to 3 hops. Explicit bans (<code>bans.txt</code> / NIP-86) always win.</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>Private NIP-17 DMs</h3>
+    <p>NIP-17 gift wraps accepted only from a NIP-42 authenticated sender whom the recipient follows, and served strictly to participants. Legacy kind 4 is disabled by default.</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>Trust-First Acquisition</h3>
+    <p>Automatically fetches missing follow lists, then trusted authors' events (7 days back or all time) with per-upstream, per-author resumable progress after restarts.</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>Public-Key Chord &amp; Latency Rings</h3>
+    <p>A relay's ring coordinate is its own 32-byte public key (no hashing). Each author is looked up on their NIP-65 relays and 3 ring-responsible peers across 4 latency views.</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-built">Built · On The Branch</span>
+    <h3>DSHT Sharded Storage</h3>
+    <p>Per-owner SQLite shard files with rollback journals across attached files. With <code>dsht_replicas = 3</code>, a node holds its self shard plus 3 predecessor shards (4 writers).</p>
+  </div>
+  <div class="card">
+    <span class="badge badge-design">Design · Proposed</span>
+    <h3>Phase E Peer Federation</h3>
+    <p>Proposed pilot profile for provider records, prefix federation, snapshot transfer, and client-visible partial-result status on top of the working acquisition and storage rings.</p>
+  </div>
 </div>
+
+<h2>Explore the documentation</h2>
+<div class="cards">
+  <div class="card">
+    <h3><a href="walkthrough.html">Walkthrough</a></h3>
+    <p>Build, configure, and run the relay, then trace one event from socket to disk to subscribers. Covers WoT, DMs, acquisition, and operations.</p>
+  </div>
+  <div class="card">
+    <h3><a href="architecture.html">Architecture</a></h3>
+    <p>Threads, single-writer durability, standalone WAL vs DSHT shards, acquisition progress, Chord ring view, and zero-downtime <code>SIGUSR2</code> handover.</p>
+  </div>
+  <div class="card">
+    <h3><a href="CHORD-DSHT.html">Chord-DSHT</a></h3>
+    <p>Visual concept maps, interactive routing lab, as-built acquisition ring, placement vectors, latency rings, and the proposed Phase E federation profile.</p>
+  </div>
+  <div class="card">
+    <h3><a href="spec.html">Specification</a></h3>
+    <p>Wire behaviour: client messages, ordering, <code>OK</code> / <code>CLOSED</code> prefixes, limits, supported NIPs, AUTH, NIP-17 DMs, NIP-77 sync, NIP-86 management, and HTTP/TLS.</p>
+  </div>
+  <div class="card">
+    <h3><a href="config.html">Configuration</a></h3>
+    <p>Complete reference of runtime configuration keys — type, default, range, reload behaviour, and DSHT shard settings.</p>
+  </div>
+</div>
+
 <h2>At a glance</h2>
+<div class="table-wrap">
 <table>
   <tbody>
     <tr><th>Transport</th><td><code>ngws</code>: in-tree WebSocket server on vendored uSockets/epoll. TLS 1.2 uses vendored BearSSL on the same port. Plain <code>ws://</code> is accepted from loopback only; other clients receive <code>426</code>.</td></tr>
-    <tr><th>Storage</th><td>Standalone mode uses one SQLite database in WAL mode with one writer thread (<code>synchronous=FULL</code>, <code>OK</code> after commit). DSHT mode (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>) uses per-owner SQLite shard files with rollback journals and one writer per resident owner (self + up to 3 predecessors).</td></tr>
+    <tr><th>Storage</th><td>Standalone mode uses one SQLite database in WAL mode with one writer thread (<code>synchronous=FULL</code>, <code>OK</code> after commit). DSHT mode (<a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>) uses per-owner SQLite shard files with rollback journals and one writer per resident owner (self + up to 3 predecessors).</td></tr>
     <tr><th>Write policy</th><td>Web of trust (default on). Owner, owner's follows, and keys vouched for by 2 trusted keys out to 3 hops. Bans always win.</td></tr>
     <tr><th>DMs</th><td>NIP-17 gift wraps from an authenticated sender the recipient follows, served only to participants. Kind 4 is off by default.</td></tr>
     <tr><th>Acquisition</th><td>On with WoT. Fetches missing follow lists first, then trusted authors' events from NIP-65 relays and 3 public-key ring peers across 4 latency views. Progress resumes per upstream and author.</td></tr>
     <tr><th>Limits</th><td>200 subscriptions per connection, 20 filters per REQ, 500 events per filter, 5 MiB messages (strfry-compatible defaults).</td></tr>
-    <tr><th>NIPs (default)</th><td>1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Optional: 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (when admin &amp; URL are set). See <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NIPS.md">NIPS.md</a>.</td></tr>
+    <tr><th>NIPs (default)</th><td>1, 2, 9, 11, 12, 13, 16, 17, 20, 29, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. Optional: 43 (<code>nip43 = 1</code>), 77 (<code>sync_enabled = 1</code>), 86 (when admin &amp; URL are set). See <a href="https://github.com/Named666/zion-relay/blob/main/NIPS.md">NIPS.md</a>.</td></tr>
   </tbody>
 </table>
+</div>
+
 <h2>Markdown sources</h2>
+<div class="table-wrap">
 <table>
   <thead>
     <tr><th>Document</th><th>What it covers</th></tr>
   </thead>
   <tbody>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a></td><td>Repository layout, quick build, NIP summary, limits, and roadmap.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/QUICKSTART.md">QUICKSTART.md</a></td><td>Build, configure, run, and validate a change in five minutes.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">docs/CHORD-WORKING-SPEC.md</a></td><td>Current Chord-DSHT behavior, Linux/WSL validation results, and open pilot gates.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">docs/DSHT-STORAGE.md</a></td><td>Zion storage peers: per-owner SQLite partitions, <code>dsht_*</code> keys, and shard bootstrap on join.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a></td><td>Layers, threads, request paths, storage, and shortcuts with their tests.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">docs/WOT.md</a></td><td>Web of trust rules, NIP-17 DMs, bans, and trust-first acquisition.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DEPLOYMENT.md">docs/DEPLOYMENT.md</a></td><td>Running a public relay: TLS, systemd, nginx, backup, reload, and zero-downtime upgrades.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/TLS.md">docs/TLS.md</a></td><td>Built-in BearSSL TLS server and client design.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/NIP-86.md">docs/NIP-86.md</a></td><td>NIP-86 management API operator guide (32 methods).</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NIPS.md">NIPS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a></td><td>Generated NIP support table and per-NIP compatibility notes.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/BENCHMARKS.md">BENCHMARKS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/SCALING.md">SCALING.md</a></td><td>Measured throughput, latency, and scaling numbers.</td></tr>
-    <tr><td><a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/RELEASE-NOTES-trust.md">docs/RELEASE-NOTES-trust.md</a></td><td>Decision log for Web of Trust, DMs, acquisition, and ring choices.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/README.md">README.md</a></td><td>Repository layout, quick build, NIP summary, limits, and roadmap.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/QUICKSTART.md">QUICKSTART.md</a></td><td>Build, configure, run, and validate a change in five minutes.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/CHORD-WORKING-SPEC.md">docs/CHORD-WORKING-SPEC.md</a></td><td>Current Chord-DSHT behavior, Linux/WSL validation results, and open pilot gates.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">docs/DSHT-STORAGE.md</a></td><td>Zion storage peers: per-owner SQLite partitions, <code>dsht_*</code> keys, and shard bootstrap on join.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a></td><td>Layers, threads, request paths, storage, and shortcuts with their tests.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/WOT.md">docs/WOT.md</a></td><td>Web of trust rules, NIP-17 DMs, bans, and trust-first acquisition.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/DEPLOYMENT.md">docs/DEPLOYMENT.md</a></td><td>Running a public relay: TLS, systemd, nginx, backup, reload, and zero-downtime upgrades.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/TLS.md">docs/TLS.md</a></td><td>Built-in BearSSL TLS server and client design.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/NIP-86.md">docs/NIP-86.md</a></td><td>NIP-86 management API operator guide (32 methods).</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/NIPS.md">NIPS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/main/NOSTR_COMPATABILITY.md">NOSTR_COMPATABILITY.md</a></td><td>Generated NIP support table and per-NIP compatibility notes.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/BENCHMARKS.md">BENCHMARKS.md</a> &amp; <a href="https://github.com/Named666/zion-relay/blob/main/SCALING.md">SCALING.md</a></td><td>Measured throughput, latency, and scaling numbers.</td></tr>
+    <tr><td><a href="https://github.com/Named666/zion-relay/blob/main/docs/RELEASE-NOTES-trust.md">docs/RELEASE-NOTES-trust.md</a></td><td>Decision log for Web of Trust, DMs, acquisition, and ring choices.</td></tr>
   </tbody>
 </table>
+</div>
 
-<footer>ZION Relay documentation · Built from branch <code>Chord-DSHT-v1</code> (<code>d1d5ac2</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">WOT.md</a>.</footer>
+<footer>ZION Relay documentation · Built from <code>main</code> (<code>Chord-DSHT-v1</code> @ <code>2bb63d7</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/main/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/WOT.md">WOT.md</a>.</footer>
 </main>
+<script>
+const c=document.getElementById('c'),x=c.getContext('2d'),bar=document.getElementById('bar'),pp=document.getElementById('pp');
+const D=120,SC=[0,9,19,32,42,53,64,72,83,93,103,110];let t=0,last=performance.now(),playing=true,S0=0;
+const K=(v,a=0,b=1)=>Math.min(b,Math.max(a,v)),eo=p=>1-Math.pow(1-p,3),q=(d,e)=>eo(K((t-S0-d)/(e-d)));
+const C={bg:'#07070b',fg:'#ffffff',dim:'#9aa0b8',acc:'#22d3ee',pink:'#ff2bd6',mint:'#a78bfa'};
+const SANS='system-ui,-apple-system,Segoe UI,sans-serif',MONO='ui-monospace,Menlo,Consolas,monospace';
+function T(s,px,py,sz,col,al=1,ali='left',w=700,m=false){x.globalAlpha=K(al);x.fillStyle=col;x.textAlign=ali;x.textBaseline='middle';x.font=w+' '+sz+'px '+(m?MONO:SANS);x.fillText(s,px,py);x.globalAlpha=1}
+function dot(px,py,r,col,al=1){x.globalAlpha=K(al);x.fillStyle=col;x.beginPath();x.arc(px,py,r,0,7);x.fill();x.globalAlpha=1}
+function ln(a,b,col,al,wd=2,p=1){x.globalAlpha=K(al);x.strokeStyle=col;x.lineWidth=wd;x.beginPath();x.moveTo(a[0],a[1]);x.lineTo(a[0]+(b[0]-a[0])*p,a[1]+(b[1]-a[1])*p);x.stroke();x.globalAlpha=1}
+function box(px,py,w,h,col,al){x.globalAlpha=K(al);x.lineWidth=3;x.strokeStyle=col;x.strokeRect(px,py,w,h);x.globalAlpha=1}
+function circ(cx,cy,r,col,al,wd=2){x.globalAlpha=K(al);x.strokeStyle=col;x.lineWidth=wd;x.beginPath();x.arc(cx,cy,r,0,7);x.stroke();x.globalAlpha=1}
+const rp=(cx,cy,R,N,i)=>{const an=i/N*6.283-1.5708;return[cx+Math.cos(an)*R,cy+Math.sin(an)*R]};
+const mv=(a,b,p)=>[a[0]+(b[0]-a[0])*p,a[1]+(b[1]-a[1])*p];
+function scene(s,e,fn){if(t<s||t>e+.01)return;S0=s;fn(Math.min(K((t-s)/.5),K((e-t)/.5)))}
+function head(a,l1,l2,body,bd,built){const col=built?C.mint:C.pink;box(90,50,bd.length*13+30,42,col,a*q(0,.4));T(bd,105,71,20,col,a*q(0,.4),'left',700,true);
+T(l1,90,170,54,C.fg,a*q(.1,.7));T(l2,90,235,54,C.acc,a*q(.4,1));body.forEach((s,i)=>T(s,90,335+i*48,25,C.fg,a*q(1.2+i*1.2,1.9+i*1.2),'left',500))}
+const B='BUILT · ON THE BRANCH',P='DESIGN · PROPOSED PILOT PROFILE';
+function stack(a,L,d,fin,sp=125,y0=125,h=70){const n=L.length,st=.9;L.forEach((s,i)=>{const y=y0+i*sp,p=q(d+i*st,d+i*st+.5),hot=fin&&i==n-1&&q(d+n*st,d+n*st+.3)>0;box(790,y,360,h,hot?C.mint:C.dim,a*p);T(s,970,y+h/2,23,hot?C.mint:C.fg,a*p,'center',700,true);if(i<n-1)ln([970,y+h],[970,y+sp],C.dim,a*p,2)});
+const m=K((t-S0-d)/(n*st));if(m>0&&m<1)dot(970,y0+h/2+m*(n-1)*sp,9,C.pink,a)}
+
+function s1(a){T('Nostr works better',90,170,70,C.fg,a*q(.3,1.1),'left',800);T('when relays share the load.',90,255,70,C.acc,a*q(1.5,2.3),'left',800);
+T('ZION Relay',90,390,90,C.fg,a*q(3.4,4.2),'left',800,true);T('Zero-trust Identity Oriented Network',90,462,34,C.mint,a*q(4.4,5.1),'left',600);
+T('Chord-DSHT: a ring that decides who serves what.',90,555,32,C.fg,a*q(5.6,6.4),'left',700);T('C99 · SQLite · Nostr · one process',90,625,24,C.dim,a*q(7,7.7),'left',500,true)}
+function s2(a){head(a,'Start with a','solid relay.',['One process. Standalone SQLite uses WAL; DSHT shards use rollback journals.','Writer commits first, then sends OK.','Web of trust gates who can write.','Chord only decides who to ask.'],B,1);stack(a,['socket · ngws','shard worker','single writer','OK true','live subscribers'],1.5,1,105,95,64);T('commit = FULL sync',970,650,22,C.acc,a*q(5,5.7),'center',600,true)}
+function s3(a){head(a,'Web of trust,','ring by ring.',['Ring 0: the owner and admins.','Ring 1: everyone the owner follows.','Ring 2–3 needs 2 accepted keys to vouch.','Rejected keys never vouch. Bans win.'],B,1);
+const cx=930,cy=390,r1=[0,1,2,3].map(i=>rp(cx,cy,100,4,i)),X=[cx+Math.cos(-.785)*195,cy+Math.sin(-.785)*195],Y=[cx+Math.cos(3.55)*195,cy+Math.sin(3.55)*195];
+r1.forEach(p=>ln([cx,cy],p,C.dim,a*.7,2,q(1.4,2.2)));r1.forEach(p=>dot(p[0],p[1],11,C.mint,a*q(1.4,2.2)));
+ln(r1[0],X,C.mint,a,3,q(2.8,3.6));ln(r1[1],X,C.mint,a,3,q(3,3.8));ln(r1[3],Y,C.pink,a,3,q(3,3.8));
+dot(X[0],X[1],12,C.mint,a*q(3.6,4));T('✓ 2 vouches',X[0]+14,X[1]-24,19,C.mint,a*q(4.2,4.8),'left',700);dot(Y[0],Y[1],12,C.pink,a*q(3.6,4));T('✕ 1 vouch',Y[0]-14,Y[1]-26,19,C.pink,a*q(4.2,4.8),'right',700);
+dot(cx,cy,19+Math.sin(t*5)*2,C.acc,a);T('owner',cx,cy+36,19,C.acc,a*q(1,1.5),'center',600)}
+function s4(a){head(a,'Private DMs,','by rule.',['NIP-17 gift wraps, NIP-42 authenticated.','Every recipient must follow the sender.','Kind 4 refused unless you allow it.','Served only to participants.'],B,1);stack(a,['gift wrap · kind 1059','AUTH + followed sender','served to p recipient'],1.5,1,130,150,80);T('REQ without AUTH → CLOSED auth-required:',970,610,19,C.pink,a*q(5.5,6.3),'center',600,true)}
+function s5(a){head(a,'Trust first,','then history.',['1  Follow lists first, nearest ring.','2  Trusted authors, 500 per REQ.','3  History: 7 days default, 0 = all time.','4  Resumes after a kill, per author.'],B,1);stack(a,['follow lists + 10002','trusted authors','history pages','progress saved'],1.5,1,125,125,70);T('same admission path as any client EVENT',970,650,20,C.mint,a*q(6,6.8),'center',600,true)}
+function s6(a){head(a,'Position =','your public key.',['WoT gates discovery-based relay membership when enabled.','Position = the key itself, no hash.','Author’s pubkey → owner + up to 3 backup relays.','No key? Not trusted, not a member.'],B,1);
+const cx=930,cy=390,R=200,N=5;circ(cx,cy,R,C.dim,a*.7,3);const au=rp(cx,cy,R,N,3.6),hot=[4,0,1];
+for(let i=0;i<N;i++){const p=rp(cx,cy,R,N,i),h=hot.indexOf(i),on=h>=0&&q(4+h*.7,4.5+h*.7)>.5;dot(p[0],p[1],on?18:13,on?C.acc:C.fg,a*q(1,1.6));if(on)T(String(h+1),p[0],p[1],18,C.bg,a,'center',800)}
+dot(au[0],au[1],10,C.pink,a*q(2.8,3.4));T('author key',au[0]-20,au[1]+34,20,C.pink,a*q(2.8,3.4),'center',600);hot.forEach((i,h)=>ln(au,rp(cx,cy,R,N,i),C.acc,a*.8,3,q(4+h*.7,4.8+h*.7)));T('R = 3',cx,cy,34,C.acc,a*q(6.5,7.2),'center',800,true)}
+function s7(a){head(a,'Near first,','then wider.',['Nearest first: <36, <72, <216 ms, all.','RTT = TCP connect time, latest sample.','Signed NIP-65 write relays get priority.','Ring successors top up to 3.'],B,1);
+const cx=930,cy=390,Rs=[70,125,180,235],L=['<36','<72','<216','all'];Rs.forEach((r,i)=>{circ(cx,cy,r,C.dim,a*q(1+i*.5,1.6+i*.5),2);T(L[i],cx+r*.71+6,cy-r*.71,18,C.dim,a*q(1+i*.5,1.6+i*.5),'left',600,true)});
+dot(cx,cy,12,C.acc,a);const pr=q(3.5,8.5)*235;circ(cx,cy,pr,C.mint,a*(1-K((pr-200)/60))*.9,3);
+[[100,.5,0],[160,2.2,0],[215,4.4,0],[210,.9,1],[150,3.9,1]].forEach(([r,an,x2],i)=>{const p=[cx+Math.cos(an+i)*r,cy+Math.sin(an+i)*r];const on=pr>r&&i<3;dot(p[0],p[1],on?12:9,on?C.acc:C.fg,a)})}
+function s8(a){head(a,'Relays fail.','The ring heals.',['A failing relay is skipped.','Its authors go to the next member.','New relays: one NIP-11 GET, 2 s apart.','acquire_ring_replicas = 0 turns it off.'],B,1);
+const cx=930,cy=390,R=200,N=8;circ(cx,cy,R,C.dim,a*.7,3);const f=q(2,2.3)>.5;
+for(let i=0;i<N;i++){const p=rp(cx,cy,R,N,i),bad=i==3&&f,nx=i==4&&q(4.2,4.7)>.5;dot(p[0],p[1],bad?16:13,bad?C.pink:(nx?C.acc:C.fg),a);if(bad)T('✕',p[0],p[1],20,C.bg,a,'center',800)}
+const p3=rp(cx,cy,R,N,3),p4=rp(cx,cy,R,N,4),m=K((t-S0-3.2)/1.2);if(m>0&&m<1){const pt=mv(p3,p4,m);dot(pt[0],pt[1],7,C.pink,a)}
+T('authors',p3[0]-60,p3[1]+4,18,C.pink,a*q(.8,1.4)*(1-q(2.8,3.2)),'center',600);T('next refresh',cx,cy,26,C.acc,a*q(4.8,5.5),'center',700,true)}
+function s9(a){head(a,'Federation,','by design.',['Peers sign node + provider records.','Key-prefix shards, R peers per shard.','Copies may overlap: any willing peer.','Expiring records, NIP-42 between peers.'],P,0);
+const N=[[930,190],[760,510],[1100,510]];N.forEach((p,i)=>{const k=q(1+i*.4,1.6+i*.4);box(p[0]-55,p[1]-30,110,60,C.fg,a*k);T('R'+(i+1),p[0],p[1],26,C.fg,a*k,'center',700,true)});
+[[0,1],[1,2],[2,0]].forEach(([i,j],e)=>{ln(N[i],N[j],C.dim,a*.6,2,q(2.4,3.2));const m=((t-S0-3.4-e*.7)/2.2)%1;if(t-S0>3.4){const pt=mv(N[i],N[j],m<0?0:m);box(pt[0]-30,pt[1]-12,60,24,C.acc,a);T('signed',pt[0],pt[1],13,C.acc,a,'center',700,true)}});
+T('proposal · the ring itself ships today',930,640,22,C.pink,a*q(5,5.8),'center',600,true)}
+function sOld(a){T('Run it like a service.',90,150,58,C.fg,a*q(.2,.9));
+[['kill -HUP','reload config, keep every connection'],['kill -USR2','new binary, same sockets and TLS state'],['--backup · /metrics · mirror','online backup, Prometheus, push/pull']].forEach(([k,v],i)=>{T(k,90,290+i*110,38,C.acc,a*q(1.2+i*1.2,1.8+i*1.2),'left',700,true);T(v,90,335+i*110,26,C.fg,a*q(1.5+i*1.2,2.1+i*1.2),'left',500)})}
+function sL(a){head(a,'Sharing','the load.',['Each author lands on owner + up to 3 backups.','Different authors, different relays.','No single relay serves everyone.','Position comes from the key alone.'],B,1);
+const cx=930,cy=390,R=150,N=6;circ(cx,cy,R,C.dim,a*.7,3);const cnt=Array(N).fill(0),A=[];
+for(let k=0;k<18;k++){const idx=Math.ceil(k/18*N+.15)%N,an=(k/18+.025)*6.283-1.5708,p=[cx+Math.cos(an)*(R+95),cy+Math.sin(an)*(R+95)],v=q(1.6+k*.25,2.1+k*.25);A.push([p,idx,v]);if(v>.9)cnt[idx]++}
+A.forEach(([p,idx,v])=>{ln(p,rp(cx,cy,R,N,idx),C.mint,a*.5,2,v);dot(p[0],p[1],6,C.pink,a*v)});
+for(let i=0;i<N;i++){const p=rp(cx,cy,R,N,i);dot(p[0],p[1],12+cnt[i]*2.5,C.acc,a)}T('load',cx,cy,28,C.acc,a*q(6.5,7.2),'center',800,true)}
+function sH(a){head(a,'Honest answers,','with clear limits.',['Local SQLite first, then widen the rings.','Verify, filter and dedupe every event.','Partial-result status remains a proposal.','Snapshot exchange is proposed; public deletions travel.'],P,0);stack(a,['Local SQLite','Latency rings','Verify + dedupe','supported | proposed'],1.5,1)}
+function s10(a){head(a,'Prove it','before it ships.',['Pilot 1: standalone, match strfry.','Pilot 2: 3+ distinctly keyed peers.','Healthy-path p95 up at most 10%.','A peer leaves, clients keep working.'],P,0);
+['standalone pilot','3+ peers online','p95 budget','peer leaves'].forEach((s,i)=>{const p=q(1.5+i*1.2,2.1+i*1.2);box(800,170+i*90,44,44,C.pink,a*p);T(s,865,192+i*90,26,C.fg,a*p,'left',600,true)});T('proposed gates · no results claimed yet',970,560,22,C.pink,a*q(6.5,7.3),'center',600,true)}
+const mAng=a=>Math.atan2(a.reduce((s,v)=>s+Math.sin(v),0),a.reduce((s,v)=>s+Math.cos(v),0));
+const W1=[0,1,2,3,4,5].map(i=>i/6*6.283-1.5708),V2=[[0,1],[1,2],[2],[3,4],[4,5],[5,0],[3],[2,3],[1,0,5]],BAN2=4;
+const W2=V2.map((p,i)=>mAng(p.map(k=>W1[k]))+(p.length==1?.45:0)+((i%3)-1)*.09),V3=[[0,1],[1,3],[3,5],[5,7],[7,8],[8,0],[2,4],[6,4]];
+const W3=V3.map((p,i)=>mAng(p.map(k=>W2[k]))+(i%2?.07:-.07)),ok2=V2.map((p,i)=>p.length>=2&&i!=BAN2),ok3=V3.map(p=>p.filter(k=>ok2[k]).length>=2);
+function sW(a){head(a,'Web of trust,','ring by ring.',['Ring 0: the owner and admins.','Ring 1: everyone the owner follows.','Ring 2–3 need 2 accepted vouches.','Rejected keys never vouch. Bans win.'],B,1);
+const cx=930,cy=390,R=[85,160,232],o=[cx,cy],pos=(an,r)=>[cx+Math.cos(an)*r,cy+Math.sin(an)*r],u=t-S0;let acc=1;
+R.forEach((r,i)=>{const k=q(1.2+i*1.6,2+i*1.6);circ(cx,cy,r,C.dim,a*.3*k,1);T('ring '+(i+1),cx+r*.71+6,cy+r*.71+8,15,C.dim,a*k*.8,'left',600,true)});
+if(u>1.5){const w=K((u-1.5)/1.3);circ(cx,cy,w*R[0]*1.5,C.acc,a*(1-w),3)}
+W1.forEach((an,i)=>{const p=pos(an,R[0]),s=1.4+i*.12,k=q(s,s+.5),pop=Math.max(0,1-(u-s-.4)*3);ln(o,p,C.acc,a*.6,2,k);dot(p[0],p[1],11+7*pop,C.acc,a*k);if(u>s+.4)acc++});
+V2.forEach((par,i)=>{const p=pos(W2[i],R[1]),s=3+i*.15,k=q(s,s+.4),rs=4.4+i*.25,good=ok2[i],bad=i==BAN2,res=u>rs,pop=res?Math.max(0,1-(u-rs)*3):0,col=res?(good?C.acc:C.pink):C.dim;
+par.forEach((j,n)=>{const f=pos(W1[j],R[0]),e=K((u-(3.5+i*.15+n*.15))/.6);ln(f,p,col,a*.6,2,e);if(e>0&&e<1){const m=mv(f,p,e);dot(m[0],m[1],4,C.fg,a)}});
+dot(p[0],p[1],10+6*pop,col,a*k);if(res&&good)acc++;if(res&&!good)T(bad?'BAN':'1 vouch',p[0]+14,p[1]-16,16,C.pink,a*K((u-rs)*2),'left',700,true)});
+V3.forEach((par,i)=>{const p=pos(W3[i],R[2]),s=6.8+i*.15,k=q(s,s+.4),rs=8.4+i*.25,good=ok3[i],res=u>rs,pop=res?Math.max(0,1-(u-rs)*3):0,col=res?(good?C.acc:C.pink):C.dim;
+par.forEach((j,n)=>{const f=pos(W2[j],R[1]),e=K((u-(7.2+i*.15+n*.15))/.6);ln(f,p,col,a*.6,2,e);if(e>0&&e<1){const m=mv(f,p,e);dot(m[0],m[1],4,C.fg,a)}});
+dot(p[0],p[1],9+6*pop,col,a*k);if(res&&good)acc++;if(res&&!good)T('rejected',p[0]+14,p[1]-14,16,C.pink,a*K((u-rs)*2),'left',700,true)});
+dot(cx,cy,19,C.acc,a*q(.2,.8));circ(cx,cy,28+Math.sin(u*3)*4,C.acc,a*.4*q(.2,.8),2);T('owner',cx,cy+40,18,C.acc,a*q(.6,1.2),'center',700);
+const sp=[1215,110],m=K((u-10.3)/1.1),bk=K((u-11.4)/.8);dot(sp[0],sp[1],9,C.pink,a*q(10,10.4));
+if(u>10.3&&bk<1){const f=.7*(m<1?m:1-bk),pt=mv(sp,o,f);dot(pt[0],pt[1],7,C.pink,a)}T('✕ not in the web',1250,sp[1]+30,19,C.pink,a*q(11.2,11.7),'right',700);
+T('accepted keys: '+acc,90,600,34,C.acc,a*q(2,2.6),'left',800,true)}
+function s11(a){a=K((t-110)/.5);[[165,'focused checks pass'],[4,'latency views'],[3,'lookup peers per author']].forEach(([v,l],i)=>{const cx=240+i*400,p=q(.2+i*.3,1.3+i*.3);T(Math.round(v*p)+'',cx,150,110,C.acc,a*K(p*3),'center',800,true);T(l,cx,235,28,C.fg,a*K(p*3),'center',500)});
+T('Read it. Break it. Ship it.',640,360,62,C.fg,a*q(2.6,3.4),'center',800);const p=q(4.2,5),pu=1+Math.sin(t*5)*.015*(t>115?1:0);
+x.save();x.translate(640,490);x.scale(pu,pu);x.globalAlpha=a*p;x.fillStyle=C.acc;x.fillRect(-380,-48,760,96);x.restore();x.save();x.translate(640,490);x.scale(pu,pu);T('github.com/Named666/zion-relay',0,2,40,C.bg,a*p,'center',800,true);x.restore();
+T('ZION Relay: Zero-trust Identity Oriented Network',640,620,26,C.mint,a*q(6,6.8),'center',600)}
+function draw(){x.fillStyle=C.bg;x.fillRect(0,0,1280,720);x.globalAlpha=.1;x.fillStyle=C.dim;for(let i=0;i<20;i++)for(let j=0;j<12;j++)x.fillRect(i*70+20,j*65+20,3,3);x.globalAlpha=1;
+[s1,s2,sW,s5,s6,s7,s8,sL,s9,sH,s10].forEach((f,i)=>scene(SC[i],SC[i+1],f));scene(110,121,s11)}
+function frame(n){const dt=Math.min(.1,(n-last)/1000);last=n;if(playing){t+=dt;if(t>=D){t=D;playing=false;pp.textContent='Play'}}draw();bar.style.width=t/D*100+'%';requestAnimationFrame(frame)}
+function toggle(){if(t>=D)t=0;playing=!playing;pp.textContent=playing?'Pause':'Play'}
+pp.onclick=toggle;c.onclick=toggle;
+document.getElementById('rp').onclick=()=>{t=0;playing=true;pp.textContent='Pause'};
+document.getElementById('nx').onclick=()=>{const n=SC.find(s=>s>t+.1);t=n===undefined?D-.1:n};
+document.getElementById('pv').onclick=()=>{const p=SC.filter(s=>s<t-1.5).pop();t=p===undefined?0:p};
+document.getElementById('fs').onclick=()=>{const w=document.getElementById('wrap');try{w.requestFullscreen&&w.requestFullscreen()}catch(e){}};
+document.addEventListener('keydown',e=>{if(e.code==='Space'&&e.target.tagName!=='BUTTON'){e.preventDefault();toggle()}});
+requestAnimationFrame(frame);
+</script>
 </body>
 </html>

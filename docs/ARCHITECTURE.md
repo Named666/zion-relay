@@ -84,7 +84,7 @@ build.
 | dedupe | in-flight event-id claim set (one EVENT id processed at a time) | global hash set + mutex | id → claimed? |
 | ratelimit | per-IP / per-pubkey token buckets, bans (config lists + `ban_file`, hash-indexed; atomic file edits for NIP-86), published state | `rl_state_t` (published), bucket tables | key → allow? |
 | keyset | hash set of 32-byte keys with string values (linear probing, backward-shift delete) | caller-owned table | key → value |
-| ring | NIP-DSHT keyspace: 256-bit compare / intervals, node tokens, tag keys, Chord successor / predecessor, virtual shards, latency tiers and successor-list lookups. Used by the acquirer's ring (section 9.1: which relays to ask for each author) and segment export (`vshard_range`, segment.c:134, 248); tests/test_ring.c | caller-owned `ring_t` | key → owner(s) |
+| ring | NIP-DSHT keyspace: 256-bit compare / intervals, ring positions (relay / node public keys, not hashed), tag keys, Chord successor / predecessor, virtual shards, latency tiers and successor-list lookups. Used by the acquirer's ring (section 9.1: which relays to ask for each author) and segment export (`vshard_range`, segment.c:134, 248); tests/test_ring.c | caller-owned `ring_t` | key → owner(s) |
 | pushq | the in-flight window of one push upstream: seq order, settled cursor, retries (pure bookkeeping) | caller-owned ring | sent / answers → cursor |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
 | **net** (`src/net`) | | | |

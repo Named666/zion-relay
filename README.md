@@ -1,6 +1,8 @@
-# zionrelay
+# ZION Relay — Zero-trust Identity Oriented Network
 
-`zionrelay` is a C99 Nostr relay with SQLite persistence. It uses its own
+**Interactive explainer & full docs:** open [docs/index.html](docs/index.html) (GitHub Pages site) for a 12-scene animated walkthrough of how ZION Relay works — from socket to writer to subscribers, Web of Trust rings, NIP-17 DMs, trust-first acquisition, public-key Chord-DSHT, and proposed peer federation.
+
+**ZION Relay** (`zionrelay`) is a single-process C99 Nostr relay with SQLite persistence. It uses its own
 in-tree multithreaded WebSocket server, ngws (`src/net/ngws`, pure C on vendored
 uSockets, epoll, TLS 1.2 on vendored BearSSL; nginx is optional), and bundled libsecp256k1 for
 Schnorr signature verification. The build targets Linux with GCC. See
@@ -148,7 +150,8 @@ Chord-DSHT proposal. The Markdown sources:
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
-| [docs/CHORD-WORKING-SPEC.md](docs/CHORD-WORKING-SPEC.md) | Current behavior, validation results and open pilot gates. |
+| [docs/CHORD-WORKING-SPEC.md](docs/CHORD-WORKING-SPEC.md) | Current Chord-DSHT behavior, validation results and open pilot gates. |
+| [docs/DSHT-STORAGE.md](docs/DSHT-STORAGE.md) | Zion storage peers: per-owner SQLite shards, `dsht_*` keys, and bootstrap on join. |
 | [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Federation profile (Phase E, proposed), routing walkthrough, placement vectors and pilot gates; the as-built acquisition ring (t98u). |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
 | [docs/WOT.md](docs/WOT.md), [docs/RELEASE-NOTES-trust.md](docs/RELEASE-NOTES-trust.md) | Web of trust, DMs, acquisition: the rules and the decisions. |

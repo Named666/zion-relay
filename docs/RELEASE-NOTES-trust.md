@@ -781,7 +781,7 @@ latency bound lookups via latency rings (36ms, 72ms, 216ms, global)."
 
 | design (ARCHITECTURE-1.md 7.2, CHORD-DSHT.html §3, "Latency rings") | built | why |
 |---|---|---|
-| node token SHA-256("nip666:node:v1" ‖ database_id ‖ node key) | t98u: same, database_id = 32 zero bytes; **t99u: see 13** | one public dataset; a private federation keeps its own id |
+| node token SHA-256("nip666:node:v1" ‖ database_id ‖ node key) | t98u: same, database_id = 32 zero bytes; **t99u: see 13**. **Replaced by t101u (section 14): the position is the relay's public key, not hashed** | one public dataset; a private federation keeps its own id |
 | key = raw author pubkey; owner = clockwise successor | same (ring.c:169, from ring_successor) | — |
 | shard lookup at last(B, S), B = 8 | point lookup at the pubkey | a relay serves whole authors; shards add nothing to a REQ (question 3) |
 | R = 3 distinct peers clockwise | acquire_ring_replicas, default 3, 0..16 | the pilot's R; Chord's successor list (r nearest successors) for fault tolerance |
@@ -798,7 +798,7 @@ latency bound lookups via latency rings (36ms, 72ms, 216ms, global)."
    falls back to pubkey. A document with neither clears the key (no longer a member); a failed GET keeps it.
 2. **One member per key.** Relays sharing a key (one operator's pubkey on several relays) count once: a live
    session first, then not backing off, then lower RTT, then lower relay_id. (question 1; superseded in 13:
-   one member per relay)
+   one member per relay; on Chord-DSHT-v1 again one endpoint per key, see section 14)
 3. **Placement.** Author → his NIP-65 write relays ∪ the R members a lookup over the *sessions* gives.
    Configured upstreams without a key top up to R (chosen by the pubkey, so load spreads). No usable member:
    the old rule (every configured upstream). Not every upstream any more: that is the load win.
@@ -873,10 +873,10 @@ NIP-65 relays count towards R / That's fine".
 
 | question (12.5) | answer | built | reference |
 |---|---|---|---|
-| 1. duplicate keys | two relays, two members | no per-key dedup; a member is a relay_source row; position over key ‖ canonical URL (ring.c:142, acquire.c:755) | Chord (Stoica et al. 2001, 4.2) gives each node its own identifier by hashing its address; two nodes never share one. A shared operator key is not a shared node. |
+| 1. duplicate keys | two relays, two members (replaced: relays stating the same key share one position, one endpoint kept; section 14) | no per-key dedup; a member is a relay_source row; position over key ‖ canonical URL (ring.c:142, acquire.c:755) | Chord (Stoica et al. 2001, 4.2) gives each node its own identifier by hashing its address; two nodes never share one. A shared operator key is not a shared node. |
 | 2. self or pubkey | self, else pubkey | unchanged (ring.c:125, acquire.c NIP-11 read) | NIP-11: `self` is the relay's own key, `pubkey` the operator's. strfry states pubkey only, so strfry relays join through it. |
 | 3. lookup granularity | per author pubkey | unchanged (ring.c:169) | design last(B, S) shards: same membership, coarser placement; a REQ is per author. |
-| 4. public database_id | not 32 zero bytes | SHA-256("nip666:database:public-v1") (ring.c:137) | below |
+| 4. public database_id | not 32 zero bytes (moot since t101u, section 14: positions are not hashed, no database_id) | SHA-256("nip666:database:public-v1") (ring.c:137) | below |
 | 5. most local ring first | nearest ring first | discovered slots by (latency ring, demand, index) (ring.c:157, acquire.c:940); demand now counts every author of interest including follows | CHORD-DSHT.html "Latency rings": start at the lowest tier, widen outward |
 | 6. NIP-65 towards R | yes | the author's live NIP-65 write relays fill R first; ring successors top up; keyless configured upstreams last (acquire.c:823) | NIP-65 outbox clients (gossip, NDK, welshman) ask a few write relays per author; the design says "preserve signed NIP-65 preference priority" |
 | 7. keyless upstreams | fine | they take only top-ups and their own NIP-65 authors | wot-relay / haven ask every relay for everyone; that remains acquire_ring_replicas = 0 |
@@ -885,7 +885,8 @@ NIP-65 relays count towards R / That's fine".
 
 The design gives database_id one job: the 32 bytes a federation shares so that its nodes land on one ring
 (CHORD-DSHT.html 3, "Use one ring per database_id"; ARCHITECTURE-1.md 7.2, "All identifiers must be scoped to
-the same database_id"). A private federation picks a random one. The public network needs a fixed value that
+the same database_id"). This section records t99u; **t101u (section 14) replaced hashed relay positions with
+the relay's public key itself, so the public database_id and the relay token below are no longer used.** A private federation picks a random one. The public network needs a fixed value that
 no random federation id equals and that names itself: **public database_id = SHA-256("nip666:database:public-v1")**
 = 0bcef1df…a07b174 (test_ring.c vector). 32 zero bytes was wrong because it is a value a misconfigured or empty
 id also produces, and it says nothing about what it scopes.
@@ -936,7 +937,35 @@ is only known one refresh after its NIP-11 GET anyway).
 
 1. Virtual nodes: per-upstream load in a small ring is uneven (one relay can hold most arcs). Chord's remedy
    is several positions per node (token over key ‖ URL ‖ i). Worth it once there are many members, or never
-   (outbox load is per author anyway)?
-2. A relay that changes its URL (redirect, new domain) gets a new position. Acceptable?
+   (outbox load is per author anyway)? (Since t101u, section 14, positions are public keys, so derived
+   virtual positions are ruled out.)
+2. A relay that changes its URL (redirect, new domain) gets a new position. Acceptable? (Moot since t101u: the URL is not part of the position.)
 3. tests/test_acquire_reload.py is not in the suite list and fails on trust1 before this change (ab88d56 too);
    see the report.
+
+## 14. Ring position = the relay's public key (XΞS t101u, t102u)
+
+XΞS t102u: "Update the docs so that our claims match what I told you to do. Ring position is the npub because it is 256 bits (32 bytes) and does NOT need to be hashed."
+
+XΞS t101u: "Each relay should be a member of the chord ring, but the ring position should be the exact relay
+`self`, `pubkey`, `owner` converted to the right format from the npub. If no hex public key or npub is
+provided, we should not trust the relay and not admit it to the routing list because it's not a valid member
+without a public key. This is a requirement for Chord lookup. We will not use SHA-256 to represent relay ring
+membership, only public keys. This is to preserve trust and reduce spam. The npub is already technically 256
+bits (32 bytes)."
+
+Sections 12 and 13 above record t98u and t99u as they were built then, with hashed relay positions. They are
+history: the hashed positions are replaced. On Chord-DSHT-v1 the code (src/core/acquire.c, the NIP-11 read;
+src/util/ring.h, "Zion storage node coordinate: the raw 32-byte NIP-11 self key") does this:
+
+| item | t99u (sections 12, 13) | Chord-DSHT-v1 |
+|---|---|---|
+| position | SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖ canonical URL) | the key's own 32 bytes: the npub decoded, or 64 hex. Not hashed, because an npub is already 256 bits (32 bytes); no URL, no database_id |
+| key fields | `self`, else `pubkey` | `self`, else `pubkey` (acquire.c:2433-2447), each accepted as 64 hex (either case) or npub (ring_key_parse). t101u also names `owner`, and trust1 (8228e02) read it; **this branch does not read an `owner` field** |
+| no key | no member; configured ones topped authors up to R last | no key is stored in relay_source.node_key, so the relay is not a ring member |
+| same key on two relays | two members (URL in the hash) | one position; one endpoint per key is kept (a live session first, then an available candidate, then the lowest relay_id; acquire.c ring_plan_build) |
+| author lookup | author pubkey vs relay tokens | author pubkey vs relay keys, directly (both are 32-byte x-only keys) |
+
+Chord (Stoica et al. 2001, 4.2) hashes each node's address with SHA-1 to spread identifiers uniformly. Nostr
+keys are random x-only secp256k1 points, so honest keys are uniform already; the difference is that an operator
+can grind a key to sit just after a target author's pubkey (13.5 and trust1 section 14.3).

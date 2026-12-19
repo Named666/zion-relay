@@ -3,13 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Architecture · zionrelay</title>
+<title>Architecture · ZION Relay</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
 <header class="sitebar"><strong><a href="index.html">ZION Relay</a></strong> <a href="index.html">Overview</a> <a href="walkthrough.html">Walkthrough</a> <a href="architecture.html" aria-current="page">Architecture</a> <a href="CHORD-DSHT.html">Chord-DSHT</a> <a href="spec.html">Spec</a> <a href="config.html">Config</a> <a class="nav-gh" href="https://github.com/Named666/zion-relay">GitHub</a></header>
 <main>
 <h1>Architecture</h1>
+<div class="badges"><span class="badge badge-built">Built · On The Branch</span><span class="badge badge-design">Phase E Federation · Proposed</span></div>
 <p class="lede">Threads, the single writer, storage, acquisition progress, trust and restart.</p>
 <figure class="diagram"><svg viewBox="0 0 980 600" role="img" aria-labelledby="dgt">
 <title id="dgt">zion threads and data flow</title>
@@ -68,15 +69,15 @@
 <p>A crash at any point recovers by WAL replay.</p>
 
 <h2>3. Storage</h2>
-<p>One file in WAL mode, page size 2048, foreign keys on. The tables:</p>
+<p><strong>Standalone mode:</strong> one SQLite file in WAL mode, page size 2048, foreign keys on. The tables:</p>
 <ul>
 <li><code>event</code>: seq is the rowid and the commit order. ids, keys and signatures are stored binary.</li>
 <li><code>tag</code> / <code>tag_overflow</code>, <code>event_fts</code>, <code>event_expiry</code>, <code>deleted_event</code>, <code>vanished</code>, <code>mgmt</code> and <code>meta</code>.</li>
 <li>Acquisition tables: <code>relay_source</code> (with the ring key and RTT), <code>author_relay</code>, <code>event_source</code>, <code>fetch_cursor</code>, <code>author_mark</code>, and the projection log.</li>
 <li>Projection tables: <code>follow_edge</code>, <code>event_ref</code>.</li>
 </ul>
-<p>The acquisition schema is version 6 (6 added the ring columns and dropped the unused <code>acquisition_job</code> table), with one idempotent transaction per migration step. Table by table with file:line: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md section 8</a>.</p>
-<p><strong>DSHT sharded storage mode (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>):</strong> per-owner SQLite shard files using rollback journals for transactions across attached files, with one writer per resident owner. With <code>dsht_replicas = 3</code>, a node holds its self shard plus up to 3 predecessor shards (4 resident SQLite files and 4 writers); the self shard also stores shared query and policy indexes.</p>
+<p>The acquisition schema is version 6 (6 added the ring columns and dropped the unused <code>acquisition_job</code> table), with one idempotent transaction per migration step. Table by table with file:line: <a href="https://github.com/Named666/zion-relay/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md section 8</a>.</p>
+<p><strong>DSHT sharded storage mode (<a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>):</strong> per-owner SQLite shard files using rollback journals for transactions across attached files, with one writer per resident owner. With <code>dsht_replicas = 3</code>, a node holds its self shard plus up to 3 predecessor shards (4 resident SQLite files and 4 writers); the self shard also stores shared query and policy indexes.</p>
 
 <h2 id="acq">4. Acquisition progress</h2>
 <p>For each (upstream, author), <code>author_mark</code> stores <code>t</code>, <code>lo</code>, <code>ghi</code> and <code>glo</code>:</p>
@@ -90,13 +91,13 @@
 <p>So an interrupted all-time backfill or gap resumes at the last stored page. Tests: <code>tests/test_acquire_resume.py</code> (kill mid-backfill, kill mid-gap, equal timestamps, widened history).</p>
 <h2 id="ring">4a. The ring (Chord view of known relays)</h2>
 <ul>
-<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>); one member per relay (two relays sharing a key are two members). Key and RTT are stored in <code>relay_source</code> by the writer.</li>
-<li>Position: <code>ring_relay_token</code> = SHA-256("nip666:relay:v1" || public database_id || key || canonical URL); public database_id = SHA-256("nip666:database:public-v1") (<code>src/util/ring.c</code>).</li>
+<li>Members: relays whose NIP-11 names a key (<code>self</code>, else <code>pubkey</code>; hex or npub). A relay with no valid key is no member. Relays stating the same key share one position, and one endpoint per key is kept (a live session first, then an available candidate, then the lowest relay id). Key and RTT are stored in <code>relay_source</code> by the writer.</li>
+<li>Position: the relay's own public key: <code>self</code>, else <code>pubkey</code>, an npub decoded to its 32 bytes or 64 hex. It is not hashed, because an npub is already 256 bits (32 bytes); no URL and no database_id (XΞS t101u, t102u). The earlier hashed relay token is replaced.</li>
 <li>Lookup: <code>ring_lookup</code> walks clockwise from the author's successor in the &lt;36 ms view, then &lt;72, &lt;216 and global, until it has <code>acquire_ring_replicas</code> (3) distinct relays.</li>
 <li>Placement: the author's NIP-65 write relays count towards R; ring successors among the sessions top up; configured relays without a key come last; with no usable member and no NIP-65 relay the old routing applies.</li>
 <li>Churn: a session whose connect failed, or a relay backing off, is skipped at the next refresh.</li>
 </ul>
-<p>Details and decisions: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>
+<p>Details and decisions: <a href="https://github.com/Named666/zion-relay/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md section 9.1</a>. Tests: <code>tests/test_ring.c</code>, <code>tests/test_acquire_ring.py</code>.</p>
 
 <h2 id="trust">5. Web of trust</h2>
 <ul>
@@ -106,7 +107,7 @@
 <li>The snapshot is an open-addressing hash table swapped under a read lock. A rebuild is triggered by a stored kind 3 / 5 / 62 from a key in the graph, at most every max(1 s, 10 x the last build time).</li>
 <li>The first build finishes before the relay serves.</li>
 </ul>
-<p>wot.c:1-44; full specification in <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">WOT.md</a>.</p>
+<p>wot.c:1-44; full specification in <a href="https://github.com/Named666/zion-relay/blob/main/docs/WOT.md">WOT.md</a>.</p>
 
 <h2>6. Restart handover (SIGUSR2)</h2>
 <ol>
@@ -116,10 +117,10 @@
 <li><b>exec</b> the new image in the same process, which keeps the listening and client sockets.</li>
 <li><b>Resume.</b></li>
 </ol>
-<p>A refused check leaves the relay serving. Tested by test_zdr, test_zdr_live and test_zdr_quiet. Details: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>, ARCHITECTURE.md section 5.1.</p>
+<p>A refused check leaves the relay serving. Tested by test_zdr, test_zdr_live and test_zdr_quiet. Details: <a href="https://github.com/Named666/zion-relay/blob/main/docs/DEPLOYMENT.md">DEPLOYMENT.md</a>, ARCHITECTURE.md section 5.1.</p>
 
 <h2>7. Chord-DSHT status</h2>
-<p><span class="badge badge-built">Built · On The Branch</span> Acquisition ring, latency rings, and per-owner DSHT shard storage (<a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>). &nbsp; <span class="badge badge-design">Design · Proposed</span> Provider records, prefix federation, snapshot exchange, and client-visible partial-result status (<a href="CHORD-DSHT.html">CHORD-DSHT.html</a>).</p>
+<p><span class="badge badge-built">Built · On The Branch</span> Acquisition ring, latency rings, and per-owner DSHT shard storage (<a href="https://github.com/Named666/zion-relay/blob/main/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>). &nbsp; <span class="badge badge-design">Design · Proposed</span> Provider records, prefix federation, snapshot exchange, and client-visible partial-result status (<a href="CHORD-DSHT.html">CHORD-DSHT.html</a>).</p>
 <p>Built (t98u): the ring as an acquisition strategy. <code>src/util/ring.c</code> places every relay that names a NIP-11 key on the ring, measures latency rings, and answers successor-list lookups; the acquirer asks each author's responsible relays (section 4a). Segment export uses <code>vshard_range</code>; export, verify and import of author ranges work on local files. Not built: the federation profile itself (<a href="CHORD-DSHT.html">Chord-DSHT</a>, ARCHITECTURE-1.md Phase E): signed node records, peer sessions between zion instances, shard directories and replication between peers.</p>
 
 <h2>8. Tests and gate</h2>
@@ -130,7 +131,7 @@
 <li>Interop runs use strfry and relay-tester over ws and wss.</li>
 </ul>
 
-<footer>ZION Relay documentation · Built from branch <code>Chord-DSHT-v1</code> (<code>d1d5ac2</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/Chord-DSHT-v1/docs/WOT.md">WOT.md</a>.</footer>
+<footer>ZION Relay documentation · Built from <code>main</code> (<code>Chord-DSHT-v1</code> @ <code>2bb63d7</code>). Sources: <a href="https://github.com/Named666/zion-relay/blob/main/README.md">README.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/CHORD-WORKING-SPEC.md">CHORD-WORKING-SPEC.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/DSHT-STORAGE.md">DSHT-STORAGE.md</a>, <a href="https://github.com/Named666/zion-relay/blob/main/docs/WOT.md">WOT.md</a>.</footer>
 </main>
 </body>
 </html>
