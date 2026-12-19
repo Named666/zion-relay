@@ -1,5 +1,5 @@
 /* qcache - viewer-safe response cache with single-flight coalescing
- * (docs/ARCHITECTURE-1.md 6 / Phase D).
+ * (docs/ARCHITECTURE.md).
  *
  * Caches the stored-event phase of a REQ (the event bodies, shared
  * refcounted relay_body_t, plus the NIP-67 "more" flag) and COUNT answers

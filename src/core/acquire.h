@@ -1,4 +1,4 @@
-/* acquire - integrated upstream relay ingestion (docs/ARCHITECTURE-1.md 5,
+/* acquire - integrated upstream relay ingestion (docs/ARCHITECTURE.md 9,
  * 5.1, Phase B). With acquire = 1 the relay subscribes to each URL of
  * acquire_relays and discovered NIP-65 write relays (within the connection
  * budget), and feeds what they send into the SAME pipeline as a

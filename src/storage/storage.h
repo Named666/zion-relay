@@ -376,7 +376,7 @@ typedef struct storage_context {
      * connection (never blocks the writer). false on error. */
     bool (*checkpoint)(void);
 
-    /* Acquisition metadata (docs/ARCHITECTURE-1.md 4.2), written by the
+    /* Acquisition metadata (docs/ARCHITECTURE.md 9), written by the
      * single writer thread only, inside its batch like event inserts.
      * relay_source_ensure: the local id of an upstream URL (created on
      * first use). source_observe: record that relay_id supplied event_id

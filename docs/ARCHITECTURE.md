@@ -1,7 +1,6 @@
 # Architecture (as built)
 
-This is the map of the code as it is today. The older docs/ARCHITECTURE-1.md is the
-design proposal it grew from. `tools/depgraph.py` regenerates the dependency graph
+This is the map of the code as it is today. `tools/depgraph.py` regenerates the dependency graph
 below (`--mermaid`) and lists every edge that goes against the layer order (`--check`).
 Run it after moving code so this page does not drift.
 
@@ -499,7 +498,7 @@ queue makes one information request at a time with a two-second gap.
 Setting `acquire_ring_replicas = 0` disables ring lookup and these probes.
 It leaves storage replication and its identity checks enabled.
 
-The [working spec](CHORD-WORKING-SPEC.md) lists checks and pilot limits.
+[Storage peers](DSHT-STORAGE.md) describes the checks and operating limits.
 
 ## 10. Trust, DMs and bans (summary)
 

@@ -1,5 +1,5 @@
 /* segment - NIP-DSHT shard snapshots as immutable, hash-verified segments
- * (docs/ARCHITECTURE-1.md 7.5 steps 5-6 and 7.8, Phase E2).
+ * (offline author-range export).
  *
  * A segment is a directory:
  *   manifest.json        canonical JSON (fixed key order, no spaces):

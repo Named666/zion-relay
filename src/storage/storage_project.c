@@ -1,4 +1,4 @@
-/* storage_project - social projections (docs/ARCHITECTURE-1.md 4.3, 6.2,
+/* storage_project - social projections (docs/ARCHITECTURE.md,
  * Phase C): latest NIP-65 relay lists and kind-3 follow lists, kind-3
  * relay hints, observed-source evidence, and reply / root / reaction /
  * repost references.

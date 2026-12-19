@@ -187,7 +187,7 @@ The two flags are the price of the design:
 - **idle +20 B per connection** comes from one pointer to per-connection query state. That state is allocated at the first REQ; an earlier version that inlined it cost +38 B, so it was made lazy.
 - We accept both: they are about 60 µs and about 2 MB per 100k connections, against 300–3,500 ms of protection.
 
-One rep of the first loop run (2403bea) delivered fan=34k/s with browse at 13 ms. It was not reproduced in 6 more reps with the same binary, nor in the 5-rep rerun. Publishing and reading were both slow and stored events were fewer, which looks like a VM disk stall: on this VM, publish swings 7.5k–38k events/s (COMPETITIVE-GAPS §3.1). It is recorded here because it was not explained.
+One rep of the first loop run (2403bea) delivered fan=34k/s with browse at 13 ms. It was not reproduced in 6 more reps with the same binary, nor in the 5-rep rerun. Publishing and reading were both slow and stored events were fewer, which looks like a VM disk stall: on this VM, publish swings 7.5k–38k events/s (recorded in the retired competitive-gaps notes, §3.1). It is recorded here because it was not explained.
 
 ## 6. Future work, only with evidence
 

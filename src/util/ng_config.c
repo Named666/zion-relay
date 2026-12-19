@@ -139,7 +139,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     snprintf(cfg->policy.ban_file, sizeof(cfg->policy.ban_file), "%s", "bans.txt");     /* NIP-86 banpubkey writes it; missing = no bans */
     cfg->acquire.max_connections = 8;
     cfg->acquire.max_subs_per_relay = 0;     /* XΞS t95u: no cap of ours; the upstream's NIP-11 max_subscriptions, else strfry's 200 */
-    cfg->acquire.ring_replicas = 3;          /* the Chord ring's successor list (ARCHITECTURE-1.md 7.2 pilot R = 3) */
+    cfg->acquire.ring_replicas = 3;          /* the Chord ring's successor list (pilot R = 3) */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;

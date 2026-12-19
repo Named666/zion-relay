@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integrated upstream ingestion (acquire = 1, docs/ARCHITECTURE-1.md Phase B):
+"""Integrated upstream ingestion (acquire = 1, docs/ARCHITECTURE.md 9):
 three local upstream relays with overlapping event sets feed one catcher.
 Checks: every event reaches the catcher's client port exactly once, one
 event_source row per (event, upstream), backfill pages through history

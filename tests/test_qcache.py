@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Response cache (src/storage/qcache.c, ARCHITECTURE-1.md 6 / Phase D): repeated
+"""Response cache (src/storage/qcache.c, docs/ARCHITECTURE.md): repeated
 anonymous REQ/COUNT replies are reused while no event of the filters' kinds
 changed (insert, replacement, NIP-09 deletion), and are exactly what a fresh
 query returns: new events appear at once, deleted / replaced ones vanish,

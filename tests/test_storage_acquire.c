@@ -1,5 +1,5 @@
 /* test_storage_acquire - acquisition metadata (storage_acquire.c,
- * docs/ARCHITECTURE-1.md 4.2): the migration creates the tables once and is
+ * docs/ARCHITECTURE.md 9): the migration creates the tables once and is
  * idempotent; an old database gains them with its events intact; a newer
  * schema is refused; one event seen from three relays (twice each) is one
  * event row and three provenance rows; cursors round-trip; committed

@@ -1,5 +1,5 @@
 /* ring.c (Phase E keyspace): interval math with wraparound, Chord successor
- * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), token and
+ * ownership on the original 7.2 toy vector (in 256 bits), token and
  * tag-key derivations against fixed SHA-256 vectors, offline prefix ranges,
  * and a brute-force cross-check; the acquisition ring (t98u):
  * latency tiers, NIP-11 key parsing, successor lists, churn, nearest-ring-first lookups. */

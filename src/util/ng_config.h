@@ -117,7 +117,7 @@ typedef struct {
     char trusted_proxies[480];  /* trusted_proxies: addresses / CIDRs whose X-Forwarded-For is believed */
 } ng_policy_t;
 
-/* Upstream acquisition (ARCHITECTURE-1.md 3, 5.1): the relay also fetches
+/* Upstream acquisition (docs/ARCHITECTURE.md 9): the relay also fetches
  * events from a small operator-configured relay set and admits them through
  * the normal pipeline. Off by default; with acquire = 0 nothing below is used
  * and the relay behaves exactly as without these keys. */

@@ -500,7 +500,7 @@ that the targeted (by-author) acquire REQs ask for. Nothing else.
 
 - **Purpose.** Push (and pull) between relays with a durable per-upstream
   cursor. XΞS made it REQUIRED on 2026-12-05 ("Push mirroring (strfry stream and
-  router, haven blastr) is REQUIRED", docs/STRATEGY.md:17, 126, 166; commit
+  router, haven blastr) is REQUIRED", the retired strategy notes; commit
   0eb3d37 "mirror: push mirroring (and pull lines) with a durable per-upstream
   cursor"). It replaces strfry stream/router and haven's blastr (docs/ARCHITECTURE.md
   section 7, docs/DEPLOYMENT.md "Mirroring"): sync your stored events to an
@@ -779,7 +779,7 @@ latency bound lookups via latency rings (36ms, 72ms, 216ms, global)."
 
 ### 12.1 What the design says, and what was built
 
-| design (ARCHITECTURE-1.md 7.2, CHORD-DSHT.html §3, "Latency rings") | built | why |
+| design (original architecture proposal 7.2, CHORD-DSHT.html §3, "Latency rings") | built | why |
 |---|---|---|
 | node token SHA-256("nip666:node:v1" ‖ database_id ‖ node key) | t98u: same, database_id = 32 zero bytes; **t99u: see 13**. **Replaced by t101u (section 14): the position is the relay's public key, not hashed** | one public dataset; a private federation keeps its own id |
 | key = raw author pubkey; owner = clockwise successor | same (ring.c:169, from ring_successor) | — |
@@ -884,7 +884,7 @@ NIP-65 relays count towards R / That's fine".
 ### 13.1 The public database_id
 
 The design gives database_id one job: the 32 bytes a federation shares so that its nodes land on one ring
-(CHORD-DSHT.html 3, "Use one ring per database_id"; ARCHITECTURE-1.md 7.2, "All identifiers must be scoped to
+(CHORD-DSHT.html 3, "Use one ring per database_id"; original architecture proposal 7.2, "All identifiers must be scoped to
 the same database_id"). This section records t99u; **t101u (section 14) replaced hashed relay positions with
 the relay's public key itself, so the public database_id and the relay token below are no longer used.** A private federation picks a random one. The public network needs a fixed value that
 no random federation id equals and that names itself: **public database_id = SHA-256("nip666:database:public-v1")**
@@ -892,7 +892,7 @@ no random federation id equals and that names itself: **public database_id = SHA
 id also produces, and it says nothing about what it scopes.
 
 Relay positions use their own domain string: **token = SHA-256("nip666:relay:v1" ‖ public database_id ‖ key ‖
-canonical URL)**. ARCHITECTURE-1.md 7.1 keeps external relay discovery apart from NIP-DSHT node identity, so an
+canonical URL)**. The original architecture proposal 7.1 keeps external relay discovery apart from NIP-DSHT node identity, so an
 ordinary relay never sits at the position a NIP-DSHT node with the same key would take
 (SHA-256("nip666:node:v1" ‖ database_id ‖ key), unchanged in ring.c:35). The URL is the canonical form (storage_relay_url_canon, storage_acquire.c:220) stored
 in relay_source (lower-case host, default port dropped), so a position is stable across restarts.

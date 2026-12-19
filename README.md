@@ -150,7 +150,6 @@ Chord-DSHT proposal. The Markdown sources:
 | --- | --- |
 | [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
-| [docs/CHORD-WORKING-SPEC.md](docs/CHORD-WORKING-SPEC.md) | Current Chord-DSHT behavior, validation results and open pilot gates. |
 | [docs/DSHT-STORAGE.md](docs/DSHT-STORAGE.md) | Zion storage peers: per-owner SQLite shards, `dsht_*` keys, and bootstrap on join. |
 | [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Federation profile (Phase E, proposed), routing walkthrough, placement vectors and pilot gates; the as-built acquisition ring (t98u). |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
@@ -162,10 +161,10 @@ Chord-DSHT proposal. The Markdown sources:
 | [BENCHMARKS.md](BENCHMARKS.md), [SCALING.md](SCALING.md) | Measured performance. |
 
 Design records and measurements (dated, kept for their reasoning):
-docs/ARCHITECTURE-1.md (the original design proposal), docs/IMPLEMENTATION-SPEC.md,
 docs/PERF-REFACTOR.md, docs/FAIRNESS.md, docs/QUERY-RESEARCH.md,
-docs/NIP77-LIVE.md, docs/ACQUIRE-TLS-PROXY.md, docs/STRATEGY.md,
-docs/COMPETITIVE-GAPS.md.
+docs/NIP77-LIVE.md, docs/ACQUIRE-TLS-PROXY.md. The protocol specifications
+(Chord-DSHT storage and federation, web of trust, private DMs) live with the
+ZION ZITs in [Named666/ZION](https://github.com/Named666/ZION/tree/nostr/docs).
 
 ## Development
 

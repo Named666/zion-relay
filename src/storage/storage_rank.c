@@ -1,5 +1,5 @@
 /* storage_rank - deterministic named engagement policies and their local
- * top-K views (docs/ARCHITECTURE-1.md 6.2, Phase D).
+ * top-K views (docs/ARCHITECTURE.md).
  *
  * Policy "reactors" (version 1): the score of a stored event is the number
  * of DISTINCT pubkeys, other than its author, that engaged positively with

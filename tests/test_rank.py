@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engagement ranking (storage_rank.c, ARCHITECTURE-1.md 6.2 / Phase D):
+"""Engagement ranking (storage_rank.c, docs/ARCHITECTURE.md):
 policy "reactors" served through the NIP-50 extension word rank:<name>.
 Score = distinct non-author pubkeys with a positive reaction ("+", "",
 listed emoji) or a repost (6/16) inside the window; "-" and other emoji do

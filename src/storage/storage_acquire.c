@@ -1,4 +1,4 @@
-/* storage_acquire - acquisition metadata (docs/ARCHITECTURE-1.md 4.2):
+/* storage_acquire - acquisition metadata (docs/ARCHITECTURE.md 9):
  * upstream relays (and their ring keys and RTT), event provenance, per-stream
  * and per-author resume cursors and the projection outbox. Kept apart from the signed event rows:
  * these tables never decide whether an event exists, only where it came
