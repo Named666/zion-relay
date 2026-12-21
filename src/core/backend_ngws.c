@@ -600,10 +600,10 @@ static unsigned char *handover_buf;               /* the previous image's connec
 static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool acq_ready;                 /* guarded by stop_mu */
 static unsigned refresh_errors;       /* consecutive failed roster checks while serving */
-static bool projects_latched;          /* projection schema and thread are running */
+static int projects_latched;           /* active ng_proj_mode_t (0/1/2) */
 
 static bool reload_projections(void *arg) {
-    return storage_runtime_projections(*(const bool *) arg);
+    return storage_runtime_projection_mode(*(const int *) arg);
 }
 
 static bool prepare_acquire_reload(void *arg) {
@@ -636,17 +636,20 @@ static bool refresh_acquire(const ng_config_t *next, const ng_config_t *previous
         fprintf(stderr, "config reload: changing DSHT storage mode requires a restart\n");
         goto done;
     }
-    bool enable_projects = ng_config_needs_projections(next) && !projects_latched;
-    if (enable_projects) {
-        if (!ngb_writer_maintenance(reload_projections, &enable_projects)) goto done;
-        projector_configure(true);
-        if (!projector_start()) {
-            bool enabled = false;
-            (void) ngb_writer_maintenance(reload_projections, &enabled);
-            projector_configure(false);
-            goto done;
+    int next_proj = (int) ng_config_projection_mode(next);
+    int prev_proj = projects_latched;
+    bool upgrade_projects = next_proj > prev_proj;
+    if (upgrade_projects) {
+        if (!ngb_writer_maintenance(reload_projections, &next_proj)) goto done;
+        if (prev_proj == NG_PROJ_OFF) {
+            projector_configure(true);
+            if (!projector_start()) {
+                (void) ngb_writer_maintenance(reload_projections, &prev_proj);
+                projector_configure(false);
+                goto done;
+            }
         }
-        projects_latched = true;
+        projects_latched = next_proj;
     }
     acquire_stop();
     ok = ngb_writer_maintenance(prepare_acquire_reload, &next) && acquire_start();
@@ -657,12 +660,13 @@ static bool refresh_acquire(const ng_config_t *next, const ng_config_t *previous
             acq_ready = false;
             fprintf(stderr, "config reload: could not restore the previous acquisition sessions\n");
         }
-        if (enable_projects) {
-            projector_stop();
-            bool enabled = false;
-            (void) ngb_writer_maintenance(reload_projections, &enabled);
-            projector_configure(false);
-            projects_latched = false;
+        if (upgrade_projects) {
+            if (prev_proj == NG_PROJ_OFF) {
+                projector_stop();
+                projector_configure(false);
+            }
+            (void) ngb_writer_maintenance(reload_projections, &prev_proj);
+            projects_latched = prev_proj;
         }
     }
 done:
@@ -799,7 +803,7 @@ bool server_run(int port) {
         else if (srv && ok) {
             pthread_mutex_lock(&stop_mu);
             acq_ready = true;
-            projects_latched = ng_config_needs_projections(&opt);
+            projects_latched = (int) ng_config_projection_mode(&opt);
             pthread_mutex_unlock(&stop_mu);
         }
         if (srv && ok && !await_shards()) ok = false;

@@ -35,6 +35,10 @@ bool storage_dsht_fts_feed(int64_t after, int64_t upto);
 int storage_dsht_shard_count(void);
 const char *storage_dsht_schema_name(int i, char alias[16]);
 const char *storage_dsht_author_table(const char *author_hex, char buf[24]);
+int storage_dsht_pubkey_shard(const uint8_t pk[32]);
+int storage_dsht_author_shard(const char *author_hex);
+sqlite3_stmt *storage_dsht_read_seq(int shard);
+sqlite3_stmt *storage_dsht_read_id(int shard);
 void storage_dsht_checkpoint(bool idle);
 void storage_dsht_checkpoint_shutdown(void);
 /* Reader on the acquisition thread. A NULL event advances past a ticket

@@ -70,6 +70,16 @@ static const char pj_triggers_sql[] =
     "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (OLD.id, 2, CAST(strftime('%s','now') AS INTEGER));"
     " END;";
 
+static const char pj_relays_triggers_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pj_event_ins AFTER INSERT ON main.event"
+    " WHEN NEW.kind = 10002 BEGIN"
+    "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (NEW.id, 1, CAST(strftime('%s','now') AS INTEGER));"
+    " END;"
+    "CREATE TRIGGER IF NOT EXISTS pj_event_del AFTER DELETE ON main.event"
+    " WHEN OLD.kind = 10002 BEGIN"
+    "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (OLD.id, 2, CAST(strftime('%s','now') AS INTEGER));"
+    " END;";
+
 static const char pj_drop_triggers_sql[] =
     "DROP TRIGGER IF EXISTS pj_event_ins; DROP TRIGGER IF EXISTS pj_event_del;";
 
@@ -110,19 +120,34 @@ static int scalar_int(const char *sql, int dflt) {
     return v;
 }
 
-bool ngdb_proj_schema(bool enabled) {
+bool ngdb_proj_schema(int mode) {
     if (!exec_tx(pj_schema_sql, NULL, NULL)) return false;
     bool have_trig = scalar_int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'pj_event_ins'", 0) > 0;
     int ver = scalar_int("SELECT v FROM meta WHERE k = 'proj_version'", 0);
-    if (!enabled) return !have_trig || exec_tx(pj_drop_triggers_sql, NULL, NULL);
-    if (have_trig && ver == PJ_VERSION) {
+    int cur_mode = scalar_int("SELECT v FROM meta WHERE k = 'proj_mode'", have_trig ? NG_PROJ_FULL : NG_PROJ_OFF);
+    if (mode <= NG_PROJ_OFF) return !have_trig || exec_tx(pj_drop_triggers_sql, NULL, NULL);
+    char vsql[160];
+    snprintf(vsql, sizeof vsql,
+             "INSERT OR REPLACE INTO meta (k, v) VALUES ('proj_version', '%d'),('proj_mode', '%d');",
+             PJ_VERSION, mode);
+    if (mode == NG_PROJ_RELAYS) {
+        bool relay_only = have_trig && scalar_int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
+                                                  " AND name = 'pj_event_ins' AND instr(sql, 'NEW.kind = 10002') > 0", 0) > 0;
+        if (relay_only && ver == PJ_VERSION && cur_mode == NG_PROJ_RELAYS) return true;
+        if (have_trig && ver == PJ_VERSION && cur_mode >= NG_PROJ_RELAYS)
+            return exec_tx(pj_drop_triggers_sql, pj_relays_triggers_sql, vsql);
+        return exec_tx("DELETE FROM author_relay WHERE evidence_kind = 1;"
+                       "INSERT INTO projection_outbox (event_id, operation, committed_at)"
+                       " SELECT id, 1, CAST(strftime('%s','now') AS INTEGER) FROM event WHERE kind = 10002 ORDER BY seq;",
+                       pj_drop_triggers_sql, pj_relays_triggers_sql) &&
+               exec_tx(vsql, NULL, NULL);
+    }
+    if (have_trig && ver == PJ_VERSION && cur_mode >= NG_PROJ_FULL) {
         bool filtered = scalar_int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
                                    " AND name = 'pj_event_ins' AND instr(sql, 'instr(') > 0", 0) > 0;
         return filtered || exec_tx(pj_drop_triggers_sql, pj_triggers_sql, NULL);
     }
-    char vsql[96];
-    snprintf(vsql, sizeof vsql, "INSERT OR REPLACE INTO meta (k, v) VALUES ('proj_version', '%d');", PJ_VERSION);
-    if (have_trig && ver == 1) {
+    if (have_trig && ver == 1 && cur_mode >= NG_PROJ_FULL) {
         /* v1 treated unknown direction markers as both. Replay just the
          * relay lists, leaving the other projections and checkpoint intact. */
         return exec_tx("DELETE FROM author_relay WHERE evidence_kind = 1;"
@@ -131,7 +156,8 @@ bool ngdb_proj_schema(bool enabled) {
                        NULL, vsql);
     }
     fprintf(stderr, "storage: (re)building the social projections from the stored events...\n");
-    return exec_tx(pj_rebuild_sql, pj_triggers_sql, vsql);
+    return exec_tx(pj_drop_triggers_sql, pj_rebuild_sql, pj_triggers_sql) &&
+           exec_tx(vsql, NULL, NULL);
 }
 
 /* ------------------------------------------------------------ apply ---- */

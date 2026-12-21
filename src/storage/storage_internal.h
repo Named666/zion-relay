@@ -96,8 +96,8 @@ int ngdb_probe_candidates(int64_t now, int64_t measured_before, int max, int64_t
 bool ngdb_acq_schema(void);
 /* Social projections (storage_project.c): tables always; change-capture
  * triggers only when enabled (rebuilding when they were absent). */
-bool ngdb_proj_schema(bool enabled);
-extern ng_atomic_bool ngdb_proj_on;
+bool ngdb_proj_schema(int mode);
+extern ng_atomic_int ngdb_proj_mode;
 #define PJ_MAX_FOLLOWS 20000            /* p tags taken from one kind-3 (follow_edge) */
 #define PJ_FRESH_MAX   4096             /* outbox rows a projection read checks for pending changes (else: the generic path) */
 int ngdb_project_step(int max, int64_t *applied_seq);

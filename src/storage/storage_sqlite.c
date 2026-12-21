@@ -183,12 +183,16 @@ static bool db_sharded;
 enum { SHARD_WRITE_WAIT_MS = 50, SHARD_COMMIT_WAIT_MS = 1500 };
 void storage_set_shard_mode(bool enabled) { db_sharded = enabled; }
 void storage_set_search(bool on) { db_search = on; }
-ng_atomic_bool ngdb_proj_on;
-void storage_set_projections(bool on) { ng_atomic_store(&ngdb_proj_on, on); }
-bool storage_runtime_projections(bool on) {
-    if (!ngdb_conn || !ngdb_proj_schema(on)) return false;
-    ng_atomic_store(&ngdb_proj_on, on);
+ng_atomic_int ngdb_proj_mode;
+void storage_set_projection_mode(int mode) { ng_atomic_store(&ngdb_proj_mode, mode); }
+void storage_set_projections(bool on) { storage_set_projection_mode(on ? NG_PROJ_FULL : NG_PROJ_OFF); }
+bool storage_runtime_projection_mode(int mode) {
+    if (!ngdb_conn || !ngdb_proj_schema(mode)) return false;
+    ng_atomic_store(&ngdb_proj_mode, mode);
     return true;
+}
+bool storage_runtime_projections(bool on) {
+    return storage_runtime_projection_mode(on ? NG_PROJ_FULL : NG_PROJ_OFF);
 }
 bool ngdb_search_enabled(void) { return db_search; }
 static int db_tag_cap = NG_TAG_CAP_DEFAULT;
@@ -1043,7 +1047,7 @@ static bool storage_init_sqlite3(const char *dsn) {
     if (!exec_or_close("COMMIT;")) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     ngdb_seq_init((int64_t) max_seq());
-    if (!ngdb_proj_schema(ng_atomic_load(&ngdb_proj_on))) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    if (!ngdb_proj_schema(ng_atomic_load(&ngdb_proj_mode))) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
      * conditions are JSON checks); storage_read.c drives tag filters from
      * memidx. tag_index = sqlite: the tag table. */

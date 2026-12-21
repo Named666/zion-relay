@@ -16,6 +16,7 @@
 
 #include "crypto.h"
 #include "storage.h"
+#include "ng_config.h"
 #include "storage_internal.h"
 
 #define ACQ_SCHEMA_VERSION 6      /* 2: relay_source.retry_at; 3: author_mark; 4: author_mark.lo; 5: author_mark.ghi, glo;
@@ -321,7 +322,7 @@ ng_status_t ngdb_source_observe(const char *event_id, int64_t relay_id, int64_t 
     sqlite3_bind_int64(st, 3, now);
     ng_status_t r = step_done(st);
     /* observed-source evidence for the author (projections, Phase C) */
-    if (r == NG_OK && ng_atomic_load(&ngdb_proj_on)) r = ngdb_observed_author(idb, relay_id, now);
+    if (r == NG_OK && ng_atomic_load(&ngdb_proj_mode) > NG_PROJ_OFF) r = ngdb_observed_author(idb, relay_id, now);
     return r;
 }
 

@@ -4,6 +4,8 @@
 #include "ng_config.h"
 #include "storage_internal.h"
 #include "storage_dsht.h"
+#include "storage_index.h"
+#include "event_tags.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,17 +94,52 @@ event_t *ngdb_get_event_by_id(const char *id) {
 static NG_THREAD_LOCAL bool scan_mode;
 static NG_THREAD_LOCAL int scan_limit;
 
-static void render_row(sqlite3_stmt *stmt, send_records_callback_t sender, const char *sub) {
+static void render_event(const event_t *event, send_records_callback_t sender, const char *sub) {
     if (!sender) return;                                  /* COUNT / HLL passes render nothing */
-    event_t event;
-    memset(&event, 0, sizeof event);
-    ngdb_row_event(stmt, &event);
-    if (scan_mode) { sender("", &event); return; }
+    if (scan_mode) { sender("", event); return; }
     json_builder_t *builder = json_builder_scratch(JSON_SCRATCH_QUERY);
     json_builder_append_string(builder, "EVENT");
     json_builder_append_string(builder, sub);
-    json_serialize_event(&event, builder);
-    sender(json_builder_finish(builder), &event);   /* NULL = could not render */
+    json_serialize_event(event, builder);
+    sender(json_builder_finish(builder), event);   /* NULL = could not render */
+}
+
+static void render_row(sqlite3_stmt *stmt, send_records_callback_t sender, const char *sub) {
+    if (!sender) return;
+    event_t event;
+    memset(&event, 0, sizeof event);
+    ngdb_row_event(stmt, &event);
+    render_event(&event, sender, sub);
+}
+
+static bool event_matches_filter(const filter_t *f, const event_t *ev, bool check_ids) {
+    if (f->hide_gift_wraps && (ev->kind == 4 || ev->kind == 1059 || ev->kind == 21059)) return false;
+    if (f->since > 0 && ev->created_at < f->since) return false;
+    if (f->until > 0 && ev->created_at > f->until) return false;
+    if (f->kinds_count > 0) {
+        bool ok = false;
+        for (size_t i = 0; i < f->kinds_count && !ok; i++) if (ev->kind == f->kinds[i]) ok = true;
+        if (!ok) return false;
+    }
+    if (check_ids && f->ids_count > 0) {
+        bool ok = false;
+        for (size_t i = 0; i < f->ids_count && !ok; i++) if (strcasecmp(ev->id, f->ids[i]) == 0) ok = true;
+        if (!ok) return false;
+    }
+    if (f->authors_count > 0) {
+        bool ok = false;
+        for (size_t i = 0; i < f->authors_count && !ok; i++) if (strcasecmp(ev->pubkey, f->authors[i]) == 0) ok = true;
+        if (!ok) return false;
+    }
+    for (size_t t = 0; t < f->tags_count; t++) {
+        const tag_t *tg = &f->tags[t];
+        if (tg->count < 2 || !tg->elements[0]) return false;
+        bool ok = false;
+        for (size_t v = 1; v < tg->count && !ok; v++)
+            if (tg->elements[v] && event_has_tag(ev, tg->elements[0], tg->elements[v])) ok = true;
+        if (!ok) return false;
+    }
+    return true;
 }
 
 static bool stream_rows(sqlite3_stmt *stmt, send_records_callback_t sender, const char *sub, int limit, bool *more) {
@@ -179,42 +216,94 @@ static size_t mem_drive(const filter_t *f) {
     return drive;
 }
 
-typedef struct { uint64_t seq; char id[65]; } mem_grp_t;
+typedef struct { event_t ev; char *buf; } owned_row_t;
+
+static bool own_event_copy(const event_t *src, owned_row_t *dst) {
+    size_t tl = src->tags_json ? src->tags_json_len : 0;
+    size_t cl = src->content ? src->content_len : 0;
+    char *buf = (char *) malloc(tl + cl + 2);
+    if (!buf) return false;
+    dst->ev = *src;
+    dst->buf = buf;
+    if (tl) memcpy(buf, src->tags_json, tl);
+    buf[tl] = '\0';
+    dst->ev.tags_json = buf;
+    dst->ev.tags_json_len = tl;
+    char *cb = buf + tl + 1;
+    if (cl) memcpy(cb, src->content, cl);
+    cb[cl] = '\0';
+    dst->ev.content = cb;
+    dst->ev.content_len = cl;
+    return true;
+}
+
 static int grp_cmp(const void *a, const void *b) {
-    return strcmp(((const mem_grp_t *) a)->id, ((const mem_grp_t *) b)->id);
+    return strcmp(((const owned_row_t *) a)->ev.id, ((const owned_row_t *) b)->ev.id);
+}
+
+static int id_row_cmp(const void *a, const void *b) {
+    const owned_row_t *x = (const owned_row_t *) a, *y = (const owned_row_t *) b;
+    if (x->ev.created_at != y->ev.created_at) return x->ev.created_at > y->ev.created_at ? -1 : 1;
+    return strcmp(x->ev.id, y->ev.id);
+}
+
+/* Fetch one row by seq using cached per-shard (DSHT) or PS_Q_ROW (standalone)
+ * statements, avoiding per-request UNION ALL view compilation and json_each. */
+static int fetch_by_seq(bool sharded, int nshards, int *hint_shard, uint64_t seq, sqlite3_stmt **out_stmt) {
+    *out_stmt = NULL;
+    if (!sharded) {
+        sqlite3_stmt *s = ngdb_ps(PS_Q_ROW);
+        if (!s) return SQLITE_ERROR;
+        sqlite3_bind_int64(s, 1, (sqlite3_int64) seq);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_ROW) { *out_stmt = s; return SQLITE_ROW; }
+        sqlite3_reset(s);
+        return rc;
+    }
+    int start = *hint_shard;
+    for (int k = 0; k < nshards; k++) {
+        int sh = (start + k) % nshards;
+        sqlite3_stmt *s = storage_dsht_read_seq(sh);
+        if (!s) return SQLITE_ERROR;
+        sqlite3_bind_int64(s, 1, (sqlite3_int64) seq);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_ROW) { *hint_shard = sh; *out_stmt = s; return SQLITE_ROW; }
+        sqlite3_reset(s);
+        if (rc != SQLITE_DONE) return rc;
+    }
+    return SQLITE_DONE;
 }
 
 /* One filter driven by memidx. Candidates come newest first (created_at,
  * then seq, DESC; kinds and since/until already applied on the posting),
- * page by page behind a (created_at, seq) cursor so concurrent inserts
- * neither repeat nor skip one. Each is re-read by seq with the whole
- * filter compiled in SQL (sq_set_seq_param): the exact tag JSON match, the
- * other conditions, and the event still existing. SQ_MODE_ROWS streams up
- * to limit rows (NIP-01 ties: equal created_at lowest id first, so rows
- * of one created_at are gathered, sorted by id and re-read to render);
- * SQ_MODE_COUNT counts; SQ_MODE_PUBKEYS feeds hll. */
+ * page by page behind a (created_at, seq) cursor. Each candidate is fetched
+ * by seq through a cached single-shard statement and verified in C (exact
+ * tag JSON match, other conditions, and existence). Rows are rendered on
+ * first read without re-querying SQLite; only equal-created_at ties (or
+ * page-boundary rows) are buffered in memory for NIP-01 id tie-breaking. */
 static ng_status_t mem_filter(const filter_t *f, size_t drive, sq_mode_t mode, int limit,
                               send_records_callback_t sender, const char *sub, bool *more,
                               int *count, uint8_t *hll, int hll_offset) {
-    sq_query_t q = {0};
-    sq_set_seq_param(true);
-    ng_status_t st = sq_build_mode(&q, f, mode == SQ_MODE_ROWS ? SQ_MODE_ROWS : SQ_MODE_PUBKEYS, 1);
-    sq_set_seq_param(false);
-    if (st != NG_OK) { sq_free(&q); return st; }
-    sqlite3_stmt *stmt = prepare_query(&q);
-    if (!stmt) return NG_E_IO;
+    for (size_t t = 0; t < f->tags_count; t++) {
+        const tag_t *tg = &f->tags[t];
+        if (tg->count < 2 || !sq_tag_name_indexable(tg->elements[0])) return NG_E_INVALID;
+    }
+    bool sharded = storage_dsht_sharded();
+    int nshards = sharded ? storage_dsht_shard_count() : 1;
+    if (nshards < 1) return NG_E_IO;
+    int hint_shard = 0;
 
     const tag_t *tg = &f->tags[drive];
     const char letter = tg->elements[0][0];
     size_t window = mode == SQ_MODE_ROWS ? (size_t) limit * 2 + 16 : 4096;
     memidx_cand_t *c = NULL;
-    mem_grp_t *g = NULL;
+    owned_row_t *g = NULL;
     size_t gn = 0, gcap = 0;
     uint32_t gca = 0, cur_ca = 0;
     uint64_t cur_seq = 0;
     bool have_cur = false, done = false;
     int sent = 0, n_match = 0;
-    st = NG_OK;
+    ng_status_t st = NG_OK;
     while (!done && st == NG_OK) {
         memidx_cand_t *nc = (memidx_cand_t *) ng_realloc_array(c, window, sizeof(*c));
         if (!nc) { st = NG_E_NOMEM; break; }
@@ -233,38 +322,49 @@ static ng_status_t mem_filter(const filter_t *f, size_t drive, sq_mode_t mode, i
                 /* flush the previous created_at group, lowest id first */
                 if (gn > 1) qsort(g, gn, sizeof(*g), grp_cmp);
                 for (size_t z = 0; z < gn; z++) {
-                    if (sent >= limit) { *more = true; done = true; break; }
-                    sqlite3_bind_int64(stmt, 1, (sqlite3_int64) g[z].seq);
-                    if (sqlite3_step(stmt) == SQLITE_ROW) { render_row(stmt, sender, sub); sent++; }
-                    sqlite3_reset(stmt);
+                    if (!done) {
+                        if (sent >= limit) { *more = true; done = true; }
+                        else { render_event(&g[z].ev, sender, sub); sent++; }
+                    }
+                    free(g[z].buf);
                 }
                 gn = 0;
                 if (done) break;
             }
-            sqlite3_bind_int64(stmt, 1, (sqlite3_int64) c[i].seq);
-            int rc = sqlite3_step(stmt);
+            sqlite3_stmt *rstmt = NULL;
+            int rc = fetch_by_seq(sharded, nshards, &hint_shard, c[i].seq, &rstmt);
             if (rc == SQLITE_ROW) {
-                if (mode == SQ_MODE_ROWS) {
-                    if (gn == gcap) {
-                        size_t ncap = ng_grow_cap(gcap, gn + 1, 8);
-                        mem_grp_t *ng = (mem_grp_t *) ng_realloc_array(g, ncap, sizeof(*g));
-                        if (!ng) { st = NG_E_NOMEM; sqlite3_reset(stmt); break; }
-                        g = ng; gcap = ncap;
+                event_t ev;
+                memset(&ev, 0, sizeof ev);
+                ngdb_row_event(rstmt, &ev);
+                if (event_matches_filter(f, &ev, false)) {
+                    if (mode == SQ_MODE_ROWS) {
+                        bool solo = gn == 0 && i + 1 < got && c[i + 1].ca != c[i].ca;
+                        if (solo) {
+                            if (sent >= limit) { *more = true; done = true; }
+                            else { render_event(&ev, sender, sub); sent++; }
+                        } else {
+                            if (gn == gcap) {
+                                size_t ncap = ng_grow_cap(gcap, gn + 1, 8);
+                                owned_row_t *ng = (owned_row_t *) ng_realloc_array(g, ncap, sizeof(*g));
+                                if (!ng) { st = NG_E_NOMEM; sqlite3_reset(rstmt); break; }
+                                g = ng; gcap = ncap;
+                            }
+                            if (!own_event_copy(&ev, &g[gn])) { st = NG_E_NOMEM; sqlite3_reset(rstmt); break; }
+                            gn++;
+                            gca = c[i].ca;
+                        }
+                    } else {
+                        n_match++;
+                        const uint8_t *pk = (const uint8_t *) sqlite3_column_blob(rstmt, 1);
+                        if (hll && pk && sqlite3_column_bytes(rstmt, 1) == 32) hll_add(hll, hll_offset, pk);
                     }
-                    g[gn].seq = c[i].seq;
-                    hex_column(stmt, 0, g[gn].id, sizeof(g[gn].id));
-                    gn++;
-                    gca = c[i].ca;
-                } else {
-                    n_match++;
-                    const uint8_t *pk = (const uint8_t *) sqlite3_column_blob(stmt, 1);
-                    if (hll && pk && sqlite3_column_bytes(stmt, 1) == 32) hll_add(hll, hll_offset, pk);
                 }
+                sqlite3_reset(rstmt);
             } else if (rc != SQLITE_DONE) {
                 fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
                 st = NG_E_IO;
             }
-            sqlite3_reset(stmt);
         }
         if (done || st != NG_OK || got < window) break;
         cur_ca = c[got - 1].ca; cur_seq = c[got - 1].seq; have_cur = true;
@@ -273,16 +373,113 @@ static ng_status_t mem_filter(const filter_t *f, size_t drive, sq_mode_t mode, i
     if (st == NG_OK && mode == SQ_MODE_ROWS && !done && gn) {
         if (gn > 1) qsort(g, gn, sizeof(*g), grp_cmp);
         for (size_t z = 0; z < gn; z++) {
-            if (sent >= limit) { *more = true; break; }
-            sqlite3_bind_int64(stmt, 1, (sqlite3_int64) g[z].seq);
-            if (sqlite3_step(stmt) == SQLITE_ROW) { render_row(stmt, sender, sub); sent++; }
-            sqlite3_reset(stmt);
+            if (!done) {
+                if (sent >= limit) { *more = true; done = true; }
+                else { render_event(&g[z].ev, sender, sub); sent++; }
+            }
+            free(g[z].buf);
         }
+        gn = 0;
     }
+    for (size_t z = 0; z < gn; z++) free(g[z].buf);
     free(c);
     free(g);
-    sqlite3_finalize(stmt);
     if (count) *count = n_match;
+    return st;
+}
+
+/* DSHT ids fast path: resolve requested event ids -> owning shard via
+ * storage/index.sqlite in a single read transaction and probe only that
+ * shard's cached WHERE id = ?1 statement. Any id not yet present in
+ * index.sqlite (100 ms poll lag) falls back to probing all resident shards
+ * so read-after-write consistency is 100% preserved. */
+static ng_status_t ids_dsht_filter(const filter_t *f, bool do_count, int limit,
+                                   send_records_callback_t sender, const char *sub,
+                                   bool *more, int *count) {
+    int nshards = storage_dsht_shard_count();
+    if (nshards < 1) return NG_E_IO;
+    size_t n = f->ids_count;
+    int fixed_shard = -1;
+    if (f->authors_count == 1) {
+        fixed_shard = storage_dsht_author_shard(f->authors[0]);
+        if (fixed_shard < 0) return NG_OK;              /* invalid author hex -> 0 matches */
+    }
+
+    uint8_t s_authors[64][32], s_seen[64][32];
+    bool s_found[64];
+    uint8_t (*authors)[32] = n <= 64 ? s_authors : (uint8_t (*)[32]) malloc(n * 32);
+    uint8_t (*seen)[32] = n <= 64 ? s_seen : (uint8_t (*)[32]) malloc(n * 32);
+    bool *found = n <= 64 ? s_found : (bool *) malloc(n * sizeof(bool));
+    owned_row_t *rows = do_count ? NULL : (owned_row_t *) malloc(n * sizeof(*rows));
+    if (!authors || !seen || !found || (!do_count && !rows)) {
+        if (authors != s_authors) free(authors);
+        if (seen != s_seen) free(seen);
+        if (found != s_found) free(found);
+        free(rows);
+        return NG_E_NOMEM;
+    }
+
+    if (fixed_shard < 0)
+        storage_index_authors_batch((const char *const *) f->ids, n, authors, found);
+    else
+        memset(found, 0, n * sizeof(bool));
+
+    size_t n_seen = 0, n_rows = 0;
+    int matched = 0;
+    ng_status_t st = NG_OK;
+    for (size_t i = 0; i < n && st == NG_OK; i++) {
+        uint8_t idb[32];
+        if (!f->ids[i] || strlen(f->ids[i]) != 64 || !hex_decode(f->ids[i], 32, idb)) continue;
+        bool dup = false;
+        for (size_t j = 0; j < n_seen; j++)
+            if (memcmp(seen[j], idb, 32) == 0) { dup = true; break; }
+        if (dup) continue;
+        memcpy(seen[n_seen++], idb, 32);
+
+        int target = fixed_shard >= 0 ? fixed_shard : (found[i] ? storage_dsht_pubkey_shard(authors[i]) : -1);
+        int sh_lo = target >= 0 ? target : 0;
+        int sh_hi = target >= 0 ? target + 1 : nshards;
+        for (int sh = sh_lo; sh < sh_hi; sh++) {
+            sqlite3_stmt *s = storage_dsht_read_id(sh);
+            if (!s) { st = NG_E_IO; break; }
+            sqlite3_bind_blob(s, 1, idb, 32, SQLITE_STATIC);
+            int rc = sqlite3_step(s);
+            if (rc == SQLITE_ROW) {
+                event_t ev;
+                memset(&ev, 0, sizeof ev);
+                ngdb_row_event(s, &ev);
+                if (event_matches_filter(f, &ev, false)) {
+                    if (do_count) matched++;
+                    else if (!own_event_copy(&ev, &rows[n_rows])) st = NG_E_NOMEM;
+                    else n_rows++;
+                }
+                sqlite3_reset(s);
+                break;
+            }
+            sqlite3_reset(s);
+            if (rc != SQLITE_DONE) {
+                fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+                st = NG_E_IO;
+                break;
+            }
+        }
+    }
+
+    if (st == NG_OK && !do_count && n_rows > 0) {
+        if (n_rows > 1) qsort(rows, n_rows, sizeof(*rows), id_row_cmp);
+        for (size_t i = 0; i < n_rows; i++) {
+            if ((int) i >= limit) { *more = true; break; }
+            render_event(&rows[i].ev, sender, sub);
+        }
+    }
+    if (rows) {
+        for (size_t i = 0; i < n_rows; i++) free(rows[i].buf);
+        free(rows);
+    }
+    if (authors != s_authors) free(authors);
+    if (seen != s_seen) free(seen);
+    if (found != s_found) free(found);
+    if (count) *count += matched;
     return st;
 }
 
@@ -632,7 +829,7 @@ static bool tag_overflow_present(void) {
  * Expired (NIP-40) and deleted events count exactly as on the generic
  * path: until their row is gone. */
 static bool followers_target(const filter_t *f, uint8_t pk[32]) {
-    if (!ng_atomic_load(&ngdb_proj_on) || f->ids_count || f->authors_count || f->search || f->since > 0 || f->until > 0 ||
+    if (ng_atomic_load(&ngdb_proj_mode) < NG_PROJ_FULL || f->ids_count || f->authors_count || f->search || f->since > 0 || f->until > 0 ||
         f->kinds_count != 1 || f->kinds[0] != 3 || f->tags_count != 1) return false;
     const tag_t *t = &f->tags[0];
     if (t->count != 2 || !t->elements[0] || strcmp(t->elements[0], "p") != 0 || !t->elements[1] ||
@@ -769,6 +966,12 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
             }
         }
         bool sharded = storage_dsht_sharded();
+        if (sharded && filter->ids_count > 0 && !filter->search && !filter->tags_count) {
+            ng_status_t is = ids_dsht_filter(filter, do_count, limit, sender, sub, &more, &total_count);
+            if (topk) sqlite3_exec(ngdb_conn, "RELEASE ng_topk", NULL, NULL, NULL);
+            if (is != NG_OK) return is;
+            continue;
+        }
         char shard_tbl[24];
         const char *direct_tbl = (sharded && filter->authors_count == 1 && !filter->ids_count && !filter->tags_count)
                                ? storage_dsht_author_table(filter->authors[0], shard_tbl) : NULL;

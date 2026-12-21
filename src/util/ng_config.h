@@ -286,11 +286,22 @@ static inline const ng_config_t *ng_cfg(void) {
 static inline const ng_limits_t *ng_lim(void) { return &ng_cfg()->limits; }
 static inline const ng_relay_info_t *ng_info(void) { return &ng_cfg()->info; }
 
+typedef enum {
+    NG_PROJ_OFF = 0,
+    NG_PROJ_RELAYS = 1, /* NIP-65 kind-10002 author_relay only */
+    NG_PROJ_FULL = 2,   /* full social projections (follow_edge, event_ref, author_relay) */
+} ng_proj_mode_t;
+
+static inline ng_proj_mode_t ng_config_projection_mode(const ng_config_t *c) {
+    if (c->projections) return NG_PROJ_FULL;
+    if (c->wot.enabled && (c->acquire.enabled || ng_dsht_enabled(&c->acquire.dsht))) return NG_PROJ_FULL;
+    if (c->acquire.enabled && c->acquire.interest[0]) return NG_PROJ_FULL;
+    if (c->acquire.enabled && c->acquire.relays[0]) return NG_PROJ_RELAYS;
+    return NG_PROJ_OFF;
+}
+
 static inline bool ng_config_needs_projections(const ng_config_t *c) {
-    if (c->projections) return true;
-    if (c->wot.enabled && (c->acquire.enabled || ng_dsht_enabled(&c->acquire.dsht))) return true;
-    if (c->acquire.enabled && (c->acquire.relays[0] || c->acquire.interest[0])) return true;
-    return false;
+    return ng_config_projection_mode(c) != NG_PROJ_OFF;
 }
 
 /* Copy *cfg, apply the cross-key rules (default_limit <= max_limit,

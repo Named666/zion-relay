@@ -172,6 +172,45 @@ check("a missing id whose author is indexed is asked of the author's NIP-65 writ
 time.sleep(1.5)
 check("...and not of the unrelated upstream",
       not asked(other, note["id"]), other.reqs()[before_other:])
+# Read-after-write consistency for DSHT ids queries (0 ms after OK, before the 100 ms index poll),
+# plus post-index ids routing (mixed present/missing/duplicate/limit), and #e/#p created_at tie ordering.
+raw_ev = L.ev("read-after-write immediate")
+ok_raw = w.publish(raw_ev)
+def req_ids(sub, filt):
+    evs, _ = w.req(sub, filt)
+    return [e["id"] for e in evs]
+raw_got = req_ids("raw_id", {"ids": [raw_ev["id"]]})
+check("DSHT ids REQ immediately after OK returns the event before index poll (read-after-write)",
+      ok_raw and ok_raw[2] and raw_got == [raw_ev["id"]], raw_got)
+
+# Post-index ids query: duplicate ids, missing id, limit, and NIP-01 ordering
+check("raw_ev indexed", until(lambda: (raw_ev["id"], L.pk) in index_rows(rroot), 8))
+mix_ids = [lev["id"], extra[0]["id"], lev["id"], ghost["id"], raw_ev["id"]]
+mix_got = req_ids("mix_ids", {"ids": mix_ids})
+want_mix = sorted([lev, extra[0], raw_ev], key=lambda e: (-e["created_at"], e["id"]))
+check("DSHT ids REQ deduplicates, drops misses, and preserves NIP-01 order",
+      mix_got == [e["id"] for e in want_mix], (mix_got, [e["id"] for e in want_mix]))
+lim_got = req_ids("lim_ids", {"ids": mix_ids, "limit": 2})
+check("DSHT ids REQ respects limit", lim_got == [e["id"] for e in want_mix[:2]], lim_got)
+
+# #e tag query with created_at tie-breaking (lowest id first) and limit
+tie_ts = int(time.time()) + 10
+target_e = "aa" * 32
+tie_evs = [L.ev(f"tie {i}", tags=[["e", target_e]], ca=tie_ts) for i in range(4)]
+for e in tie_evs:
+    w.publish(e)
+tie_got = req_ids("tie_e", {"#e": [target_e], "limit": 3})
+want_tie = sorted(tie_evs, key=lambda e: (-e["created_at"], e["id"]))[:3]
+check("DSHT #e mem_filter breaks created_at ties by lowest id first and respects limit",
+      tie_got == [e["id"] for e in want_tie], (tie_got, [e["id"] for e in want_tie]))
+
+# Projection decoupling: acquire without wot/interest/projections uses NG_PROJ_RELAYS (kind 10002 only);
+# kind-1 replies with "e" tags do not populate projection_outbox.
+outbox_rows = sum(q(Path(p), "SELECT count(*) FROM projection_outbox")[0][0]
+                  for p in Path(rroot).glob("*.sqlite") if p.name != "index.sqlite")
+# Only kind-10002 (lst) could ever have entered projection_outbox, not the kind-1 notes/replies.
+check("NG_PROJ_RELAYS keeps projection_outbox free of kind-1 reply churn",
+      outbox_rows <= 2, outbox_rows)
 w.close()
 
 for n in nodes:

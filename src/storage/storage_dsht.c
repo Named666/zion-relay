@@ -47,7 +47,7 @@ static NG_THREAD_LOCAL int installed, attached, delete_count;
 static NG_THREAD_LOCAL layout_t local;
 static NG_THREAD_LOCAL int64_t tx_shard_max[PARTS];
 static NG_THREAD_LOCAL bool tx_shard_dirty;
-static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS], *repl_sels[PARTS], *addr_del_sels[PARTS], *del_ids[PARTS], *fts_feed_stmt;
+static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS], *repl_sels[PARTS], *addr_del_sels[PARTS], *del_ids[PARTS], *read_seqs[PARTS], *read_ids[PARTS], *fts_feed_stmt;
 static bool shard_name(const char *name);
 
 static const char shard_sql[] =
@@ -62,19 +62,19 @@ static const char shard_sql[] =
     " seq INTEGER PRIMARY KEY,event_id BLOB NOT NULL CHECK (length(event_id) = 32),"
     " operation INTEGER NOT NULL,committed_at INTEGER NOT NULL);";
 
-/* This journal holds ordering and public deletion evidence. Its tickets
- * and the owner row change together in the same SQLite transaction. */
+/* Deletion tombstones and public deletion evidence. Live events live in
+ * main.event (keyed by seq) without duplicating every insert here. */
 static const char journal_sql[] =
     "CREATE TABLE IF NOT EXISTS dsht_change("
     " ticket INTEGER PRIMARY KEY, id BLOB UNIQUE NOT NULL,"
     " author BLOB NOT NULL, removed INTEGER NOT NULL DEFAULT 0);"
-    "CREATE TRIGGER IF NOT EXISTS range_insert AFTER INSERT ON main.event BEGIN"
-    " INSERT OR REPLACE INTO dsht_change(ticket,id,author) VALUES(NEW.seq,NEW.id,NEW.pubkey); END;"
-    "CREATE TRIGGER IF NOT EXISTS range_delete AFTER DELETE ON main.event BEGIN"
-    " UPDATE dsht_change SET removed=CASE"
+    "DROP TRIGGER IF EXISTS range_insert;"
+    "DROP TRIGGER IF EXISTS range_delete;"
+    "CREATE TRIGGER range_delete AFTER DELETE ON main.event BEGIN"
+    " INSERT OR REPLACE INTO dsht_change(ticket,id,author,removed) VALUES(OLD.seq,OLD.id,OLD.pubkey,CASE"
     " WHEN OLD.kind IN (0,1,3,7,10002,30023) AND NOT EXISTS"
     " (SELECT 1 FROM json_each(OLD.tags) WHERE json_extract(value,'$[0]') IN ('-','h'))"
-    " THEN 2 ELSE 1 END WHERE id=OLD.id; END;";
+    " THEN 2 ELSE 1 END); END;";
 
 static bool run(sqlite3 *db, const char *sql) {
     if (sql && sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK) return true;
@@ -298,6 +298,8 @@ static bool detach_view(sqlite3 *db) {
         sqlite3_finalize(repl_sels[i]); repl_sels[i] = NULL;
         sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
         sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
+        sqlite3_finalize(read_seqs[i]); read_seqs[i] = NULL;
+        sqlite3_finalize(read_ids[i]); read_ids[i] = NULL;
     }
     sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     sqlite3_stmt *st = NULL;
@@ -384,6 +386,8 @@ void storage_dsht_thread_close(void) {
         sqlite3_finalize(repl_sels[i]); repl_sels[i] = NULL;
         sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
         sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
+        sqlite3_finalize(read_seqs[i]); read_seqs[i] = NULL;
+        sqlite3_finalize(read_ids[i]); read_ids[i] = NULL;
     }
     sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     connection = NULL;
@@ -581,11 +585,9 @@ static bool rebalance(const char *dir, const char *handoff, const layout_t *next
         "CREATE TEMP TABLE move AS SELECT *,0 AS owner FROM main.event WHERE 0;"
         "CREATE TEMP TABLE move_change AS SELECT *,0 AS owner FROM main.dsht_change WHERE 0");
     if (ok && first_view) {
-        /* Preserve suppression evidence from the old journal. Assign
-         * active rows their original seq so rebalancing preserves REQ order. */
+        /* Preserve suppression evidence from the old journal (tombstones only). */
         ok = run(db, "CREATE TEMP TABLE old_removed AS SELECT id,author,removed FROM main.dsht_change WHERE removed<>0;"
             "DELETE FROM main.dsht_change; DELETE FROM meta WHERE k='dsht_store';"
-            "INSERT INTO main.dsht_change(ticket,id,author) SELECT seq,id,pubkey FROM main.event;"
             "INSERT INTO main.dsht_change(ticket,id,author,removed)"
             " SELECT (SELECT coalesce(max(seq),0) FROM main.event)+rowid,id,author,removed FROM old_removed");
     }
@@ -606,9 +608,10 @@ static bool rebalance(const char *dir, const char *handoff, const layout_t *next
         ok = run_alloc(db, sqlite3_mprintf(
             "INSERT INTO move SELECT *,ng_dsht_owner(pubkey) FROM %s.event WHERE ng_dsht_owner(pubkey)<>%d;"
             "DELETE FROM %s.event WHERE ng_dsht_owner(pubkey)<>%d;"
-            "INSERT INTO move_change SELECT *,ng_dsht_owner(author) FROM %s.dsht_change WHERE ng_dsht_owner(author)<>%d;"
+            "DELETE FROM %s.dsht_change WHERE id IN (SELECT id FROM move);"
+            "INSERT INTO move_change SELECT *,ng_dsht_owner(author) FROM %s.dsht_change WHERE removed<>0 AND ng_dsht_owner(author)<>%d;"
             "DELETE FROM %s.dsht_change WHERE ng_dsht_owner(author)<>%d",
-            name, keep, name, keep, name, keep, name, keep));
+            name, keep, name, keep, name, name, keep, name, keep));
     }
     for (int i = 0; ok && i < next->n; i++) {
         char a[16];
@@ -819,6 +822,45 @@ const char *storage_dsht_author_table(const char *author_hex, char buf[24]) {
     return buf;
 }
 
+int storage_dsht_pubkey_shard(const uint8_t pk[32]) {
+    if (!local.n || !pk) return -1;
+    return owner_of(&local, pk);
+}
+
+int storage_dsht_author_shard(const char *author_hex) {
+    uint8_t key[32];
+    if (!local.n || !author_hex || !hex_decode(author_hex, 32, key)) return -1;
+    return owner_of(&local, key);
+}
+
+sqlite3_stmt *storage_dsht_read_seq(int i) {
+    if (i < 0 || i >= local.n) return NULL;
+    sqlite3_stmt **st = &read_seqs[i];
+    if (!*st) {
+        char alias[16];
+        char *sql = sqlite3_mprintf("SELECT " NGDB_EVENT_COLUMNS " FROM %s.event WHERE seq=?1", schema(i, alias));
+        bool ok = sql && sqlite3_prepare_v3(ngdb_conn, sql, -1, SQLITE_PREPARE_PERSISTENT, st, NULL) == SQLITE_OK;
+        sqlite3_free(sql);
+        if (!ok) { *st = NULL; return NULL; }
+    }
+    sqlite3_clear_bindings(*st);
+    return *st;
+}
+
+sqlite3_stmt *storage_dsht_read_id(int i) {
+    if (i < 0 || i >= local.n) return NULL;
+    sqlite3_stmt **st = &read_ids[i];
+    if (!*st) {
+        char alias[16];
+        char *sql = sqlite3_mprintf("SELECT " NGDB_EVENT_COLUMNS " FROM %s.event WHERE id=?1", schema(i, alias));
+        bool ok = sql && sqlite3_prepare_v3(ngdb_conn, sql, -1, SQLITE_PREPARE_PERSISTENT, st, NULL) == SQLITE_OK;
+        sqlite3_free(sql);
+        if (!ok) { *st = NULL; return NULL; }
+    }
+    sqlite3_clear_bindings(*st);
+    return *st;
+}
+
 void storage_dsht_checkpoint(bool idle) {
     if (!ngdb_conn || !local.n) return;
     int mode = idle ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE;
@@ -881,9 +923,11 @@ int storage_dsht_scan(int peer, int64_t after, int max, storage_seq_cb cb, void 
     for (int i = 0; i < local.n; i++) {
         if (!replica(peer, i)) continue;
         char alias[16];
+        const char *s = schema(i, alias);
         sqlite3_str_appendf(query,
-            "%sSELECT ticket,id,removed,%d FROM %s.dsht_change WHERE ticket>?1 AND ticket<=?2",
-            branches++ ? " UNION ALL " : "", i, schema(i, alias));
+            "%sSELECT seq AS ticket,id,0 AS removed,%d FROM %s.event WHERE seq>?1 AND seq<=?2"
+            " UNION ALL SELECT ticket,id,removed,%d FROM %s.dsht_change WHERE removed<>0 AND ticket>?1 AND ticket<=?2",
+            branches++ ? " UNION ALL " : "", i, s, i, s);
     }
     if (branches) sqlite3_str_appendall(query, " ORDER BY ticket LIMIT ?3");
     char *sql = sqlite3_str_finish(query);

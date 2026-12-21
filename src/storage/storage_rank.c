@@ -35,6 +35,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "ng_config.h"
 #include "storage_internal.h"
 
 #define RANK_K          1000
@@ -77,7 +78,7 @@ static rank_view_t views[] = {
 #define NVIEWS ((int) (sizeof(views) / sizeof(views[0])))
 
 int ngdb_rank_policy(const char *name) {
-    if (!ng_atomic_load(&ngdb_proj_on) || !name) return -1;
+    if (ng_atomic_load(&ngdb_proj_mode) < NG_PROJ_FULL || !name) return -1;
     for (int i = 0; i < NVIEWS; i++)
         if (strcmp(views[i].name, name) == 0) return i;
     return -1;

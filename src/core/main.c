@@ -99,11 +99,11 @@ static bool apply_startup(void) {
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
     storage_set_max_mb(cfg.db_max_mb);
     storage_set_search(cfg.limits.search != 0);
-    bool project = ng_config_needs_projections(&cfg);
-    storage_set_projections(project);
+    ng_proj_mode_t proj_mode = ng_config_projection_mode(&cfg);
+    storage_set_projection_mode((int) proj_mode);
     qcache_configure((size_t) cfg.limits.query_cache_mb << 20, cfg.limits.query_cache_ttl);
     storage_set_change_gen(cfg.limits.query_cache_mb > 0);
-    projector_configure(project);
+    projector_configure(proj_mode != NG_PROJ_OFF);
     if (!storage_set_tag_index(cfg.limits.tag_index_letters, cfg.limits.tag_index_max_per_event)) {
         fprintf(stderr, "invalid tag_index_letters '%s': letters a-z / A-Z (commas and spaces ignored) or *\n",
                 cfg.limits.tag_index_letters);

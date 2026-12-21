@@ -245,8 +245,8 @@ void storage_index_stop(void) {
     free(srcs); srcs = NULL; n_srcs = cap_srcs = 0;
 }
 
-bool storage_index_author(const char *id_hex, char author_hex[65]) {
-    if (!index_path[0] || !is_hex64(id_hex)) return false;
+static bool ensure_reader(void) {
+    if (!index_path[0]) return false;
     if (!rdb) {
         if (sqlite3_open_v2(index_path, &rdb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
             sqlite3_close_v2(rdb); rdb = NULL;
@@ -254,8 +254,15 @@ bool storage_index_author(const char *id_hex, char author_hex[65]) {
         }
         sqlite3_busy_timeout(rdb, 1000);
     }
-    if (!r_sel && sqlite3_prepare_v2(rdb, "SELECT a.author_id FROM event_author e JOIN author a ON a.id = e.author_row WHERE e.event_id = ?1", -1, &r_sel, NULL) != SQLITE_OK)
+    if (!r_sel && sqlite3_prepare_v3(rdb,
+            "SELECT a.author_id FROM event_author e JOIN author a ON a.id = e.author_row WHERE e.event_id = ?1",
+            -1, SQLITE_PREPARE_PERSISTENT, &r_sel, NULL) != SQLITE_OK)
         return false;
+    return true;
+}
+
+bool storage_index_author(const char *id_hex, char author_hex[65]) {
+    if (!is_hex64(id_hex) || !ensure_reader()) return false;
     uint8_t id[32];
     if (!hex_decode(id_hex, 32, id)) return false;
     sqlite3_bind_blob(r_sel, 1, id, 32, SQLITE_STATIC);
@@ -266,4 +273,22 @@ bool storage_index_author(const char *id_hex, char author_hex[65]) {
     }
     sqlite3_reset(r_sel);
     return found;
+}
+
+void storage_index_authors_batch(const char *const *ids, size_t n, uint8_t (*authors)[32], bool *found) {
+    if (!n || !found) return;
+    memset(found, 0, n * sizeof(*found));
+    if (!ids || !authors || !ensure_reader()) return;
+    bool in_tx = sqlite3_exec(rdb, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t id[32];
+        if (!is_hex64(ids[i]) || !hex_decode(ids[i], 32, id)) continue;
+        sqlite3_bind_blob(r_sel, 1, id, 32, SQLITE_STATIC);
+        if (sqlite3_step(r_sel) == SQLITE_ROW && sqlite3_column_bytes(r_sel, 0) == 32) {
+            memcpy(authors[i], sqlite3_column_blob(r_sel, 0), 32);
+            found[i] = true;
+        }
+        sqlite3_reset(r_sel);
+    }
+    if (in_tx) sqlite3_exec(rdb, "COMMIT", NULL, NULL, NULL);
 }

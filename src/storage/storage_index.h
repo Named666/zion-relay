@@ -17,6 +17,8 @@
 #define STORAGE_INDEX_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 /* After storage init (main thread). Failure only disables the index. */
 void storage_index_start(void);
@@ -26,5 +28,7 @@ void storage_index_stop(void);
 void storage_index_note(const char *id_hex, const char *pubkey_hex);
 /* Read-only lookup (its own reader connection per thread). */
 bool storage_index_author(const char *id_hex, char author_hex[65]);
+/* Batch lookup of n 64-hex event ids in a single read transaction. */
+void storage_index_authors_batch(const char *const *ids, size_t n, uint8_t (*authors)[32], bool *found);
 
 #endif

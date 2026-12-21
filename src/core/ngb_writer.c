@@ -258,7 +258,11 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
             continue;
         }
         (void) storage_put_busy_take();
-        bool need_sp = storage_dsht_sharded() && batch[i]->bc->ev.kind != 1;
+        const event_t *ev = &batch[i]->bc->ev;
+        int ek = ev->kind;
+        bool single_ins = (ek == 1 || ek == 2 || (ek >= 4 && ek <= 44 && ek != 5) || (ek >= 1000 && ek < 10000)) &&
+                          (!ev->tags_json || !strstr(ev->tags_json, "\"expiration\""));
+        bool need_sp = storage_dsht_sharded() && !single_ins;
         bool has_sp = need_sp && storage_savepoint_begin();
         results[i] = relay_core_commit_event(batch[i]->conn, &batch[i]->bc->ev);
         bool busy = storage_put_busy_take();

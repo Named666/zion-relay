@@ -470,9 +470,11 @@ void storage_set_shard_mode(bool enabled);
 /* Social projections on (change-capture triggers, rebuild when switched
  * on). Startup only, before init(). */
 void storage_set_projections(bool on);
+void storage_set_projection_mode(int mode);
 /* On an open read-write thread connection, install/remove projection
  * triggers and rebuild their state for a live acquisition enable. */
 bool storage_runtime_projections(bool on);
+bool storage_runtime_projection_mode(int mode);
 /* Change generations for the response cache (storage_sqlite.c): startup,
  * before the writer opens. storage_change_gen: the generation of the given
  * kinds (n = 0: of everything); equal values before two queries mean no
