@@ -34,7 +34,7 @@ def publish(i):
 def correct(i):
     storage = root / f"relay-{i}/storage"
     owners = [(i - step) % N for step in range(R + 1)]
-    if {p.stem for p in storage.glob("*.sqlite")} != {ids[o] for o in owners}:
+    if {p.stem for p in storage.glob("[0-9a-f]" * 64 + ".sqlite")} != {ids[o] for o in owners}:
         return False
     for o in owners:
         path = storage / f"{ids[o]}.sqlite"

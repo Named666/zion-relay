@@ -30,6 +30,7 @@
 #include "ring.h"
 #include "storage.h"
 #include "storage_dsht.h"
+#include "storage_index.h"
 #include "ws_proto.h"
 #include "negentropy.h"
 #include "json_util.h"
@@ -986,27 +987,79 @@ static void plan_fetch(char (*ids)[65], int ni, char (*aut)[65], int na) {
     bool planned = false;
     ring_plan_t P = { 0 };
     storage_context_t *st = relay_core_storage();
-    if (na && st && st->interest) {
-        char roots[F_PER_REQ * 65];
-        for (int i = 0; i < na; i++) {
-            memcpy(roots + i * 65, aut[i], 64);
-            roots[i * 65 + 64] = i == na - 1 ? '\0' : ',';
+    /* Missing ids whose author the directory index knows are routed like
+     * that author (signed NIP-65 write relays and nearest Chord node);
+     * unknown ids keep the broadcast to every open session. */
+    char id_author[F_PER_REQ][65];
+    bool id_known[F_PER_REQ] = { false }, id_placed[F_PER_REQ] = { false };
+    char roots_pk[2 * F_PER_REQ][65];
+    int nr = 0, nk = 0;
+    for (int i = 0; i < na; i++) memcpy(roots_pk[nr++], aut[i], 65);
+    for (int i = 0; i < ni; i++) {
+        id_known[i] = storage_index_author(ids[i], id_author[i]);
+        if (!id_known[i]) continue;
+        nk++;
+        int k = 0;
+        while (k < nr && strcasecmp(roots_pk[k], id_author[i])) k++;
+        if (k == nr) memcpy(roots_pk[nr++], id_author[i], 65);
+    }
+    if (nr && st && st->interest) {
+        char roots[2 * F_PER_REQ * 65];
+        for (int i = 0; i < nr; i++) {
+            memcpy(roots + i * 65, roots_pk[i], 64);
+            roots[i * 65 + 64] = i == nr - 1 ? '\0' : ',';
         }
         if (!r_db) r_db = !st->thread_open || st->thread_open(true);
         if (r_db) {
             bool ring = ring_plan_build(st, &P, relays, live, n, false);
-            planned = st->interest(roots, false, na, relays, n, configured,
+            planned = st->interest(roots, false, nr, relays, n, configured,
                                    ring ? ring_place : NULL, &P, lists, counts) == NG_OK;
         }
     }
+    if (planned && nk) {
+        for (int i = 0; i < ni; i++) {
+            if (!id_known[i]) continue;
+            for (int j = 0; j < n && !id_placed[i]; j++)
+                for (int k = 0; k < counts[j] && !id_placed[i]; k++)
+                    if (lists[j] && !strncasecmp(lists[j] + 67 * k + 1, id_author[i], 64)) id_placed[i] = true;
+        }
+    }
+    int full[NG_ACQ_MAX_RELAYS];                  /* list lengths before id-only authors are dropped */
+    for (int j = 0; j < n; j++) full[j] = counts[j];
     for (int j = 0; j < n; j++) {
         sess_t *s = sessions[j];
         int count = planned ? counts[j] : na;
+        if (!na && planned) {
+            /* author roots added only for ids: authors are not requested */
+            count = 0;
+        } else if (planned && na) {
+            /* drop authors that were only id authors */
+            int w = 0;
+            for (int k = 0; k < count; k++) {
+                bool want = false;
+                for (int a = 0; a < na && !want; a++)
+                    if (!strncasecmp(lists[j] + 67 * k + 1, aut[a], 64)) want = true;
+                if (want) {
+                    if (w != k) memmove(lists[j] + 67 * w, lists[j] + 67 * k, 67);
+                    w++;
+                }
+            }
+            count = w;
+            counts[j] = w;
+        }
         if (!ni && !count) continue;
         if (!s->f_wait) s->f_wait = (fetch_queue_t *) calloc(1, sizeof *s->f_wait);
         fetch_queue_t *q = s->f_wait;
         if (!q) continue;
-        for (int i = 0; i < ni && q->ni < F_MAX_PENDING; i++) memcpy(q->ids[q->ni++], ids[i], 65);
+        for (int i = 0; i < ni && q->ni < F_MAX_PENDING; i++) {
+            if (id_placed[i]) {
+                bool here = false;
+                for (int k = 0; k < full[j] && !here; k++)
+                    if (lists[j] && !strncasecmp(lists[j] + 67 * k + 1, id_author[i], 64)) here = true;
+                if (!here) continue;
+            }
+            memcpy(q->ids[q->ni++], ids[i], 65);
+        }
         for (int i = 0; i < count && q->na < F_MAX_PENDING; i++) {
             memcpy(q->authors[q->na], planned ? lists[j] + 67 * i + 1 : aut[i], 64);
             q->authors[q->na++][64] = '\0';
@@ -1908,6 +1961,7 @@ typedef struct fwd {
     unsigned settled;                    /* bit per target: answered, rejected or gone */
     long long deadline;
     bool started, answered, queued;      /* queued: still in the input queue */
+    bool silent;                         /* also stored here (kind 10002): no client answer, no dedupe change */
 } fwd_t;
 static fwd_t *fwd_tab[FWD_BUCKETS];
 static fwd_t *fwd_qhead, *fwd_qtail;     /* acquisition thread */
@@ -1925,11 +1979,13 @@ static unsigned fwd_bucket(const char *id) {
 static void fwd_reply(fwd_t *f, bool ok, const char *msg) {
     if (f->answered) return;
     f->answered = true;
+    if (f->silent) return;
     for (fwd_waiter_t *w = f->waiters; w; w = w->next) {
         nip_plugin_send_status(w->conn, "OK", f->id, ok, msg);
         ngb_unref_later(w->conn);
     }
     ngb_outbox_flush_and_unref();
+    if (f->silent) return;
     if (ok) dedupe_resolve(f->id); else dedupe_release(f->id);
 }
 
@@ -1966,6 +2022,7 @@ static void fwd_start(fwd_t *f, long long now) {
     f->deadline = now + FWD_TIMEOUT_MS;
     if (hex_decode(f->bc->ev.pubkey, 32, author))
         f->ntarget = dsht_forward_targets(author, f->target, NG_DSHT_PEERS);
+    storage_index_note(f->bc->ev.id, f->bc->ev.pubkey);
     json_builder_t *b = json_builder_scratch(JSON_SCRATCH_QUERY);
     json_builder_append_string(b, "EVENT");
     json_serialize_event(&f->bc->ev, b);
@@ -2073,6 +2130,39 @@ bool acquire_forward(relay_conn_t *conn, relay_bcast_t *bc) {
     }
     pthread_mutex_unlock(&fwd_mu);
     if (!queued) { free(w); free(f); return false; }
+    pthread_mutex_lock(&wake_mu);
+    if (wake_ok) us_wakeup_loop(loop);
+    pthread_mutex_unlock(&wake_mu);
+    return true;
+}
+
+/* Same forwarding for a non-local kind 10002, which is also stored here and
+ * answered by its local commit: no waiter, no dedupe change. Takes bc on success. */
+bool acquire_forward_also(relay_bcast_t *bc) {
+    fwd_t *f = (fwd_t *) calloc(1, sizeof *f);
+    bool queued = false;
+    pthread_mutex_lock(&fwd_mu);
+    if (f && started && !ng_atomic_load(&stopping) && fwd_pending < FWD_MAX_PENDING) {
+        unsigned b = fwd_bucket(bc->ev.id);
+        fwd_t *e;
+        for (e = fwd_tab[b]; e && strcmp(e->id, bc->ev.id); e = e->hnext) {}
+        if (!e) {
+            memcpy(f->id, bc->ev.id, 65);
+            f->bc = bc;
+            f->silent = true;
+            f->queued = true;
+            f->hnext = fwd_tab[b];
+            fwd_tab[b] = f;
+            if (fwd_in_tail) fwd_in_tail->qnext = f; else fwd_in_head = f;
+            fwd_in_tail = f;
+            fwd_pending++;
+            f = NULL;
+        }
+        queued = e == NULL;              /* already forwarded: caller frees bc */
+    }
+    pthread_mutex_unlock(&fwd_mu);
+    free(f);
+    if (!queued) return false;
     pthread_mutex_lock(&wake_mu);
     if (wake_ok) us_wakeup_loop(loop);
     pthread_mutex_unlock(&wake_mu);

@@ -116,7 +116,7 @@ with tempfile.TemporaryDirectory(prefix="ng-default-storage-") as root:
     with log.open("wb") as output, subprocess.Popen(args, cwd=root, env=env, stderr=output) as proc:
         try:
             wait_listen(proc, log, timeout=10)
-            databases = list((root / "storage").glob("*.sqlite"))
+            databases = [d for d in (root / "storage").glob("*.sqlite") if d.name != "index.sqlite"]
             assert len(databases) == 1 and re.fullmatch("[0-9a-f]{64}", databases[0].stem)
             assert f"relay_self = {npub(databases[0].stem)}" in config.read_text()
             subprocess.run([BINARY, "--check-db"], cwd=root, env=env, check=True, capture_output=True)

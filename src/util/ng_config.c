@@ -458,6 +458,93 @@ bool ng_config_decode_npub(const char *npub, char hex[65]) {
     return true;
 }
 
+
+/* Canonical raw 32-byte pubkey from 64 hex (either case), NIP-19 npub, or
+ * NIP-19 nprofile (bech32, TLV; the key is the type 0 entry of length 32). */
+static bool bech32_hrp_is(const char *s, size_t n, const char *hrp, bool *upper) {
+    size_t h = strlen(hrp);
+    if (n != h) return false;
+    bool up = false, lo = false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (tolower(c) != (unsigned char) hrp[i]) return false;
+        if (c >= 'A' && c <= 'Z') up = true; else lo = true;
+    }
+    if (up && lo) return false;
+    *upper = up;
+    return true;
+}
+
+static bool bech32_bytes(const char *hrp, bool upper, const char *d, size_t n, uint8_t *out, size_t cap, size_t *len) {
+    if (n < 6) return false;
+    uint32_t ck = 1;
+    for (const char *h = hrp; *h; h++) ck = bech32_step(ck, (unsigned char) *h >> 5);
+    ck = bech32_step(ck, 0);
+    for (const char *h = hrp; *h; h++) ck = bech32_step(ck, (unsigned char) *h & 31);
+    size_t pos = 0;
+    unsigned bits = 0;
+    uint32_t acc = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char) d[i];
+        if (ch < 33 || ch > 126) return false;
+        if (upper ? (ch >= 'a' && ch <= 'z') : (ch >= 'A' && ch <= 'Z')) return false;
+        const char *digit = strchr(bench32_charset, tolower(ch));
+        if (!digit) return false;
+        unsigned v = (unsigned) (digit - bench32_charset);
+        ck = bech32_step(ck, v);
+        if (i >= n - 6) continue;
+        acc = (acc << 5) | v;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            if (pos >= cap) return false;
+            out[pos++] = (uint8_t) (acc >> bits);
+        }
+    }
+    if (ck != 1 || bits >= 5 || (acc & ((1u << bits) - 1)) != 0) return false;
+    *len = pos;
+    return true;
+}
+
+bool ng_parse_pubkey_32(const char *s, uint8_t out[32]) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n == 64) {
+        for (size_t i = 0; i < 64; i++)
+            if (hex_digit_ci(s[i]) < 0) return false;
+        for (size_t i = 0; i < 32; i++)
+            out[i] = (uint8_t) (hex_digit_ci(s[2 * i]) << 4 | hex_digit_ci(s[2 * i + 1]));
+        return true;
+    }
+    if (n < 8 || n > 2048) return false;
+    const char *sep = strrchr(s, '1');
+    if (!sep || sep == s) return false;
+    size_t hl = (size_t) (sep - s);
+    bool upper = false;
+    uint8_t buf[1280];
+    size_t len = 0;
+    if (bech32_hrp_is(s, hl, "npub", &upper)) {
+        if (!bech32_bytes("npub", upper, sep + 1, n - hl - 1, buf, sizeof buf, &len) || len != 32) return false;
+        memcpy(out, buf, 32);
+        return true;
+    }
+    if (!bech32_hrp_is(s, hl, "nprofile", &upper)) return false;
+    if (!bech32_bytes("nprofile", upper, sep + 1, n - hl - 1, buf, sizeof buf, &len)) return false;
+    bool found = false;
+    for (size_t o = 0; o < len; ) {
+        if (len - o < 2) return false;
+        unsigned type = buf[o], l = buf[o + 1];
+        if (len - o - 2 < l) return false;
+        if (type == 0) {
+            if (l != 32 || found) return false;
+            memcpy(out, buf + o + 2, 32);
+            found = true;
+        }
+        o += 2 + l;
+    }
+    return found;
+}
+
 typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR, K_ONOFF, K_PEER } kind_t;
 typedef struct {
     const char *key;
@@ -693,20 +780,13 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         ng_dsht_t *d = &cfg->acquire.dsht;
         if (d->count >= NG_DSHT_PEERS) return NG_E_RANGE;
         ng_dsht_peer_t p = {0};
-        char key_text[65], tail;
-        if (sscanf(value, "%64s %255s %c", key_text, p.url, &tail) != 2) return NG_E_INVALID;
+        char key_text[2049], tail;
+        uint8_t key_raw[32];
+        if (sscanf(value, "%2048s %255s %c", key_text, p.url, &tail) != 2) return NG_E_INVALID;
         size_t len = strlen(key_text);
         if (!isspace((unsigned char) value[len])) return NG_E_INVALID;
-        if (len == 63) {
-            if (!ng_config_decode_npub(key_text, p.key)) return NG_E_INVALID;
-        } else {
-            if (len != 64) return NG_E_INVALID;
-            for (size_t i = 0; i < len; i++) {
-                int digit = hex_digit_ci(key_text[i]);
-                if (digit < 0) return NG_E_INVALID;
-                p.key[i] = "0123456789abcdef"[digit];
-            }
-        }
+        if (!ng_parse_pubkey_32(key_text, key_raw)) return NG_E_INVALID;
+        hex_encode(key_raw, 32, p.key);
         d->peers[d->count++] = p;
         return NG_OK;
     }

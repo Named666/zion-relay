@@ -98,7 +98,7 @@ acquire_interest_refresh_secs = 1
                 check("four resident writers at listen", writers(p.pid) ==
                       ["ng-shard-1", "ng-shard-2", "ng-shard-3", "ng-writer"])
                 check("self and exact three admitted predecessor files including wrap",
-                      until(lambda: {f.stem for f in storage.glob("*.sqlite")} == expected))
+                      until(lambda: {f.stem for f in storage.glob("[0-9a-f]" * 64 + ".sqlite")} == expected))
                 if not attempt:
                     # A busy roster read must not masquerade as a revoked vouch.
                     with closing(sqlite3.connect(storage / f"{local.pk}.sqlite", isolation_level=None)) as lock:
@@ -107,7 +107,7 @@ acquire_interest_refresh_secs = 1
                                         (node / "relay.log").read_text(), 6)
                         lock.execute("ROLLBACK")
                     check("a locked membership read retries with the four files intact",
-                          retried and p.poll() is None and {f.stem for f in storage.glob("*.sqlite")} == expected)
+                          retried and p.poll() is None and {f.stem for f in storage.glob("[0-9a-f]" * 64 + ".sqlite")} == expected)
                 with closing(WS(port)) as client:
                     for k in keys:
                         if k.pk not in expected:

@@ -322,6 +322,9 @@ ng_status_t ng_config_parse_line(char *line, char **key, char **value);
 bool ng_config_encode_npub(const char *hex, char out[64]);
 /* "npub1..." (63 chars, either case) -> 64 lowercase hex + NUL. */
 bool ng_config_decode_npub(const char *npub, char hex[65]);
+/* 64 hex (either case), NIP-19 "npub1..." or "nprofile1..." (TLV type 0,
+ * length 32) -> canonical raw 32-byte pubkey. */
+bool ng_parse_pubkey_32(const char *s, uint8_t out[32]);
 
 /* Decimal integer (strtoull syntax, no '-') with optional K/M/G suffix
  * (x1024^n) in [lo, hi]. false on syntax error, negative input, overflow

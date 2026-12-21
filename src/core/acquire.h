@@ -85,5 +85,7 @@ size_t acquire_mirror_metrics(char *b, size_t cap);
  * (OK after the first remote OK true). Takes bc; retains nothing (the
  * caller retains conn). false: not queued, bc and conn untouched. */
 bool acquire_forward(relay_conn_t *conn, relay_bcast_t *bc);
+/* Non-local kind 10002 stored locally too: forward it without answering. */
+bool acquire_forward_also(relay_bcast_t *bc);
 
 #endif /* ACQUIRE_H_ */

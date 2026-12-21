@@ -108,12 +108,14 @@ bool ring_key_parse(const char *s, size_t len, uint8_t out[32]) {
     char buf[80], hex[65];
     if (!s || len >= sizeof buf) return false;
     memcpy(buf, s, len); buf[len] = '\0';
+    if (memchr(s, 0, len)) return false;
     if (len == 64) {
         for (size_t i = 0; i < 64; i++) hex[i] = (char) (buf[i] >= 'A' && buf[i] <= 'F' ? buf[i] + 32 : buf[i]);
         hex[64] = '\0';
         return hex_decode(hex, 32, out);
     }
-    return len == 63 && ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, out);
+    (void) hex;
+    return ng_parse_pubkey_32(buf, out);
 }
 
 typedef struct { int tier, demand, i; } slot_t;

@@ -14,6 +14,7 @@
 #include "acquire.h"
 #include "dsht.h"
 #include "projector.h"
+#include "storage_index.h"
 #include "qcache.h"
 #include "segment.h"
 #include "relay_core.h"
@@ -822,6 +823,7 @@ int main(int argc, const char **argv) {
         cleanup();
         return 1;
     }
+    storage_index_start();
     watch_start();
     const bool result = server_run(port);
     if (!result) status_write("failed");

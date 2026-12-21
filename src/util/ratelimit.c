@@ -368,8 +368,8 @@ static bool token_key(const char *s, size_t n, unsigned char k[32]) {
     char buf[80], hex[65]; size_t got;
     if (n == 0 || n >= sizeof buf) return false;
     memcpy(buf, s, n); buf[n] = '\0';
-    if (n == 63) return ng_config_decode_npub(buf, hex) && hex_decode(hex, 32, k);
-    return n == 64 && hex_to_bytes(buf, 64, k, 32, &got);
+    (void) hex; (void) got;
+    return ng_parse_pubkey_32(buf, k);
 }
 
 static ng_status_t add_token(vec_t *v, const char *s, size_t n) {

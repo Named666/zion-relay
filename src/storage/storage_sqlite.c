@@ -11,6 +11,7 @@
 #include "platform/ng_atomic.h"
 #include "storage_query.h"
 #include "memidx.h"
+#include "storage_index.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -1093,6 +1094,7 @@ static bool storage_init_sqlite3(const char *dsn) {
  * Thread safety: NOT thread-safe; must be called during shutdown
  */
 static void storage_deinit_sqlite3(void) {
+    storage_index_stop();
     mem_index_close();
     ps_finalize_all();
     if (ngdb_conn) {

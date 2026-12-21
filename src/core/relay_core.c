@@ -26,6 +26,7 @@
 
 /* acquire.c is not linked into the C unit tests. */
 extern bool acquire_forward(relay_conn_t *conn, relay_bcast_t *bc) __attribute__((weak));
+extern bool acquire_forward_also(relay_bcast_t *bc) __attribute__((weak));
 #include "dsht.h"
 #include "nips/nip42.h"
 #include "hex.h"
@@ -1323,11 +1324,16 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
      * bootstrap): a range this relay does not hold yet stays in the handoff
      * area, which a later membership change can promote. */
     uint8_t fwd_author[32];
+    bool fwd_local_too = false;          /* non-local kind 10002: stored here and forwarded */
     if (guarded && ng_dsht_enabled(&ng_cfg()->acquire.dsht) &&
         !(connection->ops && connection->ops->name && !strcmp(connection->ops->name, "acquire")) &&
         hex_decode(event.pubkey, 32, fwd_author) &&
         !dsht_local_holds(fwd_author) &&
         !dsht_is_peer_key(nip42_authenticated_pubkey(connection))) {
+        /* NIP-65 relay lists are kept by every node that sees them, so the
+         * read planner knows the author's signed write relays. */
+        if (event.kind == 10002) fwd_local_too = true;
+        else {
         relay_bcast_t *b = relay_bcast_new(&event);   /* takes ownership */
         if (b) {
             relay_conn_retain(connection);
@@ -1339,6 +1345,19 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
         nip_plugin_send_status(connection, "OK", b ? event.id : event.id, false,
                                b ? "error: DSHT forwarding unavailable" : "error: out of memory");
         return;
+        }
+    }
+    if (fwd_local_too && acquire_forward_also) {
+        event_t copy = event;
+        copy.tags_json = event.tags_json ? strdup(event.tags_json) : NULL;
+        copy.content = event.content ? strdup(event.content) : NULL;
+        copy.tag_keys = NULL; copy.tag_keys_n = 0; copy.tag_keys_set = false;
+        if ((event.tags_json && !copy.tags_json) || (event.content && !copy.content)) {
+            free(copy.tags_json); free(copy.content);
+        } else {
+            relay_bcast_t *fb = relay_bcast_new(&copy);   /* takes copy */
+            if (fb && !acquire_forward_also(fb)) relay_bcast_free(fb);
+        }
     }
 
     if (publisher) {

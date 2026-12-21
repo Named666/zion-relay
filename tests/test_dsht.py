@@ -252,9 +252,11 @@ publish(bw, profile)
 bw.close()
 cw = WS(c.port)
 publish(cw, authors[1].ev(kind=10002, tags=[["r", outbox.url, "write"]]))
+assert until(lambda: has_preference(c.db, authors[1].pk), 5)
 cw.req("profile", {"authors": [authors[1].pk], "kinds": [0]})
-check("the DSHT leg reaches the primary with a fan-out of one (a non-local NIP-65 list is forwarded, not stored here)",
-      until(lambda: profile["id"] in contents(owner_file(c, 1)), 8))
+check("signed NIP-65 and DSHT both dispatch with a fan-out of one",
+      until(lambda: any(m[1] == "ngf" and authors[1].pk in m[2].get("authors", []) for m in outbox.reqs()), 5)
+      and until(lambda: profile["id"] in contents(owner_file(c, 1)), 8))
 cw.close()
 outbox.stop()
 

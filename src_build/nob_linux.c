@@ -129,7 +129,7 @@ static void pgo_flags(Cmd *cmd)
     SRC_FOLDER"storage/storage_write.c", SRC_FOLDER"storage/memidx.c", SRC_FOLDER"storage/storage_query.c", SRC_FOLDER"storage/storage_read.c", \
     SRC_FOLDER"storage/storage_acquire.c", SRC_FOLDER"core/acquire.c", SRC_FOLDER"net/acquire_tls.c", SRC_FOLDER"net/https_get.c", SRC_FOLDER"core/https_service.c", SRC_FOLDER"storage/storage_project.c", SRC_FOLDER"storage/storage_rank.c", SRC_FOLDER"core/projector.c", SRC_FOLDER"storage/qcache.c", SRC_FOLDER"util/ring.c", SRC_FOLDER"core/segment.c", SRC_FOLDER"util/negentropy.c", \
     SRC_FOLDER"storage/storage_vfs.c", SRC_FOLDER"util/ratelimit.c", SRC_FOLDER"util/keyset.c", \
-    SRC_FOLDER"core/dsht.c", SRC_FOLDER"storage/storage_dsht.c", SRC_FOLDER"storage/storage_participants.c", \
+    SRC_FOLDER"core/dsht.c", SRC_FOLDER"storage/storage_dsht.c", SRC_FOLDER"storage/storage_participants.c", SRC_FOLDER"storage/storage_index.c", \
     SRC_FOLDER"util/zionrelay.c", SRC_FOLDER"util/json_util.c", SRC_FOLDER"util/event_tags.c", \
     SRC_FOLDER"util/schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
 
