@@ -18,11 +18,21 @@ bool storage_dsht_ready(int required);
  * Positive slots are resident replica writers in this installed view. */
 int storage_dsht_writer_count(void);
 int storage_dsht_writer(const char *author_hex);
+int storage_dsht_writer_for(const char *author_hex);
 bool storage_dsht_migrate_legacy(sqlite3 *db);
 void storage_dsht_shutdown(void);
 sqlite3_stmt *storage_dsht_insert(const uint8_t author[32]);
+sqlite3_stmt *storage_dsht_repl_sel(const uint8_t author[32]);
+sqlite3_stmt *storage_dsht_addr_del_sel(const uint8_t author[32]);
+sqlite3_stmt *storage_dsht_del_id(const uint8_t author[32]);
 int storage_dsht_event_changes(void);
 bool storage_dsht_public_deletion(const event_t *ev);
+bool storage_dsht_max_seq(int64_t *out);
+bool storage_dsht_fts_feed(int64_t after, int64_t upto);
+int storage_dsht_shard_count(void);
+const char *storage_dsht_schema_name(int i, char alias[16]);
+const char *storage_dsht_author_table(const char *author_hex, char buf[24]);
+void storage_dsht_checkpoint(bool idle);
 /* Reader on the acquisition thread. A NULL event advances past a ticket
  * outside this peer's range or removed before transmission. */
 int storage_dsht_scan(int peer, int64_t after, int max, storage_seq_cb cb, void *arg);

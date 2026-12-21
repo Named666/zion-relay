@@ -203,12 +203,20 @@ bool participant_pin(const char *url, const char *key, bool *error) {
 /* Rebuild the admitted view from the current graph, including revocations.
  * A dictionary is a diagnostic export. Never read authority back from it. */
 bool participants_refresh(const char *path, participant_fn add, void *arg, bool *changed) {
+    bool locked = false;
+    if (ngdb_conn && sqlite3_get_autocommit(ngdb_conn)) {
+        if (sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return false;
+        locked = true;
+    }
     sqlite3_stmt *st = NULL;
     if (ngdb_prepare("SELECT r.relay_id,r.canonical_url,r.node_key,i.identity,lower(hex(i.identity)),"
                      " lower(hex(i.operator)),i.verified,i.storage FROM relay_source r"
                      " LEFT JOIN relay_identity i USING(relay_id)"
                      " WHERE r.node_key IS NOT NULL OR i.identity IS NOT NULL ORDER BY i.storage DESC,r.relay_id",
-                     -1, &st, NULL) != SQLITE_OK) return false;
+                     -1, &st, NULL) != SQLITE_OK) {
+        if (locked) sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
     int rc;
     bool ok = true;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -231,5 +239,10 @@ bool participants_refresh(const char *path, participant_fn add, void *arg, bool 
         if (allow && add && sqlite3_column_int(st, 6)) add(url, hex, sqlite3_column_int(st, 7) != 0, arg);
     }
     sqlite3_finalize(st);
-    return ok && rc == SQLITE_DONE;
+    bool done = ok && rc == SQLITE_DONE;
+    if (locked) {
+        if (done) done = sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        else sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+    }
+    return done;
 }

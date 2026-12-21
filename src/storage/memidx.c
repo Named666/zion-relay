@@ -228,16 +228,27 @@ void memidx_tomb_set(uint64_t seq) {
     if (!mi_open || c >= TB_TOP) return;
     ng_atomic_ullong *w = (ng_atomic_ullong *) ng_atomic_load_explicit(&tb_top[c], NG_MO_ACQUIRE);
     if (!w) {
-        w = (ng_atomic_ullong *) calloc(TB_WORDS, sizeof(*w));
-        if (!w) return;                                      /* the recheck still hides it */
-        ng_atomic_store_explicit(&tb_top[c], (void *) w, NG_MO_RELEASE);
-        ng_atomic_fetch_add_explicit(&tb_bytes, TB_WORDS * sizeof(*w), NG_MO_RELAXED);
-        ng_atomic_fetch_add_explicit(&n_bytes, TB_WORDS * sizeof(*w), NG_MO_RELAXED);
+        ng_atomic_ullong *nw = (ng_atomic_ullong *) calloc(TB_WORDS, sizeof(*nw));
+        if (!nw) return;                                     /* the recheck still hides it */
+        void *expected = NULL;
+        while (!ng_atomic_cas_weak_explicit(&tb_top[c], &expected, (void *) nw, NG_MO_ACQ_REL, NG_MO_ACQUIRE)) {
+            if (expected) { free(nw); nw = NULL; break; }
+        }
+        if (nw) {
+            w = nw;
+            ng_atomic_fetch_add_explicit(&tb_bytes, TB_WORDS * sizeof(*w), NG_MO_RELAXED);
+            ng_atomic_fetch_add_explicit(&n_bytes, TB_WORDS * sizeof(*w), NG_MO_RELAXED);
+        } else {
+            w = (ng_atomic_ullong *) expected;
+        }
     }
     ng_atomic_ullong *word = &w[(seq >> 6) & (TB_WORDS - 1)];
-    unsigned long long bit = 1ull << (seq & 63), old = ng_atomic_load_explicit(word, NG_MO_RELAXED);
-    if (old & bit) return;
-    ng_atomic_store_explicit(word, old | bit, NG_MO_RELAXED);
+    unsigned long long bit = 1ull << (seq & 63);
+    unsigned long long old = ng_atomic_load_explicit(word, NG_MO_RELAXED);
+    for (;;) {
+        if (old & bit) return;
+        if (ng_atomic_cas_weak_explicit(word, &old, old | bit, NG_MO_RELAXED, NG_MO_RELAXED)) break;
+    }
     ng_atomic_fetch_add_explicit(&tombs_pending, 1, NG_MO_RELAXED);
     ng_atomic_fetch_add_explicit(&changes, 1, NG_MO_RELAXED);
 }

@@ -153,6 +153,10 @@ static NG_THREAD_LOCAL bool sq_overflow;
 void sq_set_overflow(bool on) { sq_overflow = on; }
 static NG_THREAD_LOCAL bool sq_seq_first;
 void sq_set_seq_param(bool on) { sq_seq_first = on; }
+static NG_THREAD_LOCAL bool sq_sharded_view;
+void sq_set_sharded_view(bool on) { sq_sharded_view = on; }
+static NG_THREAD_LOCAL const char *sq_event_table;
+void sq_set_event_table(const char *table) { sq_event_table = table; }
 
 
 /* The 8-byte key both tag indexes (the SQLite tag table and memidx) use
@@ -241,8 +245,9 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
      * that order (CROSS JOIN keeps the subquery as the outer loop): the
      * sorter holds small keys instead of tags/content. Not for NIP-50 (rank)
      * or the per-candidate seq probe (one row). */
+    const char *ev_tbl = sq_event_table ? sq_event_table : "event";
     bool fts_req = f->search && ng_search_has_terms(f->search);
-    bool ids_first = mode == SQ_MODE_ROWS && !fts_req && !sq_seq_first;
+    bool ids_first = mode == SQ_MODE_ROWS && !fts_req && !sq_seq_first && (!sq_sharded_view || sq_event_table != NULL);
 
     if (do_count) sq_sql(q, multi ? "SELECT COUNT(DISTINCT e.seq) FROM " : "SELECT COUNT(*) FROM ");
     else if (mode == SQ_MODE_PUBKEYS) sq_sql(q, multi ? "SELECT DISTINCT e.seq, e.pubkey FROM " : "SELECT e.seq, e.pubkey FROM ");
@@ -258,8 +263,10 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
         sq_sql(q, " UNION SELECT o.ev, o.created_at, o.kind FROM tag_overflow o JOIN event y ON y.seq = o.ev WHERE ");
         sq_tag_json(q, "y", &f->tags[drive]);
         sq_sql(q, ") t JOIN event e ON e.seq = t.ev");
+    } else if (tagged) {
+        sq_sql(q, "tag t JOIN "); sq_sql(q, ev_tbl); sq_sql(q, " e ON e.seq = t.ev");
     } else {
-        sq_sql(q, tagged ? "tag t JOIN event e ON e.seq = t.ev" : "event e");
+        sq_sql(q, ev_tbl); sq_sql(q, " e");
     }
     /* NIP-50: the FTS5 index drives or joins; ranked by bm25 below. */
     char *fts = f->search && ng_search_has_terms(f->search) ? ng_search_fts_query(f->search) : NULL;
@@ -327,7 +334,7 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
         sq_sql(q, tagged && !multi ? " ORDER BY t.created_at DESC, e.id ASC LIMIT ?"
                                    : " ORDER BY e.created_at DESC, e.id ASC LIMIT ?");
         sq_int(q, limit);
-        if (ids_first) sq_sql(q, ") k CROSS JOIN event e ON e.seq = k.s");
+        if (ids_first) { sq_sql(q, ") k CROSS JOIN "); sq_sql(q, ev_tbl); sq_sql(q, " e ON e.seq = k.s"); }
     }
     return q->status;
 }

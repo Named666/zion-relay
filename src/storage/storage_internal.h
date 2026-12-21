@@ -27,6 +27,7 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 int ngdb_prepare(const char *sql, int length, sqlite3_stmt **statement, const char **tail);
 bool ngdb_shard_index_start(void);
 void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind);
+void storage_set_replica_writer(bool on);
 
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */
@@ -159,6 +160,7 @@ void ngdb_fts_reset(void);
 bool ngdb_tag_memory(void);
 void ngdb_gen_touch(int kind);   /* change generations: mark an inserted event's kind (writer) */
 uint64_t ngdb_seq_take(void);
+uint64_t ngdb_seq_peek(void);
 void ngdb_mem_inserted(uint64_t seq);
 void ngdb_mem_settle(void);
 /* Mirroring seq tracking (storage_write.c): the newest seq at open; after

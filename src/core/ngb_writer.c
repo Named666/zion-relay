@@ -18,6 +18,7 @@
 #include "platform/ng_platform.h"
 #include "relay_core.h"
 #include "storage_dsht.h"
+#include "storage_internal.h"
 
 #define WRITER_BATCH 8192               /* hard cap; NG_BATCH_MAX tunes below it */
 
@@ -78,6 +79,8 @@ static struct timespec deadline_in_us(long long us) {
     return ts;
 }
 
+static bool replica_try_enqueue(wjob_t *w);
+
 /* ----------------------------------------------------------- publish --- */
 void ngb_writer_publish(relay_conn_t *rc, relay_bcast_t *bc) {
     bool full = ng_atomic_fetch_add(&writer_depth, 1) >= queue_max;
@@ -89,6 +92,7 @@ void ngb_writer_publish(relay_conn_t *rc, relay_bcast_t *bc) {
         dedupe_release(bc->ev.id); relay_bcast_free(bc); ngb_unref_later(rc); return;   /* worker thread */
     }
     *w = (wjob_t) {.conn = rc, .bc = bc, .retry_until = now_ms() + 30000};
+    if (replica_try_enqueue(w)) return;
     pthread_mutex_lock(&writer_mu);
     bool was_empty = writer_head == NULL;
     if (writer_tail) writer_tail->next = w; else writer_head = w;
@@ -166,8 +170,8 @@ static void (*periodic_fn)(void);
 static int periodic_ms;
 void ngb_writer_set_periodic(void (*fn)(void), int secs) { periodic_fn = fn; periodic_ms = secs > 0 ? secs * 1000 : 0; }
 
-static unsigned long long stat_batches, stat_events;
-static unsigned long long stat_us[4];   /* dispatch, commit, post, idle work (writer thread) */
+static ng_atomic_ullong stat_batches, stat_events;
+static ng_atomic_ullong stat_us[4];     /* dispatch, commit, post, idle work */
 
 /* Wait for work (or the next plugin timer) and dequeue up to batch_max
  * events into batch: group commit takes whatever queued while the previous
@@ -196,7 +200,7 @@ static int writer_take(wjob_t **batch, knobs_t *k, bool *stop) {
                 long long t = now_us();
                 k->idle_more = k->idle();
                 k->idle_last_ms = now_ms();
-                stat_us[3] += (unsigned long long) (now_us() - t);
+                ng_atomic_fetch_add_explicit(&stat_us[3], (unsigned long long) (now_us() - t), NG_MO_RELAXED);
                 pthread_mutex_lock(&writer_mu);
                 continue;
             }
@@ -233,7 +237,7 @@ static bool can_retry_note(const wjob_t *job) {
  * failed" (the transaction rolled back). */
 static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_result_t *results, int n) {
     long long t0 = now_us();
-    batch_seen_reset();
+    if (!storage_dsht_sharded()) batch_seen_reset();
     bool tx = st->begin_batch && st->begin_batch();
     for (int i = 0; i < n; i++) {
         if (batch[i]->meta) {                        /* same transaction, no OK */
@@ -262,7 +266,7 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
             batch[i]->retry = true;
     }
     long long t1 = now_us();
-    stat_us[0] += (unsigned long long) (t1 - t0);
+    ng_atomic_fetch_add_explicit(&stat_us[0], (unsigned long long) (t1 - t0), NG_MO_RELAXED);
     if (!tx) for (int i = 0; i < n; i++) if (batch[i]->job) results[i].accepted = false;
     if (tx && st->commit_batch && !st->commit_batch()) {
         bool retry = storage_dsht_sharded() && storage_commit_busy();
@@ -275,10 +279,11 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
             snprintf(results[i].response_msg, sizeof(results[i].response_msg), "%s", why);
         }
     }
-    stat_us[1] += (unsigned long long) (now_us() - t1);
+    ng_atomic_fetch_add_explicit(&stat_us[1], (unsigned long long) (now_us() - t1), NG_MO_RELAXED);
 }
 
-static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
+static void writer_finish_to(wjob_t **batch, nip01_process_result_t *results, int n, relay_bcast_t **fan,
+                             wjob_t **r_head, wjob_t **r_tail, long long *r_at) {
     for (int i = 0; i < n; i++) if (!is_aux(batch[i]) && !batch[i]->retry)
         relay_core_settle_event(&batch[i]->bc->ev, &results[i]);
     int k = 0;
@@ -289,9 +294,9 @@ static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n
         if (job->retry) {
             job->retry = false;
             job->next = NULL;
-            if (retry_tail) retry_tail->next = job;
-            else { retry_head = job; retry_at = now_ms() + 50; }
-            retry_tail = job;
+            if (*r_tail) (*r_tail)->next = job;
+            else { *r_head = job; *r_at = now_ms() + 50; }
+            *r_tail = job;
             ng_atomic_fetch_add(&writer_depth, 1);
             continue;
         }
@@ -306,11 +311,15 @@ static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n
     }
     ngb_workers_broadcast(fan, k);
     /* Relay-generated events (NIP-29 / NIP-43) committed with this batch. */
-    static relay_bcast_t *emitted[256];
+    relay_bcast_t *emitted[256];
     size_t m = relay_core_take_emits(emitted, sizeof(emitted) / sizeof(emitted[0]));
     if (m) ngb_workers_broadcast(emitted, (int) m);
     if (k || m) acquire_push_notify();          /* new rows for push mirrors (after the COMMIT) */
     ngb_outbox_flush_and_unref();
+}
+
+static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
+    writer_finish_to(batch, results, n, fan, &retry_head, &retry_tail, &retry_at);
 }
 
 static void writer_requeue_retries(void) {
@@ -322,14 +331,22 @@ static void writer_requeue_retries(void) {
     pthread_mutex_unlock(&writer_mu);
 }
 
-/* Each replica owns a persistent writer connection and a single batch
- * mailbox. The coordinator is the self writer. Hand off the commit turn in
- * queue order because policy plugins, sequence publication, and tag/FTS
- * tables are shared. In particular a failed transaction may roll back only
- * its own owner's events. Drain all mailboxes before maintenance. */
+/* Each resident replica owns a persistent writer connection and an
+ * autonomous queue for author-local events (kinds 0, 1, 3, 6, 7 without
+ * NIP-40 expiration when tag_index = memory). Because each shard writes
+ * exclusively to its own WAL SQLite file and thread-safe memidx, all
+ * shard writers commit and fsync independently in parallel without a
+ * cross-shard barrier. Barrier operations (deletes, vanishes, meta/aux
+ * jobs, maintenance) pause and drain the replica queues first. */
 typedef struct {
     pthread_t thread;
-    int slot, ready, count;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int slot, ready, count, batch_max;
+    bool running, paused, stop;
+    wjob_t *q_head, *q_tail;
+    wjob_t *r_head, *r_tail;
+    long long r_at;
     wjob_t **jobs;
     nip01_process_result_t *results;
     relay_bcast_t **fan;
@@ -339,15 +356,41 @@ static shard_writer_t writers[NG_DSHT_PEERS];
 static int replicas;
 static ng_atomic_int ready_replicas;
 int ngb_writer_count(void) { return 1 + ng_atomic_load(&ready_replicas); }
-static pthread_mutex_t turn_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t turn_cv = PTHREAD_COND_INITIALIZER;
+
+static bool is_parallel_note(const wjob_t *job) {
+    if (!job->bc || !ngdb_tag_memory()) return false;
+    int k = job->bc->ev.kind;
+    if (k != 0 && k != 1 && k != 3 && k != 6 && k != 7) return false;
+    const char *tags = job->bc->ev.tags_json;
+    return !tags || !strstr(tags, "\"expiration\"");
+}
+
+static bool replica_try_enqueue(wjob_t *w) {
+    int nrep = ng_atomic_load_explicit(&ready_replicas, NG_MO_ACQUIRE);
+    if (nrep <= 0 || !is_parallel_note(w)) return false;
+    int slot = storage_dsht_writer_for(w->bc->ev.pubkey);
+    if (slot <= 0 || slot > nrep) return false;
+    shard_writer_t *sw = &writers[slot - 1];
+    pthread_mutex_lock(&sw->mu);
+    if (sw->paused || sw->stop || sw->ready != 1) {
+        pthread_mutex_unlock(&sw->mu);
+        return false;
+    }
+    bool was_empty = sw->q_head == NULL;
+    if (sw->q_tail) sw->q_tail->next = w; else sw->q_head = w;
+    sw->q_tail = w;
+    pthread_mutex_unlock(&sw->mu);
+    if (was_empty) pthread_cond_signal(&sw->cv);
+    return true;
+}
 
 static void process_batch(wjob_t **jobs, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
     writer_commit(relay_core_storage(), jobs, results, n);
     long long t = now_us();
-    stat_batches++; stat_events += (unsigned long long) n;
+    ng_atomic_fetch_add_explicit(&stat_batches, 1, NG_MO_RELAXED);
+    ng_atomic_fetch_add_explicit(&stat_events, (unsigned long long) n, NG_MO_RELAXED);
     writer_finish(jobs, results, n, fan);
-    stat_us[2] += (unsigned long long) (now_us() - t);
+    ng_atomic_fetch_add_explicit(&stat_us[2], (unsigned long long) (now_us() - t), NG_MO_RELAXED);
 }
 
 static void *replica_thread(void *arg) {
@@ -358,46 +401,146 @@ static void *replica_thread(void *arg) {
     pthread_setname_np(pthread_self(), name);
 #endif
     storage_context_t *st = relay_core_storage();
-    bool opened = st->thread_open(false);
-    pthread_mutex_lock(&turn_mu);
+    wjob_t **lbatch = (wjob_t **) malloc((size_t) w->batch_max * sizeof(*lbatch));
+    nip01_process_result_t *lres = (nip01_process_result_t *) malloc((size_t) w->batch_max * sizeof(*lres));
+    relay_bcast_t **lfan = (relay_bcast_t **) malloc((size_t) w->batch_max * sizeof(*lfan));
+    bool opened = lbatch && lres && lfan && st->thread_open(false);
+    if (opened) storage_set_replica_writer(true);
+    pthread_mutex_lock(&w->mu);
     w->ready = opened ? 1 : -1;
-    pthread_cond_broadcast(&turn_cv);
+    pthread_cond_broadcast(&w->cv);
     while (opened) {
-        while (!w->count) pthread_cond_wait(&turn_cv, &turn_mu);
-        if (w->count < 0) break;
-        pthread_mutex_unlock(&turn_mu);
-        process_batch(w->jobs, w->results, w->count, w->fan);
-        pthread_mutex_lock(&turn_mu);
-        w->count = 0;
-        pthread_cond_broadcast(&turn_cv);
+        if (w->r_head && (w->stop || now_ms() >= w->r_at)) {
+            if (w->q_tail) w->q_tail->next = w->r_head; else w->q_head = w->r_head;
+            w->q_tail = w->r_tail;
+            w->r_head = w->r_tail = NULL;
+        }
+        while (!w->count && !w->q_head && !w->stop) {
+            if (w->r_head) {
+                long long rem = w->r_at - now_ms();
+                if (rem <= 0) break;
+                struct timespec ts = deadline_in_us(rem * 1000);
+                pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+            } else {
+                pthread_cond_wait(&w->cv, &w->mu);
+            }
+        }
+        if (w->r_head && (w->stop || now_ms() >= w->r_at)) {
+            if (w->q_tail) w->q_tail->next = w->r_head; else w->q_head = w->r_head;
+            w->q_tail = w->r_tail;
+            w->r_head = w->r_tail = NULL;
+        }
+        if (w->count > 0) {
+            w->running = true;
+            wjob_t **jobs = w->jobs;
+            nip01_process_result_t *results = w->results;
+            relay_bcast_t **fan = w->fan;
+            int cnt = w->count;
+            pthread_mutex_unlock(&w->mu);
+            writer_commit(st, jobs, results, cnt);
+            long long t = now_us();
+            ng_atomic_fetch_add_explicit(&stat_batches, 1, NG_MO_RELAXED);
+            ng_atomic_fetch_add_explicit(&stat_events, (unsigned long long) cnt, NG_MO_RELAXED);
+            writer_finish_to(jobs, results, cnt, fan, &w->r_head, &w->r_tail, &w->r_at);
+            ng_atomic_fetch_add_explicit(&stat_us[2], (unsigned long long) (now_us() - t), NG_MO_RELAXED);
+            pthread_mutex_lock(&w->mu);
+            w->count = 0;
+            w->running = false;
+            pthread_cond_broadcast(&w->cv);
+            continue;
+        }
+        if (w->q_head) {
+            int n = 0;
+            while (w->q_head && n < w->batch_max) {
+                lbatch[n++] = w->q_head;
+                w->q_head = w->q_head->next;
+            }
+            if (!w->q_head) w->q_tail = NULL;
+            ng_atomic_fetch_sub(&writer_depth, n);
+            w->running = true;
+            pthread_mutex_unlock(&w->mu);
+            writer_commit(st, lbatch, lres, n);
+            long long t = now_us();
+            ng_atomic_fetch_add_explicit(&stat_batches, 1, NG_MO_RELAXED);
+            ng_atomic_fetch_add_explicit(&stat_events, (unsigned long long) n, NG_MO_RELAXED);
+            writer_finish_to(lbatch, lres, n, lfan, &w->r_head, &w->r_tail, &w->r_at);
+            ng_atomic_fetch_add_explicit(&stat_us[2], (unsigned long long) (now_us() - t), NG_MO_RELAXED);
+            pthread_mutex_lock(&w->mu);
+            w->running = false;
+            if (w->paused || w->stop) pthread_cond_broadcast(&w->cv);
+            continue;
+        }
+        if (w->stop && !w->r_head) break;
     }
-    pthread_mutex_unlock(&turn_mu);
+    pthread_mutex_unlock(&w->mu);
+    free(lbatch); free(lres); free(lfan);
     ngb_outbox_thread_done();
-    st->thread_close();
+    if (opened) st->thread_close();
     return NULL;
 }
 
+static void replicas_pause(void) {
+    for (int i = 0; i < replicas; i++) {
+        shard_writer_t *w = &writers[i];
+        pthread_mutex_lock(&w->mu);
+        w->paused = true;
+        pthread_cond_broadcast(&w->cv);
+        while (w->q_head || w->running) pthread_cond_wait(&w->cv, &w->mu);
+        pthread_mutex_unlock(&w->mu);
+    }
+}
+
+static void replicas_resume(void) {
+    for (int i = 0; i < replicas; i++) {
+        shard_writer_t *w = &writers[i];
+        pthread_mutex_lock(&w->mu);
+        w->paused = false;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+    }
+}
+
 static void replicas_close(void) {
-    pthread_mutex_lock(&turn_mu);
-    for (int i = 0; i < replicas; i++) writers[i].count = -1;
-    pthread_cond_broadcast(&turn_cv);
-    pthread_mutex_unlock(&turn_mu);
-    while (replicas) pthread_join(writers[--replicas].thread, NULL);
     ng_atomic_store(&ready_replicas, 0);
+    for (int i = 0; i < replicas; i++) {
+        shard_writer_t *w = &writers[i];
+        pthread_mutex_lock(&w->mu);
+        w->stop = true;
+        w->paused = false;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+    }
+    while (replicas) {
+        shard_writer_t *w = &writers[--replicas];
+        pthread_join(w->thread, NULL);
+        pthread_mutex_destroy(&w->mu);
+        pthread_cond_destroy(&w->cv);
+    }
 }
 
 static bool replicas_open(void) {
     int count = storage_dsht_writer_count();
+    int bmax = env_int("NG_BATCH_MAX", 4096);
+    if (bmax > WRITER_BATCH) bmax = WRITER_BATCH;
     while (replicas + 1 < count) {
         shard_writer_t *w = &writers[replicas];
-        *w = (shard_writer_t) {.slot = replicas + 1};
-        if (pthread_create(&w->thread, NULL, replica_thread, w)) return false;
+        memset(w, 0, sizeof *w);
+        w->slot = replicas + 1;
+        w->batch_max = bmax;
+        pthread_mutex_init(&w->mu, NULL);
+        pthread_cond_init(&w->cv, NULL);
+        if (pthread_create(&w->thread, NULL, replica_thread, w)) {
+            pthread_mutex_destroy(&w->mu);
+            pthread_cond_destroy(&w->cv);
+            return false;
+        }
         replicas++;
-        pthread_mutex_lock(&turn_mu);
-        while (!w->ready) pthread_cond_wait(&turn_cv, &turn_mu);
-        pthread_mutex_unlock(&turn_mu);
-        if (w->ready < 0) return false;
-        ng_atomic_store(&ready_replicas, replicas);
+        pthread_mutex_lock(&w->mu);
+        while (!w->ready) pthread_cond_wait(&w->cv, &w->mu);
+        int ok = w->ready;
+        pthread_mutex_unlock(&w->mu);
+        if (ok < 0) return false;
+        ng_atomic_store_explicit(&ready_replicas, replicas, NG_MO_RELEASE);
     }
     return true;
 }
@@ -406,35 +549,21 @@ static int writer_slot(const wjob_t *job) {
     return job->bc ? storage_dsht_writer(job->bc->ev.pubkey) : 0;
 }
 
-/* Adjacent notes from different authors need no cross-shard ordering.
- * Batch them stably by writer. Metadata, replacements, deletes and other
- * policy operations remain barriers in the original queue order. */
-static void group_notes(wjob_t **jobs, int n) {
-    wjob_t *sorted[WRITER_BATCH];
-    unsigned char slots[WRITER_BATCH];
-    for (int i = 0; i < n; ) {
-        if (!jobs[i]->bc || jobs[i]->bc->ev.kind != 1) { i++; continue; }
-        int end = i, offsets[NG_DSHT_PEERS + 1] = {0};
-        while (end < n && jobs[end]->bc && jobs[end]->bc->ev.kind == 1) {
-            slots[end] = (unsigned char) writer_slot(jobs[end]);
-            offsets[slots[end]]++;
-            end++;
-        }
-        int pos = i;
-        for (int j = 0; j <= NG_DSHT_PEERS; j++) {
-            int len = offsets[j];
-            offsets[j] = pos;
-            pos += len;
-        }
-        for (int j = i; j < end; j++) sorted[offsets[slots[j]]++] = jobs[j];
-        memcpy(jobs + i, sorted + i, (size_t) (end - i) * sizeof *jobs);
-        i = end;
-    }
-}
-
 static void dispatch(wjob_t **jobs, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
     if (!replicas) { process_batch(jobs, results, n, fan); return; }
-    if (n > 1) group_notes(jobs, n);
+    bool self_only = true;
+    for (int i = 0; i < n; i++) {
+        if (jobs[i]->meta) continue;
+        if (!is_parallel_note(jobs[i]) || writer_slot(jobs[i]) != 0) {
+            self_only = false;
+            break;
+        }
+    }
+    if (self_only) {
+        process_batch(jobs, results, n, fan);
+        return;
+    }
+    replicas_pause();
     for (int i = 0; i < n; ) {
         int slot = writer_slot(jobs[i]), end = i + 1;
         while (end < n && writer_slot(jobs[end]) == slot) end++;
@@ -442,17 +571,18 @@ static void dispatch(wjob_t **jobs, nip01_process_result_t *results, int n, rela
             process_batch(jobs + i, results, end - i, fan);
         } else {
             shard_writer_t *w = &writers[slot - 1];
-            pthread_mutex_lock(&turn_mu);
+            pthread_mutex_lock(&w->mu);
             w->jobs = jobs + i;
             w->results = results;
             w->fan = fan;
             w->count = end - i;
-            pthread_cond_broadcast(&turn_cv);
-            while (w->count) pthread_cond_wait(&turn_cv, &turn_mu);
-            pthread_mutex_unlock(&turn_mu);
+            pthread_cond_broadcast(&w->cv);
+            while (w->count) pthread_cond_wait(&w->cv, &w->mu);
+            pthread_mutex_unlock(&w->mu);
         }
         i = end;
     }
+    replicas_resume();
 }
 
 static void *writer_thread(void *arg) {
@@ -508,6 +638,7 @@ static void *writer_thread(void *arg) {
         if (n == 0) continue;
         if (batch[0]->maintenance) {
             maintenance_t *work = batch[0]->maintenance;
+            replicas_pause();
             int previous = storage_dsht_writer_count();
             bool ok = work->fn(work->arg);
             if (previous != storage_dsht_writer_count()) {
@@ -516,6 +647,8 @@ static void *writer_thread(void *arg) {
                     fprintf(stderr, "writer: cannot open all replica writers, retaining coordinated fallback\n");
                     ok = false;
                 }
+            } else {
+                replicas_resume();
             }
             free(batch[0]);
             pthread_mutex_lock(&writer_mu);
@@ -533,9 +666,10 @@ static void *writer_thread(void *arg) {
     ngb_outbox_thread_done();
     if (getenv("NG_WRITER_STATS")) {
         fprintf(stderr, "writer: dispatch %.2fs commit %.2fs post %.2fs idle-work %.2fs\n",
-                (double) stat_us[0] / 1e6, (double) stat_us[1] / 1e6, (double) stat_us[2] / 1e6, (double) stat_us[3] / 1e6);
+                (double) ng_atomic_load(&stat_us[0]) / 1e6, (double) ng_atomic_load(&stat_us[1]) / 1e6, (double) ng_atomic_load(&stat_us[2]) / 1e6, (double) ng_atomic_load(&stat_us[3]) / 1e6);
+        unsigned long long se = ng_atomic_load(&stat_events), sb = ng_atomic_load(&stat_batches);
         fprintf(stderr, "writer: %llu events in %llu batches (avg %.1f)\n",
-                stat_events, stat_batches, stat_batches ? (double) stat_events / (double) stat_batches : 0.0);
+                se, sb, sb ? (double) se / (double) sb : 0.0);
     }
     if (st->thread_close) st->thread_close();
     return NULL;

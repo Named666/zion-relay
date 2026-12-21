@@ -67,6 +67,12 @@ void sq_set_overflow(bool on);
  * candidate) and evaluates the whole filter for that one event. Set
  * before sq_build, cleared after. */
 void sq_set_seq_param(bool on);
+/* DSHT sharded query routing: when querying the temp UNION ALL view,
+ * disable the ids_first CROSS JOIN (which re-runs the 4-shard scan per
+ * branch); when a single-author filter targets one shard table directly,
+ * set event_table to "<schema>.event" so SQLite probes only that shard. */
+void sq_set_sharded_view(bool on);
+void sq_set_event_table(const char *table);
 /* 8-byte index key of a tag value (64-hex prefix or seeded FNV-1a 64,
  * big-endian); collisions are possible, matches are rechecked. */
 void sq_tag_key8(const char *v, size_t len, unsigned char out[8]);

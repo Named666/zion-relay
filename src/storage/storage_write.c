@@ -58,7 +58,7 @@ static bool tag_rows_reserve(size_t rows, size_t bytes) {
 /* Writer-thread caches: -1 unknown, 0 the table is empty, 1 not. Only the
  * writer inserts into `vanished` and `deleted_event`, so once 1 it stays 1.
  * A rolled back insert leaves it 1, which only costs an extra point lookup. */
-static NG_THREAD_LOCAL int vanished_state = -1, tomb_state = -1;
+static ng_atomic_int vanished_state, tomb_state;   /* 0 unknown, 1 empty, 2 non-empty */
 
 /* NIP-50 index after OK (docs/PERF-REFACTOR.md section 8). The event table
  * is the queue: meta 'fts_done' is the seq up to which every row has been
@@ -72,8 +72,6 @@ static NG_THREAD_LOCAL sqlite3_int64 fts_done = -1;   /* writer cache of the mar
 
 void ngdb_fts_reset(void) {
     fts_done = -1;
-    /* Other shard writers can change the shared suppression tables. */
-    if (storage_dsht_sharded()) vanished_state = tomb_state = -1;
 }
 
 static bool fts_step_sql(int ps, sqlite3_int64 a, sqlite3_int64 b, sqlite3_int64 *out) {
@@ -94,7 +92,11 @@ bool ngdb_fts_backlog(sqlite3_int64 *backlog) {
     if (!ngdb_search_enabled()) return true;
     sqlite3_int64 hi;
     if (fts_done < 0 && !fts_step_sql(PS_FTS_DONE_GET, 0, 0, &fts_done)) { fts_done = -1; return false; }
-    if (!fts_step_sql(PS_FTS_HI, 0, 0, &hi)) return false;
+    if (storage_dsht_sharded()) {
+        int64_t m = 0;
+        if (!storage_dsht_max_seq(&m)) return false;
+        hi = (sqlite3_int64) m;
+    } else if (!fts_step_sql(PS_FTS_HI, 0, 0, &hi)) return false;
     *backlog = hi > fts_done ? hi - fts_done : 0;
     return true;
 }
@@ -113,7 +115,9 @@ bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max, bool keep_up) {
     if (backlog - step > lag_max) step = backlog - lag_max;
     if (step <= 0) return true;
     sqlite3_int64 upto = fts_done + step;
-    if (!fts_step_sql(PS_FTS_FEED, fts_done, upto, NULL) || !fts_step_sql(PS_FTS_DONE_SET, upto, 0, NULL)) return false;
+    bool fed = storage_dsht_sharded() ? storage_dsht_fts_feed((int64_t) fts_done, (int64_t) upto)
+                                      : fts_step_sql(PS_FTS_FEED, fts_done, upto, NULL);
+    if (!fed || !fts_step_sql(PS_FTS_DONE_SET, upto, 0, NULL)) return false;
     fts_done = upto;
     return true;
 }
@@ -137,23 +141,63 @@ static bool fts_seq_inserted(sqlite3_int64 seq) {
  * to hear when a seq they may have passed is handed out again (a reused
  * max + 1, see fts_seq_inserted). Tracked per insert, published only after
  * the COMMIT: a reader that went back earlier could miss the new row. */
-static int64_t sq_hi;                            /* writer: newest seq ever inserted (ngdb_seq_init before it starts) */
+static ng_atomic_llong sq_hi;                    /* newest seq ever inserted (ngdb_seq_init before it starts) */
+enum { SQ_SLOTS = 64 };
+static ng_atomic_llong sq_inflight[SQ_SLOTS];    /* lowest uncommitted seq per active writer slot (0 = idle) */
+static ng_atomic_int sq_slots_used;
+static NG_THREAD_LOCAL int sq_slot = -1;
+static NG_THREAD_LOCAL bool sq_tx_inflight;
 static NG_THREAD_LOCAL int64_t sq_tx_max, sq_tx_reuse, sq_tx_hi0 = -1;
 static ng_atomic_llong sq_head, sq_reuse;
 
-void ngdb_seq_init(int64_t max_seq) { sq_hi = max_seq; ng_atomic_store(&sq_head, max_seq); }
-int64_t storage_seq_head(void) { return ng_atomic_load(&sq_head); }
+void ngdb_seq_init(int64_t max_seq) {
+    ng_atomic_store(&sq_hi, max_seq);
+    ng_atomic_store(&sq_head, max_seq);
+    for (int i = 0; i < SQ_SLOTS; i++) ng_atomic_store_explicit(&sq_inflight[i], 0, NG_MO_SEQ_CST);
+}
+
+int64_t storage_seq_head(void) {
+    int64_t head = ng_atomic_load_explicit(&sq_head, NG_MO_SEQ_CST);
+    int n = ng_atomic_load_explicit(&sq_slots_used, NG_MO_SEQ_CST);
+    if (n > SQ_SLOTS) n = SQ_SLOTS;
+    for (int i = 0; i < n; i++) {
+        int64_t f = ng_atomic_load_explicit(&sq_inflight[i], NG_MO_SEQ_CST);
+        if (f > 0 && f - 1 < head) head = f - 1;
+    }
+    return head;
+}
+
 int64_t storage_seq_reused_take(void) { return ng_atomic_exchange(&sq_reuse, 0); }
 
+static uint64_t seq_take_for_tx(void) {
+    if (!sq_tx_inflight) {
+        if (sq_slot < 0) {
+            int s = ng_atomic_fetch_add_explicit(&sq_slots_used, 1, NG_MO_SEQ_CST);
+            sq_slot = s < SQ_SLOTS ? s : (s % SQ_SLOTS);
+        }
+        int64_t floor = (int64_t) ngdb_seq_peek();
+        if (floor < 1) floor = 1;
+        ng_atomic_store_explicit(&sq_inflight[sq_slot], floor, NG_MO_SEQ_CST);
+        sq_tx_inflight = true;
+    }
+    return ngdb_seq_take();
+}
+
 static void seq_inserted(int64_t seq) {
-    if (sq_tx_hi0 < 0) sq_tx_hi0 = sq_hi;
-    if (seq <= sq_hi && (!sq_tx_reuse || seq < sq_tx_reuse)) sq_tx_reuse = seq;
-    if (seq > sq_hi) sq_hi = seq;
+    long long hi = ng_atomic_load(&sq_hi);
+    if (sq_tx_hi0 < 0) sq_tx_hi0 = hi;
+    if (!storage_dsht_sharded() && seq <= hi && (!sq_tx_reuse || seq < sq_tx_reuse)) sq_tx_reuse = seq;
+    while (seq > hi && !ng_atomic_cas_weak_explicit(&sq_hi, &hi, seq, NG_MO_SEQ_CST, NG_MO_SEQ_CST)) {}
     if (seq > sq_tx_max) sq_tx_max = seq;
 }
 
 void ngdb_seq_commit(void) {
-    if (sq_tx_max > ng_atomic_load(&sq_head)) ng_atomic_store(&sq_head, sq_tx_max);
+    long long head = ng_atomic_load(&sq_head);
+    while (sq_tx_max > head && !ng_atomic_cas_weak_explicit(&sq_head, &head, sq_tx_max, NG_MO_SEQ_CST, NG_MO_SEQ_CST)) {}
+    if (sq_tx_inflight) {
+        ng_atomic_store_explicit(&sq_inflight[sq_slot], 0, NG_MO_SEQ_CST);
+        sq_tx_inflight = false;
+    }
     if (sq_tx_reuse) {
         long long old = ng_atomic_load(&sq_reuse);
         while ((!old || sq_tx_reuse < old) &&
@@ -163,13 +207,18 @@ void ngdb_seq_commit(void) {
 }
 
 void ngdb_seq_rollback(void) {
-    if (sq_tx_hi0 >= 0) sq_hi = sq_tx_hi0;      /* the rolled back seqs come again: not a reuse */
+    if (!storage_dsht_sharded() && sq_tx_hi0 >= 0) ng_atomic_store(&sq_hi, sq_tx_hi0);
+    if (sq_tx_inflight) {
+        ng_atomic_store_explicit(&sq_inflight[sq_slot], 0, NG_MO_SEQ_CST);
+        sq_tx_inflight = false;
+    }
     sq_tx_max = sq_tx_reuse = 0; sq_tx_hi0 = -1;
 }
 
 void ngdb_write_scratch_free(void) {
     fts_done = -1;
-    vanished_state = tomb_state = -1;
+    ng_atomic_store(&vanished_state, 0);
+    ng_atomic_store(&tomb_state, 0);
     free(tr_rows); free(tr_buf);
     tr_rows = NULL; tr_buf = NULL; tr_cap = tr_buf_cap = 0;
 }
@@ -255,13 +304,15 @@ static bool store_tags(const event_t *ev, sqlite3_int64 seq) {
  * 
  * Note: Does NOT duplicate-check before insert (relies on DB unique constraint)
  */
-static int table_any(int *state, const char *sql) {
-    if (*state >= 0) return *state;
+static int table_any(ng_atomic_int *state, const char *sql) {
+    int cur = ng_atomic_load(state);
+    if (cur > 0) return cur - 1;
     sqlite3_stmt *s;
     if (ngdb_prepare(sql, -1, &s, NULL) != SQLITE_OK) return -1;
-    if (sqlite3_step(s) == SQLITE_ROW) *state = sqlite3_column_int(s, 0) ? 1 : 0;
+    int r = -1;
+    if (sqlite3_step(s) == SQLITE_ROW) { r = sqlite3_column_int(s, 0) ? 1 : 0; ng_atomic_store(state, r + 1); }
     sqlite3_finalize(s);
-    return *state;
+    return r;
 }
 static int vanished_any(void) { return table_any(&vanished_state, "SELECT EXISTS(SELECT 1 FROM vanished)"); }
 static int tomb_any(void) { return table_any(&tomb_state, "SELECT EXISTS(SELECT 1 FROM deleted_event)"); }
@@ -361,7 +412,7 @@ static storage_put_t insert_event(const event_t *ev) {
     sqlite3_bind_text(stmt, 6, ev->content ? ev->content : "", -1, SQLITE_STATIC);
     ngdb_bind_hex(stmt, 7, ev->sig, sigb, sizeof sigb);
     const bool mem = ngdb_tag_memory();
-    const uint64_t mseq = mem || sharded ? ngdb_seq_take() : 0;
+    const uint64_t mseq = mem || sharded ? seq_take_for_tx() : 0;
     if (mseq) sqlite3_bind_int64(stmt, 8, (sqlite3_int64) mseq);
     else sqlite3_bind_null(stmt, 8);
     rc = sqlite3_step(stmt);
@@ -431,7 +482,7 @@ bool ngdb_add_tombstone(const char *id, const char *pubkey) {
     ngdb_bind_hex(t, 2, pubkey, pkb, sizeof pkb);
     int rc = sqlite3_step(t);
     sqlite3_reset(t);
-    if (rc == SQLITE_DONE) tomb_state = 1;
+    if (rc == SQLITE_DONE) ng_atomic_store(&tomb_state, 2);
     return rc == SQLITE_DONE;
 }
 
@@ -473,7 +524,11 @@ static bool tags_delete_address(const char *tags_json, const char *addr, const c
  * ev->created_at, STORAGE_ADMIT_NEWEST if not, FAILED on error. One lookup
  * on pubkindtimeidx: an author's kind 5 events at or after created_at. */
 static storage_admit_t address_deleted(const event_t *ev, const char *dtag) {
-    sqlite3_stmt *sel = ngdb_ps(PS_ADDR_DEL_SEL);
+    uint8_t pkb[32];
+    size_t pkn = 0;
+    bool sharded = storage_dsht_sharded();
+    sqlite3_stmt *sel = (sharded && hex_to_bytes(ev->pubkey, strlen(ev->pubkey), pkb, sizeof pkb, &pkn) && pkn == 32)
+                      ? storage_dsht_addr_del_sel(pkb) : ngdb_ps(PS_ADDR_DEL_SEL);
     if (!sel) return STORAGE_ADMIT_FAILED;
     size_t dl = dtag ? strlen(dtag) : 0;
     char *addr = (char *) malloc(dl + 96), *alt = NULL;
@@ -484,7 +539,6 @@ static storage_admit_t address_deleted(const event_t *ev, const char *dtag) {
         snprintf(altbuf, sizeof altbuf, "%.*s", n - 1, addr);
         alt = altbuf;
     }
-    uint8_t pkb[32];
     ngdb_bind_hex(sel, 1, ev->pubkey, pkb, sizeof pkb);
     sqlite3_bind_int64(sel, 2, (sqlite3_int64) ev->created_at);
     storage_admit_t verdict = STORAGE_ADMIT_NEWEST;
@@ -500,9 +554,13 @@ static storage_admit_t address_deleted(const event_t *ev, const char *dtag) {
 }
 
 storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
-    sqlite3_stmt *sel = ngdb_ps(PS_REPL_SEL);
-    if (!sel || !ev) return STORAGE_ADMIT_FAILED;
+    if (!ev) return STORAGE_ADMIT_FAILED;
     uint8_t pkb[32], idb[32];
+    size_t pkn = 0;
+    bool sharded = storage_dsht_sharded();
+    bool has_pk = hex_to_bytes(ev->pubkey, strlen(ev->pubkey), pkb, sizeof pkb, &pkn) && pkn == 32;
+    sqlite3_stmt *sel = (sharded && has_pk) ? storage_dsht_repl_sel(pkb) : ngdb_ps(PS_REPL_SEL);
+    if (!sel) return STORAGE_ADMIT_FAILED;
     ngdb_bind_hex(sel, 1, ev->pubkey, pkb, sizeof pkb);
     sqlite3_bind_int(sel, 2, ev->kind);
     char (*victims)[MAX_ID_SIZE + 1] = NULL;
@@ -531,7 +589,7 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
     sqlite3_reset(sel);
     if (verdict == STORAGE_ADMIT_NEWEST) verdict = address_deleted(ev, dtag);
     if (verdict == STORAGE_ADMIT_NEWEST) {
-        sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
+        sqlite3_stmt *del = (sharded && has_pk) ? storage_dsht_del_id(pkb) : ngdb_ps(PS_DEL_ID);
         for (size_t i = 0; del && i < nv; i++) {
             ngdb_bind_hex(del, 1, victims[i], idb, sizeof idb);
             if (sqlite3_step(del) != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
@@ -831,7 +889,7 @@ bool ngdb_vanish(const char *pubkey, time_t until, void (*forget)(const char *he
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return false;
     }
-    vanished_state = 1;
+    ng_atomic_store(&vanished_state, 2);
     if (!prepare("DELETE FROM event WHERE " VANISH_AUTHOR, &stmt)) return false;
     sqlite3_bind_text(stmt, 1, pubkey, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, (sqlite3_int64) until);

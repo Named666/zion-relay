@@ -30,6 +30,7 @@
 #include "json_lite.h"
 #include "ng_config.h"
 #include "storage.h"
+#include "storage_dsht.h"
 #include "storage_internal.h"
 #include "hex.h"
 
@@ -317,6 +318,48 @@ static int64_t ckpt_get(void) {
     return v;
 }
 
+static int project_shard(int part, const char *s, int max, int64_t *last_out) {
+    sqlite3_stmt *ck_st = NULL;
+    if (ngdb_prepare("SELECT applied_seq FROM projection_checkpoint WHERE projection='social' AND partition_id=?1",
+                     -1, &ck_st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(ck_st, 1, part);
+    int64_t ck = sqlite3_step(ck_st) == SQLITE_ROW ? sqlite3_column_int64(ck_st, 0) : 0;
+    sqlite3_finalize(ck_st);
+    int64_t last = ck;
+    sqlite3_stmt *sel = NULL;
+    char *sql = sqlite3_mprintf("SELECT seq, event_id, operation FROM %s.projection_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2", s);
+    bool ok = sql && ngdb_prepare(sql, -1, &sel, NULL) == SQLITE_OK;
+    sqlite3_free(sql);
+    if (!ok) return -1;
+    sqlite3_bind_int64(sel, 1, ck);
+    sqlite3_bind_int(sel, 2, max);
+    int n = 0, rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(sel)) == SQLITE_ROW) {
+        int64_t seq = sqlite3_column_int64(sel, 0);
+        uint8_t eid[32];
+        if (sqlite3_column_bytes(sel, 1) != 32) { last = seq; n++; continue; }
+        memcpy(eid, sqlite3_column_blob(sel, 1), 32);
+        ok = sqlite3_column_int(sel, 2) == 2 ? apply_delete(eid) : apply_insert(eid);
+        last = seq; n++;
+    }
+    if (ok && rc != SQLITE_DONE && rc != SQLITE_ROW) ok = false;
+    sqlite3_finalize(sel);
+    if (ok && n) {
+        sqlite3_stmt *cp = NULL;
+        ok = ngdb_prepare("INSERT INTO projection_checkpoint (projection, partition_id, applied_seq) VALUES ('social', ?1, ?2)"
+                          " ON CONFLICT(projection, partition_id) DO UPDATE SET applied_seq = excluded.applied_seq",
+                          -1, &cp, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_int(cp, 1, part);
+            sqlite3_bind_int64(cp, 2, last);
+            ok = sqlite3_step(cp) == SQLITE_DONE;
+        }
+        sqlite3_finalize(cp);
+    }
+    if (last_out) *last_out = last;
+    return ok ? n : -1;
+}
+
 int ngdb_project_step(int max, int64_t *applied_seq) {
     if (sqlite3_exec(ngdb_conn, "SAVEPOINT pj", NULL, NULL, NULL) != SQLITE_OK) return -1;
     int64_t ck = ckpt_get(), last = ck;
@@ -345,6 +388,16 @@ int ngdb_project_step(int max, int64_t *applied_seq) {
         ok = tr && cp;
         if (ok) { sqlite3_bind_int64(tr, 1, last); ok = step_ok(tr); }
         if (ok) { sqlite3_bind_int64(cp, 1, last); ok = step_ok(cp); }
+    }
+    if (ok && storage_dsht_sharded() && n < max) {
+        int shards = storage_dsht_shard_count();
+        for (int i = 1; ok && i < shards && n < max; i++) {
+            char alias[16];
+            int64_t slast = 0;
+            int got = project_shard(i, storage_dsht_schema_name(i, alias), max - n, &slast);
+            if (got < 0) ok = false;
+            else { n += got; if (slast > last) last = slast; }
+        }
     }
     if (!ok) {
         sqlite3_exec(ngdb_conn, "ROLLBACK TO pj", NULL, NULL, NULL);

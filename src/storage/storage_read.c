@@ -768,8 +768,16 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
                 filter = &bounded;
             }
         }
+        bool sharded = storage_dsht_sharded();
+        char shard_tbl[24];
+        const char *direct_tbl = (sharded && filter->authors_count == 1 && !filter->ids_count && !filter->tags_count)
+                               ? storage_dsht_author_table(filter->authors[0], shard_tbl) : NULL;
+        sq_set_sharded_view(sharded);
+        sq_set_event_table(direct_tbl);
         sq_query_t q = {0};
         ng_status_t st = sq_build(&q, filter, do_count, limit + 1);
+        sq_set_event_table(NULL);
+        sq_set_sharded_view(false);
         if (st != NG_OK) {
             sq_free(&q);
             if (topk) sqlite3_exec(ngdb_conn, "RELEASE ng_topk", NULL, NULL, NULL);
@@ -807,14 +815,20 @@ bool ngdb_read_begin(int64_t *seq) {
     *seq = 0;
     if (!ngdb_conn || rsnap_open || !sqlite3_get_autocommit(ngdb_conn) || !storage_dsht_refresh()) return false;
     if (sqlite3_exec(ngdb_conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return false;
-    sqlite3_stmt *st = NULL;
-    int rc = ngdb_prepare("SELECT max(seq) FROM event", -1, &st, NULL);
-    if (rc == SQLITE_OK) {
-        rc = sqlite3_step(st);                   /* the snapshot starts here */
-        if (rc == SQLITE_ROW) *seq = (int64_t) sqlite3_column_int64(st, 0);
+    bool got;
+    if (storage_dsht_sharded()) {
+        got = storage_dsht_max_seq(seq);
+    } else {
+        sqlite3_stmt *st = NULL;
+        int rc = ngdb_prepare("SELECT max(seq) FROM event", -1, &st, NULL);
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_step(st);               /* the snapshot starts here */
+            if (rc == SQLITE_ROW) *seq = (int64_t) sqlite3_column_int64(st, 0);
+        }
+        sqlite3_finalize(st);
+        got = rc == SQLITE_ROW || rc == SQLITE_DONE;
     }
-    sqlite3_finalize(st);
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+    if (!got) {
         sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
         return false;
     }

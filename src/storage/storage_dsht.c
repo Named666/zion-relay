@@ -44,7 +44,7 @@ static char legacy_path[PATH_MAX];
 static NG_THREAD_LOCAL sqlite3 *connection;
 static NG_THREAD_LOCAL int installed, attached, delete_count;
 static NG_THREAD_LOCAL layout_t local;
-static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS];
+static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS], *repl_sels[PARTS], *addr_del_sels[PARTS], *del_ids[PARTS], *max_seq_stmt, *fts_feed_stmt;
 static bool shard_name(const char *name);
 
 static const char shard_sql[] =
@@ -54,7 +54,10 @@ static const char shard_sql[] =
     " content TEXT NOT NULL,sig BLOB NOT NULL);"
     "CREATE INDEX IF NOT EXISTS pubkindtimeidx ON event(pubkey,kind,created_at DESC);"
     "CREATE INDEX IF NOT EXISTS timeidx ON event(created_at DESC);"
-    "CREATE INDEX IF NOT EXISTS kindtimeidx ON event(kind,created_at DESC);";
+    "CREATE INDEX IF NOT EXISTS kindtimeidx ON event(kind,created_at DESC);"
+    "CREATE TABLE IF NOT EXISTS projection_outbox("
+    " seq INTEGER PRIMARY KEY,event_id BLOB NOT NULL CHECK (length(event_id) = 32),"
+    " operation INTEGER NOT NULL,committed_at INTEGER NOT NULL);";
 
 /* This journal holds ordering and public deletion evidence. Its tickets
  * and the owner row change together in the same SQLite transaction. */
@@ -109,17 +112,20 @@ static bool attach(sqlite3 *db, const char *path, int i) {
     return run_alloc(db, sqlite3_mprintf("ATTACH DATABASE %Q AS %s", path, schema(i, alias)));
 }
 
-static bool set_rollback_journal(sqlite3 *db, int i) {
+static bool set_journal_mode(sqlite3 *db, int i, const char *mode) {
     char alias[16];
-    char *sql = sqlite3_mprintf("PRAGMA %s.journal_mode=DELETE", schema(i, alias));
+    char *sql = sqlite3_mprintf("PRAGMA %s.journal_mode=%s", schema(i, alias), mode);
     sqlite3_stmt *st = NULL;
     bool ok = prepare(db, &st, sql) && sqlite3_step(st) == SQLITE_ROW &&
-              sqlite3_column_text(st, 0) && !strcmp((const char *) sqlite3_column_text(st, 0), "delete");
+              sqlite3_column_text(st, 0) && !strcasecmp((const char *) sqlite3_column_text(st, 0), mode);
     sqlite3_finalize(st);
     sqlite3_free(sql);
-    if (!ok) fprintf(stderr, "dsht: could not enable the rollback journal for shard %d\n", i);
+    if (!ok) fprintf(stderr, "dsht: could not enable %s journal for shard %d\n", mode, i);
     return ok;
 }
+
+static bool set_rollback_journal(sqlite3 *db, int i) { return set_journal_mode(db, i, "DELETE"); }
+static bool set_wal_journal(sqlite3 *db, int i) { return set_journal_mode(db, i, "WAL"); }
 
 static bool lock_directory(const char *dir) {
     if (directory_lock >= 0) return true;
@@ -246,7 +252,8 @@ static bool copy_triggers(sqlite3 *db, int n) {
     bool ok = true;
     while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         const char *name = (const char *) sqlite3_column_text(st, 0);
-        if (!strcmp(name, "range_insert") || !strcmp(name, "range_delete")) continue;
+        if (!strcmp(name, "range_insert") || !strcmp(name, "range_delete") ||
+            !strcmp(name, "event_fts_delete") || !strcmp(name, "event_expiry_delete")) continue;
         const char *sql = (const char *) sqlite3_column_text(st, 1);
         const char *action = sql ? strstr(sql, " AFTER ") : NULL;
         const char *target = action ? strstr(action, " ON event") : NULL;
@@ -256,10 +263,19 @@ static bool copy_triggers(sqlite3 *db, int n) {
             target_len = sizeof " ON main.event" - 1;
         }
         if (!target) { ok = false; break; }
+        const char *body = target + target_len;
+        const char *outbox = strstr(body, "INSERT INTO projection_outbox");
         for (int i = 1; i < n && ok; i++) {
-            ok = run_alloc(db, sqlite3_mprintf(
-                "CREATE TEMP TRIGGER \"shard%d_%w\" %.*s ON shard%d.event%s",
-                i, name, (int) (target - action), action, i, target + target_len));
+            if (outbox) {
+                ok = run_alloc(db, sqlite3_mprintf(
+                    "CREATE TEMP TRIGGER \"shard%d_%w\" %.*s ON shard%d.event%.*sINSERT INTO shard%d.projection_outbox%s",
+                    i, name, (int) (target - action), action, i,
+                    (int) (outbox - body), body, i, outbox + sizeof "INSERT INTO projection_outbox" - 1));
+            } else {
+                ok = run_alloc(db, sqlite3_mprintf(
+                    "CREATE TEMP TRIGGER \"shard%d_%w\" %.*s ON shard%d.event%s",
+                    i, name, (int) (target - action), action, i, body));
+            }
         }
     }
     sqlite3_finalize(st);
@@ -276,7 +292,12 @@ static bool detach_view(sqlite3 *db) {
     for (int i = 0; i < PARTS; i++) {
         sqlite3_finalize(inserts[i]); inserts[i] = NULL;
         sqlite3_finalize(deletes[i]); deletes[i] = NULL;
+        sqlite3_finalize(repl_sels[i]); repl_sels[i] = NULL;
+        sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
+        sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
     }
+    sqlite3_finalize(max_seq_stmt); max_seq_stmt = NULL;
+    sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     sqlite3_stmt *st = NULL;
     if (!prepare(db, &st, "SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name GLOB 'shard[0-9]*'"))
         return false;
@@ -311,9 +332,17 @@ bool storage_dsht_refresh(void) {
     pthread_mutex_lock(&layout_mu);
     bool ok = detach_view(db);
     bool writable = sqlite3_db_readonly(db, "main") == 0;
+    int cache_kib = writable ? 262144 : (layout.n > 1 ? 65536 / layout.n : 65536);
+    if (cache_kib < 8192) cache_kib = 8192;
+    if (ok && !writable && layout.n > 1)
+        run_alloc(db, sqlite3_mprintf("PRAGMA main.cache_size=-%d", cache_kib));
     for (int i = 1; ok && i < layout.n; i++) {
         ok = attach(db, layout.shard[i].path, i);
-        if (ok) attached++;
+        if (ok) {
+            attached++;
+            char alias[16];
+            run_alloc(db, sqlite3_mprintf("PRAGMA %s.cache_size=-%d", schema(i, alias), cache_kib));
+        }
     }
     sqlite3_str *view = sqlite3_str_new(db);
     sqlite3_str_appendall(view, "CREATE TEMP VIEW event AS ");
@@ -350,7 +379,12 @@ void storage_dsht_thread_close(void) {
     for (int i = 0; i < PARTS; i++) {
         sqlite3_finalize(inserts[i]); inserts[i] = NULL;
         sqlite3_finalize(deletes[i]); deletes[i] = NULL;
+        sqlite3_finalize(repl_sels[i]); repl_sels[i] = NULL;
+        sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
+        sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
     }
+    sqlite3_finalize(max_seq_stmt); max_seq_stmt = NULL;
+    sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     connection = NULL;
     installed = attached = delete_count = local.n = 0;
 }
@@ -407,6 +441,15 @@ int storage_dsht_writer(const char *author_hex) {
     return local.shard[owner_of(&local, key)].writer;
 }
 
+int storage_dsht_writer_for(const char *author_hex) {
+    uint8_t key[32];
+    if (!ng_atomic_load(&generation) || !author_hex || !hex_decode(author_hex, 32, key)) return 0;
+    pthread_mutex_lock(&layout_mu);
+    int w = layout.n ? layout.shard[owner_of(&layout, key)].writer : 0;
+    pthread_mutex_unlock(&layout_mu);
+    return w;
+}
+
 sqlite3_stmt *storage_dsht_insert(const uint8_t author[32]) {
     int i = owner_of(&local, author);
     sqlite3_stmt **st = &inserts[i];
@@ -414,6 +457,51 @@ sqlite3_stmt *storage_dsht_insert(const uint8_t author[32]) {
         char alias[16];
         char *sql = sqlite3_mprintf("INSERT INTO %s.event (id,pubkey,created_at,kind,tags,content,sig,seq)"
                                   " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING", schema(i, alias));
+        bool ok = prepare(ngdb_conn, st, sql);
+        sqlite3_free(sql);
+        if (!ok) return NULL;
+    }
+    sqlite3_clear_bindings(*st);
+    return *st;
+}
+
+sqlite3_stmt *storage_dsht_repl_sel(const uint8_t author[32]) {
+    if (!storage_dsht_refresh() || !local.n) return NULL;
+    int i = owner_of(&local, author);
+    sqlite3_stmt **st = &repl_sels[i];
+    if (!*st) {
+        char alias[16];
+        char *sql = sqlite3_mprintf("SELECT lower(hex(id)), created_at, tags FROM %s.event WHERE pubkey = ?1 AND kind = ?2", schema(i, alias));
+        bool ok = prepare(ngdb_conn, st, sql);
+        sqlite3_free(sql);
+        if (!ok) return NULL;
+    }
+    sqlite3_clear_bindings(*st);
+    return *st;
+}
+
+sqlite3_stmt *storage_dsht_addr_del_sel(const uint8_t author[32]) {
+    if (!storage_dsht_refresh() || !local.n) return NULL;
+    int i = owner_of(&local, author);
+    sqlite3_stmt **st = &addr_del_sels[i];
+    if (!*st) {
+        char alias[16];
+        char *sql = sqlite3_mprintf("SELECT tags FROM %s.event WHERE pubkey = ?1 AND kind = 5 AND created_at >= ?2", schema(i, alias));
+        bool ok = prepare(ngdb_conn, st, sql);
+        sqlite3_free(sql);
+        if (!ok) return NULL;
+    }
+    sqlite3_clear_bindings(*st);
+    return *st;
+}
+
+sqlite3_stmt *storage_dsht_del_id(const uint8_t author[32]) {
+    if (!storage_dsht_refresh() || !local.n) return NULL;
+    int i = owner_of(&local, author);
+    sqlite3_stmt **st = &del_ids[i];
+    if (!*st) {
+        char alias[16];
+        char *sql = sqlite3_mprintf("DELETE FROM %s.event WHERE id = ?1", schema(i, alias));
         bool ok = prepare(ngdb_conn, st, sql);
         sqlite3_free(sql);
         if (!ok) return NULL;
@@ -434,7 +522,10 @@ static bool shard_init(const char *path) {
     bool ok = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK;
     if (ok) {
         sqlite3_busy_timeout(db, 5000);
-        ok = set_rollback_journal(db, 0) && run(db, shard_sql) && run(db, journal_sql);
+        const char *ps_env = getenv("NG_PAGE_SIZE");
+        run_alloc(db, sqlite3_mprintf("PRAGMA page_size = %d", ps_env ? atoi(ps_env) : 2048));
+        ok = set_wal_journal(db, 0) && run(db, "PRAGMA synchronous=FULL") &&
+             run(db, shard_sql) && run(db, journal_sql);
     }
     sqlite3_close_v2(db);
     return ok;
@@ -479,7 +570,7 @@ static bool rebalance(const char *dir, const char *handoff, const layout_t *next
     }
     for (int i = 1; ok && i < next->n + extra; i++) {
         const char *file = i < next->n ? next->shard[i].path : old[i - next->n];
-        ok = (i < next->n || shard_init(file)) && attach(db, file, i) && set_rollback_journal(db, i);
+        ok = (i < next->n || shard_init(file)) && attach(db, file, i) && set_wal_journal(db, i);
     }
 
     /* Move only the misplaced events. Rollback journals make the transfer
@@ -522,8 +613,8 @@ static bool rebalance(const char *dir, const char *handoff, const layout_t *next
         char a[16];
         const char *name = schema(i, a);
         ok = run_alloc(db, sqlite3_mprintf(
-            "INSERT INTO %s.event SELECT seq,id,pubkey,created_at,kind,tags,content,sig FROM move WHERE owner=%d;"
-            "INSERT INTO %s.dsht_change SELECT ticket,id,author,removed FROM move_change WHERE owner=%d",
+            "INSERT OR IGNORE INTO %s.event SELECT seq,id,pubkey,created_at,kind,tags,content,sig FROM move WHERE owner=%d;"
+            "INSERT OR IGNORE INTO %s.dsht_change SELECT ticket,id,author,removed FROM move_change WHERE owner=%d",
             name, i, name, i));
     }
     if (ok) {
@@ -538,6 +629,12 @@ static bool rebalance(const char *dir, const char *handoff, const layout_t *next
         char archive[PATH_MAX];
         ok = snprintf(archive, sizeof archive, "%s/retired-XXXXXX", dir) < (int) sizeof archive && mkdtemp(archive);
         for (int i = 0; ok && i < extra; i++) {
+            sqlite3 *ret = NULL;
+            if (sqlite3_open_v2(old[i], &ret, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
+                sqlite3_busy_timeout(ret, 5000);
+                (void) set_rollback_journal(ret, 0);
+            }
+            sqlite3_close_v2(ret);
             char dest[PATH_MAX];
             ok = snprintf(dest, sizeof dest, "%s/%s%s", archive, strncmp(old[i], handoff, strlen(handoff)) ? "" : "handoff-",
                           strrchr(old[i], '/') + 1) < (int) sizeof dest &&
@@ -572,7 +669,7 @@ bool storage_dsht_open(const char **keys, int count, const char *view, char inst
     }
     if (strcmp(main, next.shard[0].path)) return false;
     bool startup = !storage_dsht_sharded();
-    if (startup && !set_rollback_journal(ngdb_conn, 0)) return false;
+    if (startup && !set_wal_journal(ngdb_conn, 0)) return false;
     if (!run(ngdb_conn, "DROP TRIGGER IF EXISTS main.dsht_insert; DROP TRIGGER IF EXISTS main.dsht_delete") ||
         !run(ngdb_conn, journal_sql)) return false;
 
@@ -624,6 +721,82 @@ void storage_dsht_shutdown(void) {
 }
 
 /* No deletion of an unknown or private target is transferable. */
+bool storage_dsht_max_seq(int64_t *out) {
+    *out = 0;
+    if (!ngdb_conn || !storage_dsht_refresh() || local.n < 1) return false;
+    if (!max_seq_stmt) {
+        sqlite3_str *q = sqlite3_str_new(ngdb_conn);
+        sqlite3_str_appendall(q, "SELECT max(m) FROM (");
+        for (int i = 0; i < local.n; i++) {
+            char alias[16];
+            sqlite3_str_appendf(q, "%sSELECT coalesce(max(seq),0) AS m FROM %s.event",
+                                i ? " UNION ALL " : "", schema(i, alias));
+        }
+        sqlite3_str_appendall(q, ")");
+        char *sql = sqlite3_str_finish(q);
+        bool ok = prepare(ngdb_conn, &max_seq_stmt, sql);
+        sqlite3_free(sql);
+        if (!ok) return false;
+    }
+    int rc = sqlite3_step(max_seq_stmt);
+    if (rc == SQLITE_ROW) *out = (int64_t) sqlite3_column_int64(max_seq_stmt, 0);
+    sqlite3_reset(max_seq_stmt);
+    return rc == SQLITE_ROW || rc == SQLITE_DONE;
+}
+
+bool storage_dsht_fts_feed(int64_t after, int64_t upto) {
+    if (!ngdb_conn || !storage_dsht_refresh() || local.n < 1) return false;
+    if (!fts_feed_stmt) {
+        sqlite3_str *q = sqlite3_str_new(ngdb_conn);
+        sqlite3_str_appendall(q, "INSERT INTO event_fts (rowid, content) ");
+        for (int i = 0; i < local.n; i++) {
+            char alias[16];
+            sqlite3_str_appendf(q, "%sSELECT seq, content FROM %s.event"
+                                " WHERE seq > ?1 AND seq <= ?2 AND content != '' AND " NG_SEARCH_KIND_SQL("+kind"),
+                                i ? " UNION ALL " : "", schema(i, alias));
+        }
+        char *sql = sqlite3_str_finish(q);
+        bool ok = prepare(ngdb_conn, &fts_feed_stmt, sql);
+        sqlite3_free(sql);
+        if (!ok) return false;
+    }
+    sqlite3_bind_int64(fts_feed_stmt, 1, (sqlite3_int64) after);
+    sqlite3_bind_int64(fts_feed_stmt, 2, (sqlite3_int64) upto);
+    int rc = sqlite3_step(fts_feed_stmt);
+    sqlite3_reset(fts_feed_stmt);
+    return rc == SQLITE_DONE;
+}
+
+int storage_dsht_shard_count(void) {
+    if (!storage_dsht_refresh()) return 0;
+    return local.n;
+}
+
+const char *storage_dsht_schema_name(int i, char alias[16]) {
+    return schema(i, alias);
+}
+
+const char *storage_dsht_author_table(const char *author_hex, char buf[24]) {
+    uint8_t key[32];
+    if (!local.n || !author_hex || !hex_decode(author_hex, 32, key)) return NULL;
+    char alias[16];
+    int i = owner_of(&local, key);
+    snprintf(buf, 24, "%s.event", schema(i, alias));
+    return buf;
+}
+
+void storage_dsht_checkpoint(bool idle) {
+    if (!ngdb_conn || !local.n) return;
+    int mode = idle ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE;
+    if (idle) sqlite3_busy_timeout(ngdb_conn, 0);
+    for (int i = 0; i < local.n; i++) {
+        char alias[16];
+        int log = 0, done = 0;
+        (void) sqlite3_wal_checkpoint_v2(ngdb_conn, schema(i, alias), mode, &log, &done);
+    }
+    if (idle) sqlite3_busy_timeout(ngdb_conn, 1500);
+}
+
 bool storage_dsht_public_deletion(const event_t *ev) {
     if (event_has_tag(ev, "a", NULL)) return false;
     sqlite3_stmt *st = NULL;

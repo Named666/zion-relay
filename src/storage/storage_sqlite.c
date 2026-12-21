@@ -12,6 +12,7 @@
 #include "storage_query.h"
 #include "memidx.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,7 +179,7 @@ static bool db_search = true;
 static bool db_sharded;
 /* A blocked event yields quickly so other ranges can progress. A commit
  * or a maintenance write may have to wait for a full WoT read snapshot. */
-enum { SHARD_WRITE_WAIT_MS = 15, SHARD_COMMIT_WAIT_MS = 1500 };
+enum { SHARD_WRITE_WAIT_MS = 50, SHARD_COMMIT_WAIT_MS = 1500 };
 void storage_set_shard_mode(bool enabled) { db_sharded = enabled; }
 void storage_set_search(bool on) { db_search = on; }
 ng_atomic_bool ngdb_proj_on;
@@ -322,7 +323,8 @@ bool ngdb_tag_memory(void) { return db_mem_on; }
  * the tombstone bitmap stay meaningful across deletes, rollbacks and
  * restarts. Initialised by init past MAX(seq) and the snapshot. */
 static ng_atomic_ullong db_next_seq;
-uint64_t ngdb_seq_take(void) { return ng_atomic_fetch_add_explicit(&db_next_seq, 1, NG_MO_RELAXED); }
+uint64_t ngdb_seq_take(void) { return ng_atomic_fetch_add_explicit(&db_next_seq, 1, NG_MO_SEQ_CST); }
+uint64_t ngdb_seq_peek(void) { return ng_atomic_load_explicit(&db_next_seq, NG_MO_SEQ_CST); }
 
 /* ---- memory-mode transaction bookkeeping (per read-write connection) ----
  * Deletes reach memidx through a TEMP trigger calling ng_tomb(old.seq) on
@@ -332,19 +334,32 @@ uint64_t ngdb_seq_take(void) { return ng_atomic_fetch_add_explicit(&db_next_seq,
  * once (readers recheck every candidate in SQL, so an uncommitted posting
  * only costs a lookup); the first seq of the open transaction is kept so
  * a rollback tombstones its whole seq range. */
-static NG_THREAD_LOCAL uint64_t *mt_pending;
-static NG_THREAD_LOCAL size_t mt_n, mt_cap;
-static NG_THREAD_LOCAL uint64_t mt_first_ins;
+static NG_THREAD_LOCAL uint64_t *mt_pending, *mt_ins;
+static NG_THREAD_LOCAL size_t mt_n, mt_cap, mt_ins_n, mt_ins_cap;
+static NG_THREAD_LOCAL bool replica_writer;
 
-static void mt_reset(void) { mt_n = 0; mt_first_ins = 0; }
+void storage_set_replica_writer(bool on) { replica_writer = on; }
+
+static void mt_reset(void) { mt_n = 0; mt_ins_n = 0; }
 static void mt_apply(void) {
     for (size_t i = 0; i < mt_n; i++) memidx_tomb_set(mt_pending[i]);
     mt_reset();
 }
-static void mt_free(void) { free(mt_pending); mt_pending = NULL; mt_cap = 0; mt_reset(); }
+static void mt_free(void) {
+    free(mt_pending); mt_pending = NULL; mt_cap = 0;
+    free(mt_ins); mt_ins = NULL; mt_ins_cap = 0;
+    mt_reset();
+}
 
 void ngdb_mem_inserted(uint64_t seq) {
-    if (db_mem_on && !mt_first_ins && ngdb_conn && !sqlite3_get_autocommit(ngdb_conn)) mt_first_ins = seq;
+    if (!db_mem_on || !ngdb_conn || sqlite3_get_autocommit(ngdb_conn)) return;
+    if (mt_ins_n == mt_ins_cap) {
+        size_t nc = ng_grow_cap(mt_ins_cap, mt_ins_n + 1, 64);
+        uint64_t *p = (uint64_t *) ng_realloc_array(mt_ins, nc, sizeof(*p));
+        if (!p) return;
+        mt_ins = p; mt_ins_cap = nc;
+    }
+    mt_ins[mt_ins_n++] = seq;
 }
 void ngdb_mem_settle(void) {
     if (db_mem_on && ngdb_conn && sqlite3_get_autocommit(ngdb_conn)) mt_apply();
@@ -367,9 +382,64 @@ static void sql_tomb(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     tomb_seq(sqlite3_value_int64(argv[0]));
 }
 
+static pthread_mutex_t fts_del_mu = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3_int64 *fts_del_q;
+static size_t fts_del_n, fts_del_cap;
+
+static void fts_del_enqueue(sqlite3_int64 seq) {
+    pthread_mutex_lock(&fts_del_mu);
+    if (fts_del_n == fts_del_cap) {
+        size_t nc = ng_grow_cap(fts_del_cap, fts_del_n + 1, 64);
+        sqlite3_int64 *p = (sqlite3_int64 *) ng_realloc_array(fts_del_q, nc, sizeof(*p));
+        if (p) { fts_del_q = p; fts_del_cap = nc; }
+    }
+    if (fts_del_n < fts_del_cap) fts_del_q[fts_del_n++] = seq;
+    pthread_mutex_unlock(&fts_del_mu);
+}
+
+static bool fts_del_drain(void) {
+    pthread_mutex_lock(&fts_del_mu);
+    if (!fts_del_n) { pthread_mutex_unlock(&fts_del_mu); return true; }
+    size_t n = fts_del_n;
+    sqlite3_int64 *items = fts_del_q;
+    fts_del_q = NULL; fts_del_n = fts_del_cap = 0;
+    pthread_mutex_unlock(&fts_del_mu);
+    sqlite3_stmt *st = NULL, *ex = NULL;
+    bool ok = ngdb_prepare("DELETE FROM event_fts WHERE rowid = ?1", -1, &st, NULL) == SQLITE_OK &&
+              ngdb_prepare("DELETE FROM event_expiry WHERE seq = ?1", -1, &ex, NULL) == SQLITE_OK;
+    for (size_t i = 0; ok && i < n; i++) {
+        sqlite3_bind_int64(st, 1, items[i]);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_reset(st);
+        if (ok) {
+            sqlite3_bind_int64(ex, 1, items[i]);
+            ok = sqlite3_step(ex) == SQLITE_DONE;
+            sqlite3_reset(ex);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_finalize(ex);
+    if (!ok) {
+        pthread_mutex_lock(&fts_del_mu);
+        for (size_t i = 0; i < n; i++) {
+            if (fts_del_n == fts_del_cap) {
+                size_t nc = ng_grow_cap(fts_del_cap, fts_del_n + 1, 64);
+                sqlite3_int64 *p = (sqlite3_int64 *) ng_realloc_array(fts_del_q, nc, sizeof(*p));
+                if (!p) break;
+                fts_del_q = p; fts_del_cap = nc;
+            }
+            fts_del_q[fts_del_n++] = items[i];
+        }
+        pthread_mutex_unlock(&fts_del_mu);
+    }
+    free(items);
+    return ok;
+}
+
 void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind) {
     tomb_seq(seq);
     ngdb_gen_touch(kind);
+    fts_del_enqueue(seq);
 }
 
 /* Any rollback (ROLLBACK, or SQLite's own after an I/O / full-disk error
@@ -378,8 +448,7 @@ void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind) {
 static void mt_rollback_hook(void *arg) {
     (void) arg;
     if (!db_mem_on) return;
-    uint64_t next = ng_atomic_load_explicit(&db_next_seq, NG_MO_RELAXED);
-    if (mt_first_ins && next > mt_first_ins) memidx_tomb_range(mt_first_ins, next - 1);
+    for (size_t i = 0; i < mt_ins_n; i++) memidx_tomb_set(mt_ins[i]);
     mt_reset();
 }
 
@@ -837,7 +906,7 @@ static bool storage_init_sqlite3(const char *dsn) {
         "PRAGMA temp_store = memory;";
 
     char *errmsg = NULL;
-    if (sqlite3_exec(ngdb_conn, db_sharded ? "PRAGMA journal_mode=DELETE" : "PRAGMA journal_mode=WAL",
+    if (sqlite3_exec(ngdb_conn, "PRAGMA journal_mode=WAL",
                      NULL, NULL, &errmsg) != SQLITE_OK ||
         sqlite3_exec(ngdb_conn, pragmas_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", errmsg);
@@ -1082,7 +1151,6 @@ static bool storage_exec_sqlite3(const char *sql) {
 static bool storage_checkpoint_sqlite3(void) {
     int log = 0, done = 0;
     if (!ngdb_conn) return false;
-    if (db_sharded) return true;
     static int min_frames = -1, idle_ms;
     static unsigned long long done_n = ~0ull, trunc_n = ~0ull;  /* commit counts at the last full backfill / truncate (this thread only) */
     if (min_frames < 0) {
@@ -1094,6 +1162,11 @@ static bool storage_checkpoint_sqlite3(void) {
     const bool idle = mono_ms() - ng_atomic_load(&wal_commit_ms) >= idle_ms;
     if (idle) {
         if (n == trunc_n) return true;
+        if (db_sharded) {
+            storage_dsht_checkpoint(true);
+            done_n = trunc_n = n;
+            return true;
+        }
         sqlite3_busy_timeout(ngdb_conn, 0);
         int rc = sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
         sqlite3_busy_timeout(ngdb_conn, 5000);
@@ -1101,6 +1174,11 @@ static bool storage_checkpoint_sqlite3(void) {
         return rc == SQLITE_OK || rc == SQLITE_BUSY;
     }
     if (n == done_n || ng_atomic_load(&wal_frames) < min_frames) return true;
+    if (db_sharded) {
+        storage_dsht_checkpoint(false);
+        done_n = n;
+        return true;
+    }
     if (sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) return false;
     if (done >= log) done_n = n;
     static int restart_frames;
@@ -1150,7 +1228,7 @@ static long long fts_knob(int which) {   /* 0 step per batch, 1 lag max, 2 idle 
 static bool storage_fts_commit_step(void) {
     if (!db_sharded) return ngdb_fts_step(fts_knob(0), fts_knob(1), true);
     if (!storage_exec_sqlite3("SAVEPOINT shard_fts")) return false;
-    if (ngdb_fts_step(fts_knob(0), fts_knob(1), true)) return storage_exec_sqlite3("RELEASE shard_fts");
+    if (fts_del_drain() && ngdb_fts_step(fts_knob(0), fts_knob(1), true)) return storage_exec_sqlite3("RELEASE shard_fts");
     int rc = sqlite3_errcode(ngdb_conn) & 0xff;
     if (rc != SQLITE_BUSY) return false;
     ngdb_fts_reset();
@@ -1159,7 +1237,7 @@ static bool storage_fts_commit_step(void) {
 
 static bool storage_commit_sqlite3(void) {
     commit_full = commit_busy = false;
-    bool ok = storage_fts_commit_step();
+    bool ok = replica_writer ? true : storage_fts_commit_step();
     if (ok) {
         /* SQLite already holds the written shards. Give readers a chance
          * to finish their snapshots before backing this transaction out. */
@@ -1178,8 +1256,10 @@ static bool storage_commit_sqlite3(void) {
     if (db_sharded) gen_publish();
     if (db_mem_on) {
         mt_apply();
-        memidx_maintain(65536);
-        memidx_enforce_cap();
+        if (!replica_writer) {
+            memidx_maintain(65536);
+            memidx_enforce_cap();
+        }
     }
     return true;
 }
@@ -1187,13 +1267,13 @@ static bool storage_commit_sqlite3(void) {
  * own transaction. true while rows are still waiting. */
 static bool storage_idle_sqlite3(void) {
     sqlite3_int64 backlog;
-    if (db_sharded) ngdb_fts_reset();
+    if (db_sharded) { ngdb_fts_reset(); sqlite3_busy_timeout(ngdb_conn, SHARD_WRITE_WAIT_MS); }
     if (!ngdb_conn || !ngdb_fts_backlog(&backlog) || backlog <= 0) return false;
-    if (!storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE")) return db_sharded;
-    if (!ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL, false) || !storage_exec_sqlite3("COMMIT")) {
+    if (!storage_exec_sqlite3(db_sharded ? "BEGIN" : "BEGIN IMMEDIATE")) return false;
+    if (!fts_del_drain() || !ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL, false) || !storage_exec_sqlite3("COMMIT")) {
         if (!sqlite3_get_autocommit(ngdb_conn)) storage_exec_sqlite3("ROLLBACK");
         ngdb_fts_reset();
-        return db_sharded;
+        return false;
     }
     return backlog > fts_knob(2);
 }
