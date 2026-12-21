@@ -98,7 +98,7 @@ static bool apply_startup(void) {
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
     storage_set_max_mb(cfg.db_max_mb);
     storage_set_search(cfg.limits.search != 0);
-    bool project = cfg.projections || cfg.acquire.enabled || (cfg.wot.enabled && ng_dsht_enabled(&cfg.acquire.dsht));
+    bool project = ng_config_needs_projections(&cfg);
     storage_set_projections(project);
     qcache_configure((size_t) cfg.limits.query_cache_mb << 20, cfg.limits.query_cache_ttl);
     storage_set_change_gen(cfg.limits.query_cache_mb > 0);

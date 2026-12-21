@@ -82,7 +82,11 @@ static bool fts_step_sql(int ps, sqlite3_int64 a, sqlite3_int64 b, sqlite3_int64
     int rc = sqlite3_step(st);
     if (out) *out = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
     sqlite3_reset(st);
-    if (rc != SQLITE_DONE && rc != SQLITE_ROW) { fprintf(stderr, "SQL error (fts): %s\n", sqlite3_errmsg(ngdb_conn)); return false; }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        if (storage_dsht_sharded() && (rc & 0xff) == SQLITE_BUSY) put_busy = true;
+        else fprintf(stderr, "SQL error (fts): %s\n", sqlite3_errmsg(ngdb_conn));
+        return false;
+    }
     return true;
 }
 
@@ -128,7 +132,7 @@ bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max, bool keep_up) {
  * the mark back to just under it (nothing else lies above max + 1), so it
  * is fed like any other. */
 static bool fts_seq_inserted(sqlite3_int64 seq) {
-    if (!ngdb_search_enabled()) return true;
+    if (!ngdb_search_enabled() || storage_dsht_sharded()) return true;
     if (fts_done < 0 && !fts_step_sql(PS_FTS_DONE_GET, 0, 0, &fts_done)) { fts_done = -1; return false; }
     if (seq > fts_done) return true;
     if (!fts_step_sql(PS_FTS_DONE_SET, seq - 1, 0, NULL)) { fts_done = -1; return false; }
@@ -203,11 +207,13 @@ void ngdb_seq_commit(void) {
         while ((!old || sq_tx_reuse < old) &&
                !ng_atomic_cas_weak_explicit(&sq_reuse, &old, sq_tx_reuse, NG_MO_SEQ_CST, NG_MO_SEQ_CST)) {}
     }
+    if (storage_dsht_sharded()) storage_dsht_seq_commit();
     sq_tx_max = sq_tx_reuse = 0; sq_tx_hi0 = -1;
 }
 
 void ngdb_seq_rollback(void) {
     if (!storage_dsht_sharded() && sq_tx_hi0 >= 0) ng_atomic_store(&sq_hi, sq_tx_hi0);
+    if (storage_dsht_sharded()) storage_dsht_seq_rollback();
     if (sq_tx_inflight) {
         ng_atomic_store_explicit(&sq_inflight[sq_slot], 0, NG_MO_SEQ_CST);
         sq_tx_inflight = false;
@@ -380,7 +386,10 @@ static storage_put_t insert_event(const event_t *ev) {
         rc = sqlite3_step(t);
         sqlite3_reset(t);
         if (rc == SQLITE_ROW) return STORAGE_PUT_TOMBSTONED;
-        if (rc != SQLITE_DONE) return STORAGE_PUT_FAILED;
+        if (rc != SQLITE_DONE) {
+            if (storage_dsht_sharded() && (rc & 0xff) == SQLITE_BUSY) put_busy = true;
+            return STORAGE_PUT_FAILED;
+        }
     }
 
     /* NIP-62: a vanished author cannot re-publish what it asked to erase.
@@ -396,7 +405,10 @@ static storage_put_t insert_event(const event_t *ev) {
             rc = sqlite3_step(t);
             sqlite3_reset(t);
             if (rc == SQLITE_ROW) return STORAGE_PUT_VANISHED;
-            if (rc != SQLITE_DONE) return STORAGE_PUT_FAILED;
+            if (rc != SQLITE_DONE) {
+                if (storage_dsht_sharded() && (rc & 0xff) == SQLITE_BUSY) put_busy = true;
+                return STORAGE_PUT_FAILED;
+            }
         }
     }
 
@@ -419,7 +431,7 @@ static storage_put_t insert_event(const event_t *ev) {
     int changes = sqlite3_changes(ngdb_conn);
     sqlite3_reset(stmt);
     if (rc != SQLITE_DONE) {
-        if (sharded && rc == SQLITE_BUSY) {
+        if (sharded && (rc & 0xff) == SQLITE_BUSY) {
             put_busy = true;
             return STORAGE_PUT_FAILED;
         }
@@ -433,6 +445,7 @@ static storage_put_t insert_event(const event_t *ev) {
     sqlite3_int64 seq = mseq ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
     put_seq_last = (int64_t) seq;
     seq_inserted((int64_t) seq);
+    if (sharded) storage_dsht_seq_note(pkb, (int64_t) seq);
     if (mem) {
         /* On OOM memidx marks itself broken and every tag query takes the
          * JSON scan until restart: the event is stored and found either way. */
@@ -547,7 +560,10 @@ static storage_admit_t address_deleted(const event_t *ev, const char *dtag) {
         if (tags_delete_address((const char *) sqlite3_column_text(sel, 0), addr, alt, ev->kind)) {
             verdict = STORAGE_ADMIT_DELETED; break;
         }
-    if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
+    if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) {
+        if (sharded && (rc & 0xff) == SQLITE_BUSY) put_busy = true;
+        verdict = STORAGE_ADMIT_FAILED;
+    }
     sqlite3_reset(sel);
     free(addr);
     return verdict;
@@ -585,15 +601,23 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
         }
         snprintf(victims[nv++], MAX_ID_SIZE + 1, "%s", id);
     }
-    if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
+    if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) {
+        if (sharded && (rc & 0xff) == SQLITE_BUSY) put_busy = true;
+        verdict = STORAGE_ADMIT_FAILED;
+    }
     sqlite3_reset(sel);
     if (verdict == STORAGE_ADMIT_NEWEST) verdict = address_deleted(ev, dtag);
     if (verdict == STORAGE_ADMIT_NEWEST) {
         sqlite3_stmt *del = (sharded && has_pk) ? storage_dsht_del_id(pkb) : ngdb_ps(PS_DEL_ID);
         for (size_t i = 0; del && i < nv; i++) {
             ngdb_bind_hex(del, 1, victims[i], idb, sizeof idb);
-            if (sqlite3_step(del) != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
+            int drc = sqlite3_step(del);
             sqlite3_reset(del);
+            if (drc != SQLITE_DONE) {
+                if (sharded && (drc & 0xff) == SQLITE_BUSY) put_busy = true;
+                verdict = STORAGE_ADMIT_FAILED;
+                break;
+            }
             dedupe_forget(victims[i]);          /* a resend must reach admission again ("replaced:") */
         }
         if (!del && nv) verdict = STORAGE_ADMIT_FAILED;

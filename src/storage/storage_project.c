@@ -35,7 +35,7 @@
 #include "hex.h"
 
 #define PJ_VERSION 2
-#define PJ_KINDS "1, 3, 6, 7, 16, 10002"
+#define PJ_NON_NOTE_KINDS "3, 6, 7, 16, 10002"
 #define PJ_MAX_RELAYS_PER_LIST 32       /* NIP-65 / kind-3 hint rows taken per event */
 
 enum { REL_REPLY = 1, REL_ROOT = 2, REL_REACTION = 3, REL_REPOST = 4 };
@@ -61,10 +61,12 @@ static const char pj_schema_sql[] =
     "CREATE INDEX IF NOT EXISTS author_relay_relay ON author_relay(relay_id, direction);";
 
 static const char pj_triggers_sql[] =
-    "CREATE TRIGGER IF NOT EXISTS pj_event_ins AFTER INSERT ON main.event WHEN NEW.kind IN (" PJ_KINDS ") BEGIN"
+    "CREATE TRIGGER IF NOT EXISTS pj_event_ins AFTER INSERT ON main.event"
+    " WHEN NEW.kind IN (" PJ_NON_NOTE_KINDS ") OR (NEW.kind = 1 AND instr(NEW.tags, '\"e\"') > 0) BEGIN"
     "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (NEW.id, 1, CAST(strftime('%s','now') AS INTEGER));"
     " END;"
-    "CREATE TRIGGER IF NOT EXISTS pj_event_del AFTER DELETE ON main.event WHEN OLD.kind IN (" PJ_KINDS ") BEGIN"
+    "CREATE TRIGGER IF NOT EXISTS pj_event_del AFTER DELETE ON main.event"
+    " WHEN OLD.kind IN (" PJ_NON_NOTE_KINDS ") OR (OLD.kind = 1 AND instr(OLD.tags, '\"e\"') > 0) BEGIN"
     "  INSERT INTO projection_outbox (event_id, operation, committed_at) VALUES (OLD.id, 2, CAST(strftime('%s','now') AS INTEGER));"
     " END;";
 
@@ -79,7 +81,8 @@ static const char pj_rebuild_sql[] =
     "DELETE FROM projection_outbox;"
     "INSERT OR REPLACE INTO projection_checkpoint (projection, partition_id, applied_seq) VALUES ('social', 0, 0);"
     "INSERT INTO projection_outbox (event_id, operation, committed_at)"
-    "  SELECT id, 1, CAST(strftime('%s','now') AS INTEGER) FROM event WHERE kind IN (" PJ_KINDS ") ORDER BY seq;"
+    "  SELECT id, 1, CAST(strftime('%s','now') AS INTEGER) FROM event"
+    "  WHERE kind IN (" PJ_NON_NOTE_KINDS ") OR (kind = 1 AND instr(tags, '\"e\"') > 0) ORDER BY seq;"
     "INSERT INTO author_relay (pubkey, relay_id, direction, evidence_kind, evidence_event_id, observed_at)"
     "  SELECT e.pubkey, s.relay_id, 2, 4, NULL, max(s.last_seen_at) FROM event_source s JOIN event e ON e.id = s.event_id"
     "  GROUP BY e.pubkey, s.relay_id;";
@@ -112,7 +115,11 @@ bool ngdb_proj_schema(bool enabled) {
     bool have_trig = scalar_int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'pj_event_ins'", 0) > 0;
     int ver = scalar_int("SELECT v FROM meta WHERE k = 'proj_version'", 0);
     if (!enabled) return !have_trig || exec_tx(pj_drop_triggers_sql, NULL, NULL);
-    if (have_trig && ver == PJ_VERSION) return true;
+    if (have_trig && ver == PJ_VERSION) {
+        bool filtered = scalar_int("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
+                                   " AND name = 'pj_event_ins' AND instr(sql, 'instr(') > 0", 0) > 0;
+        return filtered || exec_tx(pj_drop_triggers_sql, pj_triggers_sql, NULL);
+    }
     char vsql[96];
     snprintf(vsql, sizeof vsql, "INSERT OR REPLACE INTO meta (k, v) VALUES ('proj_version', '%d');", PJ_VERSION);
     if (have_trig && ver == 1) {
@@ -274,8 +281,7 @@ static bool apply_refs(int kind, const uint8_t eid[32], int64_t at, jstr_t tags)
     return ref_add(first, REL_ROOT, eid, at) && ref_add(last, REL_REPLY, eid, at);
 }
 
-static bool apply_insert(const uint8_t eid[32]) {
-    sqlite3_stmt *st = ngdb_ps(PS_PJ_EVENT);
+static bool apply_insert_stmt(sqlite3_stmt *st, const uint8_t eid[32]) {
     if (!st) return false;
     sqlite3_bind_blob(st, 1, eid, 32, SQLITE_STATIC);
     int rc = sqlite3_step(st);
@@ -297,6 +303,10 @@ static bool apply_insert(const uint8_t eid[32]) {
     }
     sqlite3_reset(st);
     return ok;
+}
+
+static bool apply_insert(const uint8_t eid[32]) {
+    return apply_insert_stmt(ngdb_ps(PS_PJ_EVENT), eid);
 }
 
 static bool apply_delete(const uint8_t eid[32]) {
@@ -326,11 +336,15 @@ static int project_shard(int part, const char *s, int max, int64_t *last_out) {
     int64_t ck = sqlite3_step(ck_st) == SQLITE_ROW ? sqlite3_column_int64(ck_st, 0) : 0;
     sqlite3_finalize(ck_st);
     int64_t last = ck;
-    sqlite3_stmt *sel = NULL;
+    sqlite3_stmt *sel = NULL, *ev_st = NULL;
     char *sql = sqlite3_mprintf("SELECT seq, event_id, operation FROM %s.projection_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2", s);
     bool ok = sql && ngdb_prepare(sql, -1, &sel, NULL) == SQLITE_OK;
     sqlite3_free(sql);
     if (!ok) return -1;
+    char *ev_sql = sqlite3_mprintf("SELECT pubkey, kind, created_at, tags FROM %s.event WHERE id = ?1", s);
+    ok = ev_sql && ngdb_prepare(ev_sql, -1, &ev_st, NULL) == SQLITE_OK;
+    sqlite3_free(ev_sql);
+    if (!ok) { sqlite3_finalize(sel); return -1; }
     sqlite3_bind_int64(sel, 1, ck);
     sqlite3_bind_int(sel, 2, max);
     int n = 0, rc = SQLITE_DONE;
@@ -339,10 +353,11 @@ static int project_shard(int part, const char *s, int max, int64_t *last_out) {
         uint8_t eid[32];
         if (sqlite3_column_bytes(sel, 1) != 32) { last = seq; n++; continue; }
         memcpy(eid, sqlite3_column_blob(sel, 1), 32);
-        ok = sqlite3_column_int(sel, 2) == 2 ? apply_delete(eid) : apply_insert(eid);
+        ok = sqlite3_column_int(sel, 2) == 2 ? apply_delete(eid) : apply_insert_stmt(ev_st, eid);
         last = seq; n++;
     }
     if (ok && rc != SQLITE_DONE && rc != SQLITE_ROW) ok = false;
+    sqlite3_finalize(ev_st);
     sqlite3_finalize(sel);
     if (ok && n) {
         sqlite3_stmt *cp = NULL;

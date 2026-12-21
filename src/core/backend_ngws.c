@@ -636,7 +636,7 @@ static bool refresh_acquire(const ng_config_t *next, const ng_config_t *previous
         fprintf(stderr, "config reload: changing DSHT storage mode requires a restart\n");
         goto done;
     }
-    bool enable_projects = next->acquire.enabled && !projects_latched;
+    bool enable_projects = ng_config_needs_projections(next) && !projects_latched;
     if (enable_projects) {
         if (!ngb_writer_maintenance(reload_projections, &enable_projects)) goto done;
         projector_configure(true);
@@ -799,7 +799,7 @@ bool server_run(int port) {
         else if (srv && ok) {
             pthread_mutex_lock(&stop_mu);
             acq_ready = true;
-            projects_latched = opt.acquire.enabled || opt.projections || (opt.wot.enabled && ng_dsht_enabled(&opt.acquire.dsht));
+            projects_latched = ng_config_needs_projections(&opt);
             pthread_mutex_unlock(&stop_mu);
         }
         if (srv && ok && !await_shards()) ok = false;

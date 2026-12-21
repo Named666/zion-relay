@@ -286,6 +286,13 @@ static inline const ng_config_t *ng_cfg(void) {
 static inline const ng_limits_t *ng_lim(void) { return &ng_cfg()->limits; }
 static inline const ng_relay_info_t *ng_info(void) { return &ng_cfg()->info; }
 
+static inline bool ng_config_needs_projections(const ng_config_t *c) {
+    if (c->projections) return true;
+    if (c->wot.enabled && (c->acquire.enabled || ng_dsht_enabled(&c->acquire.dsht))) return true;
+    if (c->acquire.enabled && (c->acquire.relays[0] || c->acquire.interest[0])) return true;
+    return false;
+}
+
 /* Copy *cfg, apply the cross-key rules (default_limit <= max_limit,
  * max_event_size <= max_message_length) and make the copy current. A
  * replaced snapshot is never freed (a reader may still hold it; reloads

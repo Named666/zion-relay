@@ -28,6 +28,9 @@ int ngdb_prepare(const char *sql, int length, sqlite3_stmt **statement, const ch
 bool ngdb_shard_index_start(void);
 void ngdb_shard_row_deleted(sqlite3_int64 seq, int kind);
 void storage_set_replica_writer(bool on);
+void storage_replica_checkpoint(void);
+bool storage_savepoint_begin(void);
+void storage_savepoint_end(bool rollback);
 
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */

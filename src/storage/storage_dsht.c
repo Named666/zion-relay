@@ -38,13 +38,16 @@ typedef struct {
 static layout_t layout;
 static pthread_mutex_t layout_mu = PTHREAD_MUTEX_INITIALIZER;
 static ng_atomic_int generation;
+static ng_atomic_llong shard_max_seq[PARTS];
 static bool (*replica)(int, int);
 static int directory_lock = -1;
 static char legacy_path[PATH_MAX];
 static NG_THREAD_LOCAL sqlite3 *connection;
 static NG_THREAD_LOCAL int installed, attached, delete_count;
 static NG_THREAD_LOCAL layout_t local;
-static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS], *repl_sels[PARTS], *addr_del_sels[PARTS], *del_ids[PARTS], *max_seq_stmt, *fts_feed_stmt;
+static NG_THREAD_LOCAL int64_t tx_shard_max[PARTS];
+static NG_THREAD_LOCAL bool tx_shard_dirty;
+static NG_THREAD_LOCAL sqlite3_stmt *inserts[PARTS], *deletes[PARTS], *repl_sels[PARTS], *addr_del_sels[PARTS], *del_ids[PARTS], *fts_feed_stmt;
 static bool shard_name(const char *name);
 
 static const char shard_sql[] =
@@ -296,7 +299,6 @@ static bool detach_view(sqlite3 *db) {
         sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
         sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
     }
-    sqlite3_finalize(max_seq_stmt); max_seq_stmt = NULL;
     sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     sqlite3_stmt *st = NULL;
     if (!prepare(db, &st, "SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name GLOB 'shard[0-9]*'"))
@@ -383,7 +385,6 @@ void storage_dsht_thread_close(void) {
         sqlite3_finalize(addr_del_sels[i]); addr_del_sels[i] = NULL;
         sqlite3_finalize(del_ids[i]); del_ids[i] = NULL;
     }
-    sqlite3_finalize(max_seq_stmt); max_seq_stmt = NULL;
     sqlite3_finalize(fts_feed_stmt); fts_feed_stmt = NULL;
     connection = NULL;
     installed = attached = delete_count = local.n = 0;
@@ -689,6 +690,20 @@ bool storage_dsht_open(const char **keys, int count, const char *view, char inst
     pthread_mutex_unlock(&layout_mu);
     if (!storage_dsht_refresh()) return false;
 
+    for (int i = 0; i < PARTS; i++) {
+        int64_t m = 0;
+        if (i < local.n) {
+            char alias[16];
+            sqlite3_stmt *ms = NULL;
+            char *sql = sqlite3_mprintf("SELECT coalesce(max(seq),0) FROM %s.event", schema(i, alias));
+            if (sql && prepare(ngdb_conn, &ms, sql) && sqlite3_step(ms) == SQLITE_ROW)
+                m = (int64_t) sqlite3_column_int64(ms, 0);
+            sqlite3_finalize(ms);
+            sqlite3_free(sql);
+        }
+        ng_atomic_store_explicit(&shard_max_seq[i], m, NG_MO_RELEASE);
+    }
+
     if (!run(ngdb_conn, "INSERT OR IGNORE INTO meta VALUES('dsht_store',lower(hex(randomblob(16))))")) return false;
     st = NULL;
     ok = prepare(ngdb_conn, &st, "SELECT v FROM meta WHERE k='dsht_store'") &&
@@ -720,28 +735,47 @@ void storage_dsht_shutdown(void) {
     ng_atomic_store(&generation, 0);
 }
 
-/* No deletion of an unknown or private target is transferable. */
+void storage_dsht_seq_note(const uint8_t author[32], int64_t seq) {
+    if (!local.n || !author || seq <= 0) return;
+    int i = owner_of(&local, author);
+    if (i >= 0 && i < PARTS && seq > tx_shard_max[i]) {
+        tx_shard_max[i] = seq;
+        tx_shard_dirty = true;
+    }
+}
+
+void storage_dsht_seq_commit(void) {
+    if (!tx_shard_dirty) return;
+    for (int i = 0; i < PARTS; i++) {
+        int64_t v = tx_shard_max[i];
+        if (!v) continue;
+        tx_shard_max[i] = 0;
+        long long cur = ng_atomic_load_explicit(&shard_max_seq[i], NG_MO_RELAXED);
+        while (v > cur && !ng_atomic_cas_weak_explicit(&shard_max_seq[i], &cur, v, NG_MO_RELEASE, NG_MO_RELAXED)) {}
+    }
+    tx_shard_dirty = false;
+}
+
+void storage_dsht_seq_rollback(void) {
+    if (!tx_shard_dirty) return;
+    memset(tx_shard_max, 0, sizeof tx_shard_max);
+    tx_shard_dirty = false;
+}
+
+/* Lock-free max committed seq across all shards, clamped below any in-flight
+ * uncommitted writer transaction so FTS never skips an uncommitted row. */
 bool storage_dsht_max_seq(int64_t *out) {
     *out = 0;
     if (!ngdb_conn || !storage_dsht_refresh() || local.n < 1) return false;
-    if (!max_seq_stmt) {
-        sqlite3_str *q = sqlite3_str_new(ngdb_conn);
-        sqlite3_str_appendall(q, "SELECT max(m) FROM (");
-        for (int i = 0; i < local.n; i++) {
-            char alias[16];
-            sqlite3_str_appendf(q, "%sSELECT coalesce(max(seq),0) AS m FROM %s.event",
-                                i ? " UNION ALL " : "", schema(i, alias));
-        }
-        sqlite3_str_appendall(q, ")");
-        char *sql = sqlite3_str_finish(q);
-        bool ok = prepare(ngdb_conn, &max_seq_stmt, sql);
-        sqlite3_free(sql);
-        if (!ok) return false;
+    int64_t m = 0;
+    for (int i = 0; i < local.n; i++) {
+        int64_t v = (int64_t) ng_atomic_load_explicit(&shard_max_seq[i], NG_MO_ACQUIRE);
+        if (v > m) m = v;
     }
-    int rc = sqlite3_step(max_seq_stmt);
-    if (rc == SQLITE_ROW) *out = (int64_t) sqlite3_column_int64(max_seq_stmt, 0);
-    sqlite3_reset(max_seq_stmt);
-    return rc == SQLITE_ROW || rc == SQLITE_DONE;
+    int64_t safe = storage_seq_head();
+    if (safe < m) m = safe;
+    *out = m;
+    return true;
 }
 
 bool storage_dsht_fts_feed(int64_t after, int64_t upto) {
@@ -790,11 +824,29 @@ void storage_dsht_checkpoint(bool idle) {
     int mode = idle ? SQLITE_CHECKPOINT_TRUNCATE : SQLITE_CHECKPOINT_PASSIVE;
     if (idle) sqlite3_busy_timeout(ngdb_conn, 0);
     for (int i = 0; i < local.n; i++) {
+        /* While busy (!idle), replica writer threads checkpoint their own shards
+         * between batches; main writer handles shard 0 and non-resident shards. */
+        if (!idle && i > 0 && local.shard[i].writer > 0) continue;
         char alias[16];
         int log = 0, done = 0;
         (void) sqlite3_wal_checkpoint_v2(ngdb_conn, schema(i, alias), mode, &log, &done);
     }
     if (idle) sqlite3_busy_timeout(ngdb_conn, 1500);
+}
+
+void storage_dsht_checkpoint_shutdown(void) {
+    if (!ngdb_conn || !storage_dsht_refresh() || !local.n) return;
+    sqlite3_busy_timeout(ngdb_conn, 5000);
+    for (int i = 0; i < local.n; i++) {
+        char alias[16];
+        const char *name = schema(i, alias);
+        int log = 0, done = 0;
+        int rc = sqlite3_wal_checkpoint_v2(ngdb_conn, name, SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
+        if (rc != SQLITE_OK) {
+            fprintf(stderr, "dsht: shutdown WAL truncate failed on %s: rc=%d (%s) log=%d done=%d\n",
+                    name, rc, sqlite3_errmsg(ngdb_conn), log, done);
+        }
+    }
 }
 
 bool storage_dsht_public_deletion(const event_t *ev) {

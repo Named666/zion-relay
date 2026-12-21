@@ -227,9 +227,8 @@ static int writer_take(wjob_t **batch, knobs_t *k, bool *stop) {
     return n;
 }
 
-static bool can_retry_note(const wjob_t *job) {
-    return job->bc && job->bc->ev.kind == 1 &&
-           !ng_atomic_load(&stopping) && now_ms() < job->retry_until;
+static bool can_retry_event(const wjob_t *job) {
+    return job->bc && !ng_atomic_load(&stopping) && now_ms() < job->retry_until;
 }
 
 /* Guard layer 1 + storage writes + COMMIT for one batch. On a failed
@@ -259,10 +258,12 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
             continue;
         }
         (void) storage_put_busy_take();
+        bool need_sp = storage_dsht_sharded() && batch[i]->bc->ev.kind != 1;
+        bool has_sp = need_sp && storage_savepoint_begin();
         results[i] = relay_core_commit_event(batch[i]->conn, &batch[i]->bc->ev);
-        /* Kind 1 has no replacement or deletion to undo before retrying.
-         * Yield on its shard lock so queued notes for other ranges can run. */
-        if (storage_put_busy_take() && can_retry_note(batch[i]))
+        bool busy = storage_put_busy_take();
+        if (has_sp) storage_savepoint_end(busy);
+        if (busy && (!need_sp || has_sp) && can_retry_event(batch[i]))
             batch[i]->retry = true;
     }
     long long t1 = now_us();
@@ -274,7 +275,7 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
         if (st->rollback_batch) st->rollback_batch();
         relay_core_drop_emits();          /* relay-generated events rolled back too */
         for (int i = 0; i < n; i++) if (results[i].accepted) {
-            if (retry && can_retry_note(batch[i])) batch[i]->retry = true;
+            if (retry && can_retry_event(batch[i])) batch[i]->retry = true;
             results[i].accepted = false; results[i].should_broadcast = false; results[i].duplicate = false;
             snprintf(results[i].response_msg, sizeof(results[i].response_msg), "%s", why);
         }
@@ -465,6 +466,7 @@ static void *replica_thread(void *arg) {
             ng_atomic_fetch_add_explicit(&stat_events, (unsigned long long) n, NG_MO_RELAXED);
             writer_finish_to(lbatch, lres, n, lfan, &w->r_head, &w->r_tail, &w->r_at);
             ng_atomic_fetch_add_explicit(&stat_us[2], (unsigned long long) (now_us() - t), NG_MO_RELAXED);
+            storage_replica_checkpoint();
             pthread_mutex_lock(&w->mu);
             w->running = false;
             if (w->paused || w->stop) pthread_cond_broadcast(&w->cv);
@@ -551,17 +553,29 @@ static int writer_slot(const wjob_t *job) {
 
 static void dispatch(wjob_t **jobs, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
     if (!replicas) { process_batch(jobs, results, n, fan); return; }
-    bool self_only = true;
+    bool has_barrier = false;
     for (int i = 0; i < n; i++) {
         if (jobs[i]->meta) continue;
-        if (!is_parallel_note(jobs[i]) || writer_slot(jobs[i]) != 0) {
-            self_only = false;
-            break;
-        }
+        if (!is_parallel_note(jobs[i])) { has_barrier = true; break; }
     }
-    if (self_only) {
-        process_batch(jobs, results, n, fan);
-        return;
+    if (!has_barrier) {
+        int keep = 0;
+        bool all_routed = true;
+        for (int i = 0; i < n; i++) {
+            if (!jobs[i]->meta && writer_slot(jobs[i]) > 0) {
+                jobs[i]->next = NULL;
+                ng_atomic_fetch_add(&writer_depth, 1);
+                if (replica_try_enqueue(jobs[i])) continue;
+                ng_atomic_fetch_sub(&writer_depth, 1);
+                all_routed = false;
+            }
+            jobs[keep++] = jobs[i];
+        }
+        if (all_routed) {
+            if (keep > 0) process_batch(jobs, results, keep, fan);
+            return;
+        }
+        n = keep;
     }
     replicas_pause();
     for (int i = 0; i < n; ) {
