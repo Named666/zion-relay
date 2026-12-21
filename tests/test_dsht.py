@@ -156,54 +156,54 @@ check("bootstrap transfers eligible deletion evidence without deleted or protect
 check("zero backups sends only the owned shards to a joining node",
       expected & contents(b.db) == {events[1]["id"]} and expected & contents(c.db) == {events[2]["id"]})
 
-# Stall one shard's SQLite write lock. The other shard and its peer must
-# still make progress while the first writer is blocked.
-blocked = authors[1].ev("writer waits on its own shard")
-independent = authors[2].ev("independent writer commits")
-with sqlite3.connect(owner_file(a, 1), isolation_level=None, timeout=5) as lock:
+# Non-local ingress is forwarded, not stored: a lock on the old forwarding
+# file of the owner cannot hold it, and the owner commits it remotely.
+def nowhere(r, ev):
+    root = Path(r.db).parent
+    return not any(ev["id"] in contents(p) for p in [*root.glob("*.sqlite"), *(root / "handoff").glob("*.sqlite")])
+
+blocked = authors[1].ev("forwarded while the old forwarding file is locked")
+independent = authors[2].ev("independent forward commits")
+fwd_lock_path = Path(a.db).parent / "handoff" / f"{keys[1].pk}.sqlite"
+fwd_lock_path.parent.mkdir(exist_ok=True)
+with sqlite3.connect(fwd_lock_path, isolation_level=None, timeout=5) as lock:
+    lock.execute("CREATE TABLE IF NOT EXISTS event(id BLOB)")
     lock.execute("BEGIN IMMEDIATE")
     aw = WS(a.port)
     aw.send(["EVENT", blocked])
-    check("a publish waits for a durable shard commit", aw.recv(0.2) is None)
-    # A retry also waits for the shard, even while the original is in flight.
+    ack = aw.recv(5)
+    check("a non-local publish is acknowledged by the remote owner, not a local forwarding file",
+          ack and ack[:3] == ["OK", blocked["id"], True]
+          and blocked["id"] in contents(b.db) and nowhere(a, blocked))
     retry = WS(a.port)
     retry.send(["EVENT", blocked])
-    check("a duplicate cannot bypass a pending shard write", retry.recv(0.2) is None)
+    dup = retry.recv(5)
+    check("a retry of a forwarded event is answered without a local copy",
+          dup and dup[0] == "OK" and dup[1] == blocked["id"] and nowhere(a, blocked), dup)
     independent_ws = WS(a.port)
     independent_ws.send(["EVENT", independent])
-    independent_ack = independent_ws.recv(1)
-    check("a busy shard cannot stop another shard from committing or replicating",
+    independent_ack = independent_ws.recv(5)
+    check("another non-local author is forwarded to its own owner",
           independent_ack and independent_ack[:3] == ["OK", independent["id"], True]
-          and until(lambda: independent["id"] in contents(owner_file(a, 2))
-                and independent["id"] in contents(c.db), 8)
-          and blocked["id"] not in contents(b.db))
+          and until(lambda: independent["id"] in contents(c.db), 8) and nowhere(a, independent))
     lock.execute("ROLLBACK")
-    ack = aw.recv()
-    dup = retry.recv()
-    if independent_ack is None:
-        independent_ws.recv()
-    check("both publishes are acknowledged once the correct shard commits",
-          ack and ack[:3] == ["OK", blocked["id"], True] and
-          dup and dup[:3] == ["OK", blocked["id"], True])
     aw.close()
     retry.close()
     independent_ws.close()
-check("the delayed shard retries its uncommitted batch",
-      until(lambda: blocked["id"] in contents(owner_file(a, 1)) and blocked["id"] in contents(b.db), 8))
 
-self_blocked = authors[0].ev("local owner's writer is busy")
 foreign = authors[2].ev("foreign writer continues")
 with sqlite3.connect(a.db, isolation_level=None, timeout=5) as lock:
     lock.execute("BEGIN IMMEDIATE")
     local_ws = WS(a.port)
+    self_blocked = authors[0].ev("local owner's writer is busy")
     local_ws.send(["EVENT", self_blocked])
     check("a publish waits while the local self shard is locked", local_ws.recv(0.2) is None)
     remote_ws = WS(a.port)
     remote_ws.send(["EVENT", foreign])
-    remote_ack = remote_ws.recv(1)
-    check("the local self shard follows the same writer and acknowledgement rule",
+    remote_ack = remote_ws.recv(5)
+    check("a non-local event is forwarded while the local self shard is locked, and not stored here",
           remote_ack and remote_ack[:3] == ["OK", foreign["id"], True]
-          and foreign["id"] in contents(owner_file(a, 2)))
+          and foreign["id"] in contents(c.db) and nowhere(a, foreign), remote_ack)
     lock.execute("ROLLBACK")
     reply = local_ws.recv()
     assert reply and reply[:3] == ["OK", self_blocked["id"], True]
@@ -223,11 +223,18 @@ check("bootstrap installs a tombstone", resp and resp[0] == "OK" and not resp[2]
 b.stop()
 w = WS(a.port)
 later = authors[1].ev("published while owner was offline")
-publish(w, later)
+reply = w.publish(later)
+check("a non-local event whose closer nodes cannot take it is refused and stored nowhere",
+      reply and reply[:3] == ["OK", later["id"], False] and nowhere(a, later), reply)
 w.close()
 b.start()
-check("reconnect catches up on commits during downtime",
-      until(lambda: later["id"] in contents(b.db), 12))
+w = WS(a.port)
+def retried():
+    r = w.publish(later)
+    return bool(r and r[0] == "OK" and r[2])
+check("the same event is forwarded once its owner is back",
+      until(retried, 15) and until(lambda: later["id"] in contents(b.db), 12) and nowhere(a, later))
+w.close()
 
 # The signed write relay never answers, while the primary has the profile.
 # With a fan-out of one the DSHT leg must still reach that primary.
@@ -245,11 +252,9 @@ publish(bw, profile)
 bw.close()
 cw = WS(c.port)
 publish(cw, authors[1].ev(kind=10002, tags=[["r", outbox.url, "write"]]))
-assert until(lambda: has_preference(c.db, authors[1].pk), 5)
 cw.req("profile", {"authors": [authors[1].pk], "kinds": [0]})
-check("signed NIP-65 and DSHT both dispatch with a fan-out of one",
-      until(lambda: any(m[1] == "ngf" and authors[1].pk in m[2].get("authors", []) for m in outbox.reqs()), 5)
-      and until(lambda: profile["id"] in contents(owner_file(c, 1)), 8))
+check("the DSHT leg reaches the primary with a fan-out of one (a non-local NIP-65 list is forwarded, not stored here)",
+      until(lambda: profile["id"] in contents(owner_file(c, 1)), 8))
 cw.close()
 outbox.stop()
 
@@ -274,6 +279,26 @@ for i, r in enumerate((a, b, c)):
           and {ev["id"] for ev in replicated.values()} & set.union(
               *(contents(partition(r, owner)) for owner in range(len(keys))))
           == {ev["id"] for owner, ev in replicated.items() if i in holders(authors[owner].pk, 1)})
+# replicas = 1 here. Node 0 does not hold author 1 (holders: node 1 and node 2).
+def copies(r, ev):
+    root = Path(r.db).parent
+    return sum(ev["id"] in contents(p) for p in [*root.glob("*.sqlite"), *(root / "handoff").glob("*.sqlite")])
+
+local_note = authors[0].ev("local owner stored once")
+w = WS(a.port)
+publish(w, local_note)
+check("a local-shard event is stored exactly once on the ingress node",
+      copies(a, local_note) == 1 and local_note["id"] in contents(a.db), copies(a, local_note))
+check("a local-shard event is replicated to its n = 1 clockwise backup",
+      until(lambda: local_note["id"] in contents(partition(b, 0)), 12))
+fwd_note = authors[1].ev("non-local forwarded to 1 + n closer nodes")
+w.send(["EVENT", fwd_note])
+reply = w.recv(8)
+w.close()
+check("a non-local event is acknowledged after a closer node accepted it, and stored nowhere here",
+      reply and reply[:3] == ["OK", fwd_note["id"], True] and copies(a, fwd_note) == 0, reply)
+check("a non-local event reaches the 1 + n = 2 closer holders (owner and its backup)",
+      until(lambda: fwd_note["id"] in contents(b.db) and fwd_note["id"] in contents(partition(c, 1)), 12))
 # A new store behind the same identity and URL restarts the sender's cursor.
 old = b.db
 b.stop()
@@ -352,11 +377,12 @@ try:
               resident_files(wide) == expected_files)
         outside = wide_keys[1].ev("outside this relay's replica neighborhood")
         w = WS(wide.port)
-        publish(w, outside)
+        reply = w.publish(outside)
         w.close()
-        forwarded = Path(wide.db).parent / "handoff" / f"{wide_keys[1].pk}.sqlite"
-        check("a write for the excluded owner uses its forwarding file",
-              outside["id"] in contents(forwarded) and resident_files(wide) == expected_files)
+        check("a write for an excluded owner whose peers are offline is refused and not stored",
+              reply and reply[:3] == ["OK", outside["id"], False]
+              and outside["id"] not in contents(Path(wide.db).parent / "handoff" / f"{wide_keys[1].pk}.sqlite")
+              and resident_files(wide) == expected_files, reply)
         # The backup count excludes the self shard.
         Path(wide.conf).write_text(wide_config.replace("dsht_replicas = 6", "dsht_replicas = 3"))
         three = {f"{wide_keys[i].pk}.sqlite" for i in (0, 5, 6, 7)}

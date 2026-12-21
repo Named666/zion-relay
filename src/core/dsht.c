@@ -5,6 +5,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -97,6 +98,33 @@ int dsht_holder_distance(int peer, const uint8_t author[32]) {
     int owner = owner_of(author);
     if (!holds(peer, owner)) return -1;
     return (int) ((position[peer] + ring.n - position[owner]) % ring.n);
+}
+
+bool dsht_is_peer_key(const char *key_hex) {
+    if (!ring.n || !key_hex) return false;
+    for (int i = 0; i < membership.count; i++)
+        if (!strcasecmp(membership.peers[i].key, key_hex)) return true;
+    return false;
+}
+
+bool dsht_local_holds(const uint8_t author[32]) {
+    return ring.n && dsht_holder_distance(0, author) >= 0;
+}
+
+int dsht_forward_targets(const uint8_t author[32], int *peers, int cap) {
+    const uint8_t *cand[NG_DSHT_PEERS];
+    int idx[NG_DSHT_PEERS], map[NG_DSHT_PEERS], n = 0;
+    if (!ring.n) return 0;
+    for (int i = 0; i < membership.count; i++) {
+        if (membership.peers[i].local_only) continue;
+        cand[n] = tokens[i + 1];
+        map[n++] = i + 1;
+    }
+    int want = membership.replicas + 1;
+    if (want > cap) want = cap;
+    int got = ring_closer_targets(tokens[0], author, cand, n, want, idx);
+    for (int i = 0; i < got; i++) peers[i] = map[idx[i]];
+    return got;
 }
 
 bool dsht_prepare(const ng_dsht_t *cfg) {

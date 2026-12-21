@@ -150,3 +150,34 @@ int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int wa
         }
     return got;
 }
+
+/* out = (a - b) mod 2^256, big-endian. */
+static void ring_sub(const uint8_t a[32], const uint8_t b[32], uint8_t out[32]) {
+    int borrow = 0;
+    for (int i = 31; i >= 0; i--) {
+        int d = (int) a[i] - (int) b[i] - borrow;
+        borrow = d < 0;
+        out[i] = (uint8_t) (d < 0 ? d + 256 : d);
+    }
+}
+
+int ring_closer_targets(const uint8_t self[32], const uint8_t k[32], const uint8_t *const *cand, int n,
+                        int want, int *out) {
+    uint8_t ds[32], d[32], dist[NG_DSHT_PEERS][32];
+    int got = 0;
+    if (want <= 0 || n > NG_DSHT_PEERS) return 0;
+    ring_sub(self, k, ds);
+    for (int i = 0; i < n; i++) {
+        if (!cand[i]) continue;
+        ring_sub(cand[i], k, d);
+        if (memcmp(d, ds, 32) >= 0) continue;          /* not closer to k than self; also excludes self */
+        int at = got;
+        while (at > 0 && memcmp(dist[at - 1], d, 32) > 0) {
+            if (at < want) { memcpy(dist[at], dist[at - 1], 32); out[at] = out[at - 1]; }
+            at--;
+        }
+        if (at < want) { memcpy(dist[at], d, 32); out[at] = i; }
+        if (got < want) got++;
+    }
+    return got;
+}

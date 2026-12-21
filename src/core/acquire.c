@@ -37,6 +37,8 @@
 #include "pushq.h"
 #include "event_tags.h"
 #include "nips/nip_plugin.h"
+#include "ngb_outbox.h"
+#include "dedupe.h"
 #include "nips/wot.h"
 
 #define TICK_MS        100
@@ -1883,6 +1885,200 @@ static void auth_on_ok(sess_t *s, bool ok, const char *msg) {
     if (ok && s->pull && s->resub_at_ms > mono_ms()) s->resub_at_ms = 0;   /* REQs CLOSED auth-required: now */
 }
 
+
+/* ------------------------------------------- non-local EVENT forwarding -- */
+/* An EVENT whose author range this relay does not hold is not stored here.
+ * It is forwarded as ["EVENT", <event>] to the 1 + dsht_replicas configured
+ * peers clockwise closer to the author than this relay (ZIT-13 8.2), and the
+ * client gets OK true as soon as the first of them answers OK true (or
+ * duplicate). OK false when none of them is reachable or all reject or time
+ * out. fwd_mu guards the table, the input queue and the waiters; the
+ * acquisition thread alone sends, times out and frees. */
+#define FWD_TIMEOUT_MS 10000
+#define FWD_MAX_PENDING 4096
+#define FWD_BUCKETS 1024
+
+typedef struct fwd_waiter { struct fwd_waiter *next; relay_conn_t *conn; } fwd_waiter_t;
+typedef struct fwd {
+    struct fwd *hnext, *qnext;          /* id hash chain, queue link */
+    char id[65];
+    relay_bcast_t *bc;
+    fwd_waiter_t *waiters;
+    int target[NG_DSHT_PEERS], ntarget;  /* peer indexes */
+    unsigned settled;                    /* bit per target: answered, rejected or gone */
+    long long deadline;
+    bool started, answered, queued;      /* queued: still in the input queue */
+} fwd_t;
+static fwd_t *fwd_tab[FWD_BUCKETS];
+static fwd_t *fwd_qhead, *fwd_qtail;     /* acquisition thread */
+static fwd_t *fwd_in_head, *fwd_in_tail; /* producers -> acquisition thread */
+static int fwd_pending;
+static pthread_mutex_t fwd_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static unsigned fwd_bucket(const char *id) {
+    unsigned h = 2166136261u;
+    for (int i = 0; i < 64; i++) h = (h ^ (unsigned char) id[i]) * 16777619u;
+    return h & (FWD_BUCKETS - 1);
+}
+
+/* fwd_mu held. */
+static void fwd_reply(fwd_t *f, bool ok, const char *msg) {
+    if (f->answered) return;
+    f->answered = true;
+    for (fwd_waiter_t *w = f->waiters; w; w = w->next) {
+        nip_plugin_send_status(w->conn, "OK", f->id, ok, msg);
+        ngb_unref_later(w->conn);
+    }
+    ngb_outbox_flush_and_unref();
+    if (ok) dedupe_resolve(f->id); else dedupe_release(f->id);
+}
+
+/* fwd_mu held. */
+static void fwd_finish_locked(fwd_t *f) {
+    fwd_reply(f, false, "error: no closer DSHT node accepted the event");
+    unsigned b = fwd_bucket(f->id);
+    for (fwd_t **p = &fwd_tab[b]; *p; p = &(*p)->hnext)
+        if (*p == f) { *p = f->hnext; break; }
+    fwd_waiter_t *w = f->waiters;
+    while (w) { fwd_waiter_t *n = w->next; free(w); w = n; }
+    relay_bcast_free(f->bc);
+    free(f);
+    fwd_pending--;
+}
+
+static bool fwd_all_settled(const fwd_t *f) {
+    unsigned all = (1u << f->ntarget) - 1;   /* ntarget <= NG_DSHT_PEERS == 16 */
+    return (f->settled & all) == all;
+}
+
+static sess_t *fwd_session(int peer) {
+    for (int i = 0; i < n_sess; i++) {
+        sess_t *s = &sess[i];
+        if (s->peer == peer && !s->retired && s->state == S_OPEN && s->s && s->authed && s->verified_ms) return s;
+    }
+    return NULL;
+}
+
+/* fwd_mu held. */
+static void fwd_start(fwd_t *f, long long now) {
+    uint8_t author[32];
+    f->started = true;
+    f->deadline = now + FWD_TIMEOUT_MS;
+    if (hex_decode(f->bc->ev.pubkey, 32, author))
+        f->ntarget = dsht_forward_targets(author, f->target, NG_DSHT_PEERS);
+    json_builder_t *b = json_builder_scratch(JSON_SCRATCH_QUERY);
+    json_builder_append_string(b, "EVENT");
+    json_serialize_event(&f->bc->ev, b);
+    const char *json = json_builder_finish(b);
+    for (int i = 0; i < f->ntarget; i++) {
+        sess_t *s = json ? fwd_session(f->target[i]) : NULL;
+        if (s) ws_send(s, WS_OP_TEXT, json, json_builder_length(b));
+        else f->settled |= 1u << i;
+    }
+}
+
+static void fwd_pump(long long now) {
+    pthread_mutex_lock(&fwd_mu);
+    if (fwd_in_head) {
+        for (fwd_t *f = fwd_in_head; f; f = f->qnext) f->queued = false;
+        if (fwd_qtail) fwd_qtail->qnext = fwd_in_head; else fwd_qhead = fwd_in_head;
+        fwd_qtail = fwd_in_tail;
+        fwd_in_head = fwd_in_tail = NULL;
+    }
+    fwd_t *prev = NULL;
+    for (fwd_t *f = fwd_qhead; f; ) {
+        fwd_t *next = f->qnext;
+        if (!f->started) fwd_start(f, now);
+        else if (now >= f->deadline) f->settled = 0xffffffffu;
+        else for (int i = 0; i < f->ntarget; i++)
+            if (!(f->settled & (1u << i)) && !fwd_session(f->target[i])) f->settled |= 1u << i;
+        if (fwd_all_settled(f)) {
+            if (prev) prev->qnext = next; else fwd_qhead = next;
+            if (fwd_qtail == f) fwd_qtail = prev;
+            fwd_finish_locked(f);
+        } else prev = f;
+        f = next;
+    }
+    pthread_mutex_unlock(&fwd_mu);
+}
+
+/* OK from a storage peer session (acquisition thread). */
+static void fwd_on_ok(int peer, const char *id, bool ok, const char *msg) {
+    pthread_mutex_lock(&fwd_mu);
+    if (fwd_pending) {
+        for (fwd_t *f = fwd_tab[fwd_bucket(id)]; f; f = f->hnext) {
+            if (strcmp(f->id, id)) continue;
+            for (int i = 0; i < f->ntarget; i++) {
+                if (f->target[i] != peer) continue;
+                f->settled |= 1u << i;
+                if (ok || !strncmp(msg, "duplicate:", 10)) fwd_reply(f, true, "");
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&fwd_mu);
+}
+
+static void fwd_shutdown(void) {
+    fwd_pump(mono_ms());
+    pthread_mutex_lock(&fwd_mu);
+    fwd_t *f = fwd_in_head;
+    fwd_in_head = fwd_in_tail = NULL;
+    while (f) { fwd_t *n = f->qnext; fwd_finish_locked(f); f = n; }
+    while (fwd_qhead) {
+        f = fwd_qhead;
+        fwd_qhead = f->qnext;
+        fwd_finish_locked(f);
+    }
+    fwd_qtail = NULL;
+    pthread_mutex_unlock(&fwd_mu);
+}
+
+bool acquire_forward(relay_conn_t *conn, relay_bcast_t *bc) {
+    fwd_waiter_t *w = (fwd_waiter_t *) malloc(sizeof *w);
+    fwd_t *f = (fwd_t *) calloc(1, sizeof *f);
+    bool queued = false;
+    pthread_mutex_lock(&fwd_mu);
+    if (w && f && started && !ng_atomic_load(&stopping) && fwd_pending < FWD_MAX_PENDING) {
+        unsigned b = fwd_bucket(bc->ev.id);
+        fwd_t *e;
+        for (e = fwd_tab[b]; e && strcmp(e->id, bc->ev.id); e = e->hnext) {}
+        queued = true;
+        if (e) {                              /* same event already forwarded: share its answer */
+            free(f); f = NULL;
+            w->conn = conn;
+            if (e->answered) {
+                nip_plugin_send_status(conn, "OK", e->id, true, "duplicate: already forwarded this event");
+                ngb_unref_later(conn);
+                free(w);
+                relay_bcast_free(bc);
+                ngb_outbox_flush_and_unref();
+            } else {
+                w->next = e->waiters;
+                e->waiters = w;
+                relay_bcast_free(bc);
+            }
+        } else {
+            w->conn = conn; w->next = NULL;
+            memcpy(f->id, bc->ev.id, 65);
+            f->bc = bc;
+            f->waiters = w;
+            f->queued = true;
+            f->hnext = fwd_tab[b];
+            fwd_tab[b] = f;
+            if (fwd_in_tail) fwd_in_tail->qnext = f; else fwd_in_head = f;
+            fwd_in_tail = f;
+            fwd_pending++;
+        }
+    }
+    pthread_mutex_unlock(&fwd_mu);
+    if (!queued) { free(w); free(f); return false; }
+    pthread_mutex_lock(&wake_mu);
+    if (wake_ok) us_wakeup_loop(loop);
+    pthread_mutex_unlock(&wake_mu);
+    return true;
+}
+
 /* Elements 1.. of ["OK", "<id>", true|false, "<msg>"] / ["AUTH", "<c>"]. */
 static void on_ok_msg(sess_t *s, jstr_t idv, jstr_t okv, jstr_t msgv) {
     char id[65], msg[256];
@@ -1892,6 +2088,7 @@ static void on_ok_msg(sess_t *s, jstr_t idv, jstr_t okv, jstr_t msgv) {
     bool ok = okv.len == 4 && !memcmp(okv.buf, "true", 4);
     if (msgv.buf && jl_unescape(msgv, msg, &ml)) msg[ml] = '\0'; else msg[0] = '\0';
     if (s->auth_id[0] && !memcmp(id, s->auth_id, 64)) { auth_on_ok(s, ok, msg); return; }
+    if (s->peer) fwd_on_ok(s->peer, id, ok, msg);
     if (s->mi >= 0) push_on_ok(&mir[s->mi], id, ok, msg);
 }
 
@@ -2799,6 +2996,7 @@ static void on_tick(struct us_timer_t *t) {
     }
     long long now = mono_ms();
     if (ng_atomic_exchange(&refresh_routes, false)) refresh_soon(now);
+    fwd_pump(now);
     if (wot_targeted && nip_plugin_interest_gen() != interest_gen_seen) refresh_soon(now);
     if ((targeted_on || A.hinted_relays > 0) && now >= next_interest_ms) {
         unsigned long generation = nip_plugin_interest_gen();
@@ -2822,6 +3020,7 @@ static void on_tick(struct us_timer_t *t) {
 
 static void on_wakeup(struct us_loop_t *l) {
     (void) l;
+    if (!ng_atomic_load(&stopping)) fwd_pump(mono_ms());
     if (!ng_atomic_load(&stopping) && ng_atomic_load(&fetch_on)) take_fetch(mono_ms());
     if (!ng_atomic_load(&stopping) && n_mir) push_pump_all(mono_ms());   /* new rows (acquire_push_notify) or a yielded pump */
 }
@@ -3374,6 +3573,7 @@ void acquire_stop(void) {
         ng_atomic_store(&stopping, true);
         us_wakeup_loop(loop);
         pthread_join(th, NULL);
+        fwd_shutdown();
     }
     bool had_sessions = n_sess > 0;              /* after the join: take_hints (acquisition thread) grows n_sess */
     started = false;

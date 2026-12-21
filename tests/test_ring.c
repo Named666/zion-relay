@@ -156,6 +156,40 @@ int main(void) {
         CHECK(bad3 == 0, "5000 random lookups == (tier, clockwise distance) order (%d badk)", bad3);
         ring_free(&br);
     }
+    {   /* forward targets: closer to fk than self, nearest first, wraparound */
+        uint8_t self[32] = {0}, fk[32] = {0}, fc[4][32] = {{0}};
+        const uint8_t *cand[4] = { fc[0], fc[1], fc[2], fc[3] };
+        int out[4];
+        /* ring positions in the last byte: nodes 10, 50, 90, 200; self = 200 */
+        self[31] = 200; fc[0][31] = 10; fc[1][31] = 50; fc[2][31] = 90; fc[3][31] = 200;
+        fk[31] = 95;   /* clockwise from 95: 200 (self, the owner), 10, 50, 90 */
+        CHECK(ring_closer_targets(self, fk, cand, 4, 2, out) == 0, "wrap: self is the owner, nothing closer");
+        fk[31] = 205;  /* clockwise from 205: 10, 50, 90, 200 (self) */
+        CHECK(ring_closer_targets(self, fk, cand, 4, 2, out) == 2 && out[0] == 0 && out[1] == 1,
+              "wrap: fk past self, closest 10 then 50");
+        fk[31] = 5;    /* clockwise from 5: 10, 50, 90, 200 */
+        CHECK(ring_closer_targets(self, fk, cand, 4, 4, out) == 3 && out[0] == 0 && out[1] == 1 && out[2] == 2,
+              "fk before all: three closer, self excluded");
+        self[31] = 50; fk[31] = 60;  /* clockwise from 60: 90, 200, 10, 50 */
+        fc[3][31] = 200;
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 3 && out[0] == 2 && out[1] == 3 && out[2] == 0,
+              "self in the middle: 90, 200, 10 closer than 50");
+        fk[31] = 50;   /* fk == self: self is the owner, nothing is closer */
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 0, "fk == self: no closer node");
+        fk[31] = 51;   /* self 50 is just before fk: no node between */
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 3 && out[0] == 2 && out[1] == 3 && out[2] == 0,
+              "self just before fk: every other node is closer");
+        cand[1] = NULL; fk[31] = 60;
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 3 && out[0] == 2 && out[1] == 3 && out[2] == 0,
+              "NULL candidate skipped (the skipped one is self anyway)");
+        cand[1] = fc[1];
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 3 && out[2] == 0, "unskipped: 10 is third");
+        /* full 256-bit wrap: fk = 0xff..ff, self small */
+        memset(self, 0, 32); memset(fk, 0xff, 32); memset(fc, 0, sizeof fc);
+        self[31] = 7; fc[0][31] = 1; fc[1][31] = 3; fc[2][0] = 0x80; fc[3][31] = 9;
+        CHECK(ring_closer_targets(self, fk, cand, 4, 3, out) == 2 && out[0] == 0 && out[1] == 1,
+              "fk = 2^256-1: nodes 1 and 3 closer than 7, 9 and 2^255 not");
+    }
     ring_free(&r3); ring_free(&r4); ring_free(&rr);
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

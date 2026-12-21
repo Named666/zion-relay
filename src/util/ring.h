@@ -79,3 +79,12 @@ int ring_slot_order(const int *tier, const int *demand, int n, int *out);
 int ring_lookup(const ring_t *r, const uint8_t k[32], const int *tier_of, int want, int *out);
 
 #endif
+
+/* Forward targets for a key this node does not hold (ZIT-13 8.2): the
+ * candidates whose clockwise distance from k, (tok - k) mod 2^256, is
+ * smaller than self's, nearest to k first, at most want. cand[i] is a
+ * candidate token or NULL (skipped); out receives candidate indexes.
+ * Returns how many. Wraparound needs no special case: the distance is
+ * modular. */
+int ring_closer_targets(const uint8_t self[32], const uint8_t k[32], const uint8_t *const *cand, int n,
+                        int want, int *out);

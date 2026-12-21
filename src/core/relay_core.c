@@ -22,6 +22,13 @@
 #include "ratelimit.h"
 #include "qcache.h"
 #include "platform/ng_atomic.h"
+#include "acquire.h"
+
+/* acquire.c is not linked into the C unit tests. */
+extern bool acquire_forward(relay_conn_t *conn, relay_bcast_t *bc) __attribute__((weak));
+#include "dsht.h"
+#include "nips/nip42.h"
+#include "hex.h"
 
 /* Protocol limits: ng_lim() (ng_config.h, zionrelay.conf). */
 
@@ -1305,6 +1312,32 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
         ng_atomic_fetch_add_explicit(&ctr_ev_dup, 1, NG_MO_RELAXED);
         nip_plugin_send_status(connection, "OK", event.id, true, "duplicate: already have this event");
         event_release(&event);
+        return;
+    }
+
+    /* DSHT: an event whose author range this relay does not hold is not
+     * stored here; it is forwarded to closer peers and answered when one
+     * of them accepts it (acquire_forward). Events pulled by this relay's
+     * own acquisition (producer "acquire") keep the existing storage path.
+     * So do events pushed by an authenticated storage peer (replication and
+     * bootstrap): a range this relay does not hold yet stays in the handoff
+     * area, which a later membership change can promote. */
+    uint8_t fwd_author[32];
+    if (guarded && ng_dsht_enabled(&ng_cfg()->acquire.dsht) &&
+        !(connection->ops && connection->ops->name && !strcmp(connection->ops->name, "acquire")) &&
+        hex_decode(event.pubkey, 32, fwd_author) &&
+        !dsht_local_holds(fwd_author) &&
+        !dsht_is_peer_key(nip42_authenticated_pubkey(connection))) {
+        relay_bcast_t *b = relay_bcast_new(&event);   /* takes ownership */
+        if (b) {
+            relay_conn_retain(connection);
+            if (acquire_forward && acquire_forward(connection, b)) return;
+            relay_conn_unref(connection);
+            relay_bcast_free(b);
+        }
+        dedupe_release(event.id);
+        nip_plugin_send_status(connection, "OK", b ? event.id : event.id, false,
+                               b ? "error: DSHT forwarding unavailable" : "error: out of memory");
         return;
     }
 
