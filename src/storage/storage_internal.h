@@ -166,6 +166,10 @@ uint64_t ngdb_seq_take(void);
 uint64_t ngdb_seq_peek(void);
 void ngdb_mem_inserted(uint64_t seq);
 void ngdb_mem_settle(void);
+size_t ngdb_mem_stage_mark(void);
+void ngdb_mem_stage_rewind(size_t mark);
+void ngdb_mem_stage_keys(const void *k, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind);
+void ngdb_mem_flush_staged(void);
 /* Mirroring seq tracking (storage_write.c): the newest seq at open; after
  * a COMMIT / ROLLBACK of the writer's transaction. */
 void ngdb_seq_init(int64_t max_seq);

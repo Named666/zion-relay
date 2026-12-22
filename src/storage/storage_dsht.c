@@ -35,9 +35,17 @@ typedef struct {
     int n, writers;
 } layout_t;
 
+typedef struct {
+    struct { uint8_t key[32]; int writer; } shard[PARTS];
+    int n;
+} wf_layout_t;
+
 static layout_t layout;
 static pthread_mutex_t layout_mu = PTHREAD_MUTEX_INITIALIZER;
 static ng_atomic_int generation;
+static ng_atomic_int layout_epoch;
+static NG_THREAD_LOCAL wf_layout_t wf_cache;
+static NG_THREAD_LOCAL int wf_epoch;
 static ng_atomic_llong shard_max_seq[PARTS];
 static bool (*replica)(int, int);
 static int directory_lock = -1;
@@ -448,11 +456,26 @@ int storage_dsht_writer(const char *author_hex) {
 
 int storage_dsht_writer_for(const char *author_hex) {
     uint8_t key[32];
-    if (!ng_atomic_load(&generation) || !author_hex || !hex_decode(author_hex, 32, key)) return 0;
-    pthread_mutex_lock(&layout_mu);
-    int w = layout.n ? layout.shard[owner_of(&layout, key)].writer : 0;
-    pthread_mutex_unlock(&layout_mu);
-    return w;
+    if (!ng_atomic_load_explicit(&generation, NG_MO_ACQUIRE) || !author_hex || !hex_decode(author_hex, 32, key)) return 0;
+    int ep = ng_atomic_load_explicit(&layout_epoch, NG_MO_ACQUIRE);
+    if (wf_epoch != ep) {
+        pthread_mutex_lock(&layout_mu);
+        wf_cache.n = layout.n;
+        for (int i = 0; i < layout.n; i++) {
+            memcpy(wf_cache.shard[i].key, layout.shard[i].key, 32);
+            wf_cache.shard[i].writer = layout.shard[i].writer;
+        }
+        wf_epoch = ng_atomic_load_explicit(&layout_epoch, NG_MO_RELAXED);
+        pthread_mutex_unlock(&layout_mu);
+    }
+    if (!wf_cache.n) return 0;
+    int first = 0, successor = -1;
+    for (int i = 0; i < wf_cache.n; i++) {
+        if (memcmp(wf_cache.shard[i].key, wf_cache.shard[first].key, 32) < 0) first = i;
+        if (memcmp(wf_cache.shard[i].key, key, 32) >= 0 &&
+            (successor < 0 || memcmp(wf_cache.shard[i].key, wf_cache.shard[successor].key, 32) < 0)) successor = i;
+    }
+    return wf_cache.shard[successor < 0 ? first : successor].writer;
 }
 
 sqlite3_stmt *storage_dsht_insert(const uint8_t author[32]) {
@@ -689,7 +712,8 @@ bool storage_dsht_open(const char **keys, int count, const char *view, char inst
     pthread_mutex_lock(&layout_mu);
     layout = next;
     replica = holds;
-    ng_atomic_store(&generation, ng_atomic_load(&generation) + 1);
+    ng_atomic_store_explicit(&generation, ng_atomic_load(&generation) + 1, NG_MO_RELEASE);
+    ng_atomic_fetch_add_explicit(&layout_epoch, 1, NG_MO_RELEASE);
     pthread_mutex_unlock(&layout_mu);
     if (!storage_dsht_refresh()) return false;
 
@@ -734,8 +758,11 @@ void storage_dsht_shutdown(void) {
     if (directory_lock >= 0) close(directory_lock);
     directory_lock = -1;
     legacy_path[0] = 0;
+    pthread_mutex_lock(&layout_mu);
     layout.n = 0;
-    ng_atomic_store(&generation, 0);
+    ng_atomic_store_explicit(&generation, 0, NG_MO_RELEASE);
+    ng_atomic_fetch_add_explicit(&layout_epoch, 1, NG_MO_RELEASE);
+    pthread_mutex_unlock(&layout_mu);
 }
 
 void storage_dsht_seq_note(const uint8_t author[32], int64_t seq) {

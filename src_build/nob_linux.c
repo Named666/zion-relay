@@ -95,6 +95,7 @@ static void vendor_flags(Cmd *cmd)
      * amalgamation; off unless enabled). Inert for the other vendored TUs. */
     nob_cmd_append(cmd, "-DSQLITE_ENABLE_FTS5=1");
     nob_cmd_append(cmd, "-DSQLITE_MAX_ATTACHED=64");
+    nob_cmd_append(cmd, "-DSQLITE_DEFAULT_MEMSTATUS=0");
     nob_cmd_append(cmd, "-I"THIRD_PARTY_FOLDER, "-I"THIRD_PARTY_FOLDER"usockets/src",
                    "-I"THIRD_PARTY_FOLDER"secp256k1/include", "-I"THIRD_PARTY_FOLDER"secp256k1",
                    "-I"THIRD_PARTY_FOLDER"secp256k1/src");

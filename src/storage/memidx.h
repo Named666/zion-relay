@@ -73,9 +73,21 @@ typedef struct { uint64_t key; unsigned char letter; } memidx_key_t;
  * per-event cap. false when not open or out of memory. */
 bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size_t *n, bool *overflow);
 
+#define MEMIDX_OVF_LETTER 0x7fu
+
+typedef struct {
+    uint64_t key;
+    uint64_t seq;
+    uint32_t created_at;
+    uint16_t kind;
+    unsigned char letter;
+} memidx_post_t;
+
 /* ---- writer ---- */
 /* Add the postings memidx_event_keys returned for one stored event. */
 bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind);
+/* Add a batch of postings, locking each memidx shard at most once. */
+bool memidx_add_batch(const memidx_post_t *posts, size_t n, uint64_t max_seq);
 /* Index one stored event. false on OOM (the index is then incomplete: the
  * caller fails the insert so the batch rolls back). Same tag selection as
  * the SQLite tag table (store_tags). */

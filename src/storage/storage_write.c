@@ -446,21 +446,29 @@ static storage_put_t insert_event(const event_t *ev) {
     put_seq_last = (int64_t) seq;
     seq_inserted((int64_t) seq);
     if (sharded) storage_dsht_seq_note(pkb, (int64_t) seq);
+    size_t mem_mark = mem ? ngdb_mem_stage_mark() : 0;
     if (mem) {
         /* On OOM memidx marks itself broken and every tag query takes the
          * JSON scan until restart: the event is stored and found either way. */
-        ngdb_mem_inserted(mseq);
         const uint32_t ca = ev->created_at < 0 ? 0u : (uint64_t) ev->created_at > UINT32_MAX ? UINT32_MAX
                                                     : (uint32_t) ev->created_at;
         if (ev->tag_keys_set)                    /* keys taken on the worker (storage_prepare_event) */
-            (void) memidx_add_keys((const memidx_key_t *) ev->tag_keys, ev->tag_keys_n, ev->tag_keys_overflow,
-                                   mseq, ca, ev->kind);
-        else (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq, ca, ev->kind);
+            ngdb_mem_stage_keys(ev->tag_keys, ev->tag_keys_n, ev->tag_keys_overflow, mseq, ca, ev->kind);
+        else if (!sqlite3_get_autocommit(ngdb_conn)) {
+            memidx_key_t *tk = NULL;
+            size_t tn = 0;
+            bool tovf = false;
+            if (memidx_event_keys(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, &tk, &tn, &tovf)) {
+                ngdb_mem_stage_keys(tk, tn, tovf, mseq, ca, ev->kind);
+                free(tk);
+            }
+        } else (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq, ca, ev->kind);
     }
     if (!fts_seq_inserted(seq) || (!mem && !store_tags(ev, seq)) || !store_expiry(ev, seq)) {
         /* Undo the row (the delete triggers drop any tag / expiry rows
          * written). The undo's own statements overwrite the connection's
          * error code: tell a full database apart first. */
+        if (mem) ngdb_mem_stage_rewind(mem_mark);
         const bool full = (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
         if (del) {
@@ -812,6 +820,7 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
     char *vals[1] = { (char *) value };
     size_t total = 0, got = 0;
     *deleted = 0;
+    ngdb_mem_flush_staged();
     memidx_cand_t *c = NULL;
     ng_status_t st = NG_E_UNKNOWN;
     if (memidx_letter(name)) {

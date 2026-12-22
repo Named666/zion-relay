@@ -372,6 +372,9 @@ uint64_t ngdb_seq_peek(void) { return ng_atomic_load_explicit(&db_next_seq, NG_M
  * a rollback tombstones its whole seq range. */
 static NG_THREAD_LOCAL uint64_t *mt_pending, *mt_ins;
 static NG_THREAD_LOCAL size_t mt_n, mt_cap, mt_ins_n, mt_ins_cap;
+static NG_THREAD_LOCAL memidx_post_t *mt_stage;
+static NG_THREAD_LOCAL size_t mt_stage_n, mt_stage_cap, mt_sp_stage_n;
+static NG_THREAD_LOCAL uint64_t mt_stage_max_seq, mt_sp_stage_max_seq;
 void storage_set_replica_writer(bool on) { replica_writer = on; replica_ckpt_slot = -1; }
 
 void storage_replica_checkpoint(void) {
@@ -389,24 +392,88 @@ void storage_replica_checkpoint(void) {
 }
 
 bool storage_savepoint_begin(void) {
+    mt_sp_stage_n = mt_stage_n;
+    mt_sp_stage_max_seq = mt_stage_max_seq;
     return ngdb_conn && sqlite3_exec(ngdb_conn, "SAVEPOINT ng_ev", NULL, NULL, NULL) == SQLITE_OK;
 }
 
 void storage_savepoint_end(bool rollback) {
     if (!ngdb_conn) return;
-    if (rollback) (void) sqlite3_exec(ngdb_conn, "ROLLBACK TO ng_ev; RELEASE ng_ev", NULL, NULL, NULL);
-    else (void) sqlite3_exec(ngdb_conn, "RELEASE ng_ev", NULL, NULL, NULL);
+    if (rollback) {
+        mt_stage_n = mt_sp_stage_n;
+        mt_stage_max_seq = mt_sp_stage_max_seq;
+        (void) sqlite3_exec(ngdb_conn, "ROLLBACK TO ng_ev; RELEASE ng_ev", NULL, NULL, NULL);
+    } else (void) sqlite3_exec(ngdb_conn, "RELEASE ng_ev", NULL, NULL, NULL);
 }
 
-static void mt_reset(void) { mt_n = 0; mt_ins_n = 0; }
+static void mt_reset(void) { mt_n = 0; mt_ins_n = 0; mt_stage_n = 0; mt_stage_max_seq = 0; }
 static void mt_apply(void) {
+    if (mt_stage_n > 0 || mt_stage_max_seq > 0)
+        (void) memidx_add_batch(mt_stage, mt_stage_n, mt_stage_max_seq);
     for (size_t i = 0; i < mt_n; i++) memidx_tomb_set(mt_pending[i]);
     mt_reset();
 }
 static void mt_free(void) {
     free(mt_pending); mt_pending = NULL; mt_cap = 0;
     free(mt_ins); mt_ins = NULL; mt_ins_cap = 0;
+    free(mt_stage); mt_stage = NULL; mt_stage_cap = 0;
     mt_reset();
+}
+
+size_t ngdb_mem_stage_mark(void) { return mt_stage_n; }
+void ngdb_mem_stage_rewind(size_t mark) {
+    if (mark <= mt_stage_n) mt_stage_n = mark;
+}
+
+void ngdb_mem_stage_keys(const void *kv, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind) {
+    const memidx_key_t *k = (const memidx_key_t *) kv;
+    if (!db_mem_on || !ngdb_conn || sqlite3_get_autocommit(ngdb_conn)) {
+        (void) memidx_add_keys(k, n, overflow, seq, created_at, kind);
+        return;
+    }
+    size_t need = n + (overflow ? 1u : 0u);
+    if (mt_stage_n + need > mt_stage_cap) {
+        size_t nc = ng_grow_cap(mt_stage_cap, mt_stage_n + need, 128);
+        memidx_post_t *p = (memidx_post_t *) ng_realloc_array(mt_stage, nc, sizeof(*p));
+        if (!p) {
+            ngdb_mem_inserted(seq);
+            (void) memidx_add_keys(k, n, overflow, seq, created_at, kind);
+            return;
+        }
+        mt_stage = p;
+        mt_stage_cap = nc;
+    }
+    for (size_t i = 0; i < n; i++) {
+        memidx_post_t *mp = &mt_stage[mt_stage_n++];
+        mp->key = k[i].key;
+        mp->seq = seq;
+        mp->created_at = created_at;
+        mp->kind = (uint16_t) kind;
+        mp->letter = k[i].letter;
+    }
+    if (overflow) {
+        memidx_post_t *mp = &mt_stage[mt_stage_n++];
+        mp->key = 0;
+        mp->seq = seq;
+        mp->created_at = created_at;
+        mp->kind = (uint16_t) kind;
+        mp->letter = MEMIDX_OVF_LETTER;
+    }
+    if (seq > mt_stage_max_seq) mt_stage_max_seq = seq;
+}
+
+void ngdb_mem_flush_staged(void) {
+    if (!db_mem_on || (mt_stage_n == 0 && mt_stage_max_seq == 0)) return;
+    uint64_t last_seq = 0;
+    for (size_t i = 0; i < mt_stage_n; i++) {
+        if (mt_stage[i].seq != last_seq) {
+            ngdb_mem_inserted(mt_stage[i].seq);
+            last_seq = mt_stage[i].seq;
+        }
+    }
+    (void) memidx_add_batch(mt_stage, mt_stage_n, mt_stage_max_seq);
+    mt_stage_n = 0;
+    mt_stage_max_seq = 0;
 }
 
 void ngdb_mem_inserted(uint64_t seq) {

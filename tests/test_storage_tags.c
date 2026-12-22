@@ -442,10 +442,15 @@ static void memory_only(const char *dsn, const char *path) {
         filter_release(&f);
     }
 
-    /* A rolled-back batch: its events' postings are dead. */
+    /* A rolled-back batch: staged postings never reach memidx. */
     event_t rb = mk(300, 1, 1000, "[[\"t\",\"rolled\"]]");
-    check("mem: rollback", s.begin_batch() && s.insert_event(&rb) == STORAGE_PUT_INSERTED && live_cands('t', "rolled") == 1 &&
+    check("mem: rollback", s.begin_batch() && s.insert_event(&rb) == STORAGE_PUT_INSERTED && live_cands('t', "rolled") == 0 &&
           s.rollback_batch() && live_cands('t', "rolled") == 0 && query(&s, "{\"#t\":[\"rolled\"]}", false) == 0, NULL);
+    /* A committed batch publishes staged postings at COMMIT. */
+    event_t cm = mk(304, 1, 1001, "[[\"t\",\"committed\"]]");
+    check("mem: commit publishes batch", s.begin_batch() && s.insert_event(&cm) == STORAGE_PUT_INSERTED && live_cands('t', "committed") == 0 &&
+          s.commit_batch() && live_cands('t', "committed") == 1 && query(&s, "{\"#t\":[\"committed\"]}", false) == 1, NULL);
+    check("mem: commit cleanup", s.delete_by_id(cm.id, &d) && d == 1, NULL);
     /* A delete rolled back: the event stays visible. */
     check("mem: rolled-back delete", s.begin_batch() && s.delete_by_id(x3.id, &d) && d == 1 && s.rollback_batch() &&
           live_cands('t', "seq") == 1 && query(&s, "{\"#t\":[\"seq\"]}", false) == 1, NULL);

@@ -12,7 +12,7 @@ LIB="src/util/ng_config.c src/core/relay_wire.c src/net/ws_proto.c src/util/json
 LIB="$LIB src/core/dsht.c src/util/ring.c"
 O=build/tests/obj
 rm -rf $O; mkdir -p $O
-[ build/tests/sqlite3_fts5.o -nt thirdparty/sqlite3.c ] || cc -O2 -w -DSQLITE_ENABLE_FTS5=1 -c thirdparty/sqlite3.c -o build/tests/sqlite3_fts5.o
+[ build/tests/sqlite3_fts5.o -nt thirdparty/sqlite3.c ] || cc -O2 -w -DSQLITE_ENABLE_FTS5=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -c thirdparty/sqlite3.c -o build/tests/sqlite3_fts5.o
 export F O
 # 1. shared objects
 if ! printf '%s\n' $LIB | xargs -P "$J" -I{} sh -c 'o=$O/$(basename {} .c).o; cc $F -c {} -o $o 2>$o.log || { echo "BUILD-FAIL {} (see $o.log)"; exit 1; }'; then exit 1; fi

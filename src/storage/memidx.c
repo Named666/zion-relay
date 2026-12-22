@@ -137,7 +137,7 @@ NG_STATIC_ASSERT(sizeof(slot_t) == 32, slot_t_is_32_bytes);
 
 /* Events with more indexed tags than max_per_event are listed under this
  * pseudo key; every query merges it in (their JSON is rechecked). */
-#define OVF_LETTER 0x7f
+#define OVF_LETTER MEMIDX_OVF_LETTER
 #define OVF_KEY 0
 
 typedef struct {
@@ -621,10 +621,7 @@ static bool body_add(slot_t *s, const post_t *p) {
     return true;
 }
 
-static bool add_posting(unsigned letter, uint64_t key, const post_t *p) {
-    uint64_t h = mix(key, letter);
-    shard_t *sh = shard_of(h);
-    pthread_rwlock_wrlock(&sh->lock);
+static bool add_posting_locked(shard_t *sh, unsigned letter, uint64_t key, uint64_t h, const post_t *p) {
     bool ok = true;
     slot_t *s = slot_get(sh, key, letter, h);
     if (!s) ok = false;
@@ -662,6 +659,14 @@ static bool add_posting(unsigned letter, uint64_t key, const post_t *p) {
             slot_remove(sh, i);
         }
     }
+    return ok;
+}
+
+static bool add_posting(unsigned letter, uint64_t key, const post_t *p) {
+    uint64_t h = mix(key, letter);
+    shard_t *sh = shard_of(h);
+    pthread_rwlock_wrlock(&sh->lock);
+    bool ok = add_posting_locked(sh, letter, key, h, p);
     pthread_rwlock_unlock(&sh->lock);
     return ok;
 }
@@ -720,6 +725,11 @@ bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size
 /* Writer: add an event's postings from memidx_event_keys. A letter turned
  * off since the keys were taken (memory cap) is skipped, as the scan in
  * memidx_event_keys would now skip it. */
+static void note_max_seq(uint64_t seq) {
+    unsigned long long cur = ng_atomic_load_explicit(&max_seq_added, NG_MO_RELAXED);
+    while (seq > cur && !ng_atomic_cas_weak_explicit(&max_seq_added, &cur, (unsigned long long) seq, NG_MO_RELEASE, NG_MO_RELAXED)) {}
+}
+
 bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind) {
     if (!mi_open || seq >= ((uint64_t) 1 << 48)) return false;
     bool ok = true;
@@ -728,9 +738,47 @@ bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t se
         if (memidx_letter((char) k[i].letter)) ok = add_posting(k[i].letter, k[i].key, &p);
     if (ok && overflow) ok = add_posting(OVF_LETTER, OVF_KEY, &p);
     if (!ok) mark_broken();
-    if (seq > ng_atomic_load_explicit(&max_seq_added, NG_MO_RELAXED))
-        ng_atomic_store_explicit(&max_seq_added, seq, NG_MO_RELEASE);
+    note_max_seq(seq);
     ng_atomic_fetch_add_explicit(&changes, 1, NG_MO_RELAXED);
+    return ok;
+}
+
+bool memidx_add_batch(const memidx_post_t *posts, size_t n, uint64_t max_seq) {
+    if (!mi_open) return false;
+    bool ok = true;
+    if (n > 0) {
+        int head[MEMIDX_SHARDS];
+        for (size_t si = 0; si < MEMIDX_SHARDS; si++) head[si] = -1;
+        int stack_next[1024];
+        int *next = n <= 1024 ? stack_next : (int *) ng_malloc_array(n, sizeof(int));
+        if (!next) { mark_broken(); return false; }
+        for (size_t i = n; i-- > 0; ) {
+            unsigned L = posts[i].letter;
+            if (L != OVF_LETTER && !memidx_letter((char) L)) { next[i] = -1; continue; }
+            uint64_t h = mix(posts[i].key, L);
+            size_t si = (size_t) (h >> 58);
+            next[i] = head[si];
+            head[si] = (int) i;
+        }
+        for (size_t si = 0; ok && si < MEMIDX_SHARDS; si++) {
+            if (head[si] < 0) continue;
+            shard_t *sh = &shards[si];
+            pthread_rwlock_wrlock(&sh->lock);
+            for (int idx = head[si]; ok && idx >= 0; idx = next[idx]) {
+                const memidx_post_t *mp = &posts[idx];
+                if (mp->seq >= ((uint64_t) 1 << 48)) { ok = false; break; }
+                post_t p = mkpost(mp->created_at, mp->seq, (int) mp->kind);
+                uint64_t h = mix(mp->key, mp->letter);
+                ok = add_posting_locked(sh, mp->letter, mp->key, h, &p);
+                if (mp->seq > max_seq) max_seq = mp->seq;
+            }
+            pthread_rwlock_unlock(&sh->lock);
+        }
+        if (next != stack_next) free(next);
+        if (!ok) mark_broken();
+    }
+    if (max_seq > 0 && max_seq < ((uint64_t) 1 << 48)) note_max_seq(max_seq);
+    if (n > 0 || max_seq > 0) ng_atomic_fetch_add_explicit(&changes, (unsigned long long) (n > 0 ? n : 1), NG_MO_RELAXED);
     return ok;
 }
 
