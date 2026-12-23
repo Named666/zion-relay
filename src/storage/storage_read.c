@@ -427,6 +427,9 @@ static ng_status_t ids_dsht_filter(const filter_t *f, bool do_count, int limit,
     size_t n_seen = 0, n_rows = 0;
     int matched = 0;
     ng_status_t st = NG_OK;
+    /* Hold one read snapshot across all shard probes for this REQ instead of
+     * acquiring/releasing the WAL read lock per probe. */
+    bool sp = sqlite3_exec(ngdb_conn, "SAVEPOINT ng_ids", NULL, NULL, NULL) == SQLITE_OK;
     for (size_t i = 0; i < n && st == NG_OK; i++) {
         uint8_t idb[32];
         if (!f->ids[i] || strlen(f->ids[i]) != 64 || !hex_decode(f->ids[i], 32, idb)) continue;
@@ -464,6 +467,7 @@ static ng_status_t ids_dsht_filter(const filter_t *f, bool do_count, int limit,
             }
         }
     }
+    if (sp) sqlite3_exec(ngdb_conn, "RELEASE ng_ids", NULL, NULL, NULL);
 
     if (st == NG_OK && !do_count && n_rows > 0) {
         if (n_rows > 1) qsort(rows, n_rows, sizeof(*rows), id_row_cmp);

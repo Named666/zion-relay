@@ -41,7 +41,7 @@ static bool running;
 static ng_atomic_int stop_flag;
 
 static NG_THREAD_LOCAL sqlite3 *rdb;
-static NG_THREAD_LOCAL sqlite3_stmt *r_sel;
+static NG_THREAD_LOCAL sqlite3_stmt *r_sel, *r_begin, *r_commit;
 static char index_path[PATH_MAX];
 
 static bool is_hex64(const char *s) { return s && strlen(s) == 64 && hex_is(s, 64); }
@@ -107,15 +107,20 @@ static void scan_src(const char *path) {
     }
     int64_t from = s->seq;
     for (;;) {
+        sqlite3_reset(st);
         sqlite3_bind_int64(st, 1, from);
-        int rc, n = 0;
+        int rc = sqlite3_step(st);
+        if (rc != SQLITE_ROW) break;
+        int n = 0;
         bool ok = sqlite3_exec(wdb, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
         int64_t last = from;
-        while (ok && n < BATCH_MAX && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        while (ok && rc == SQLITE_ROW) {
             if (sqlite3_column_bytes(st, 1) == 32 && sqlite3_column_bytes(st, 2) == 32)
                 ok = insert_pair(sqlite3_column_blob(st, 1), sqlite3_column_blob(st, 2));
             last = sqlite3_column_int64(st, 0);
             n++;
+            if (n >= BATCH_MAX) break;
+            rc = sqlite3_step(st);
         }
         if (ok) ok = sqlite3_exec(wdb, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
         if (!ok) sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL);
@@ -258,6 +263,10 @@ static bool ensure_reader(void) {
             "SELECT a.author_id FROM event_author e JOIN author a ON a.id = e.author_row WHERE e.event_id = ?1",
             -1, SQLITE_PREPARE_PERSISTENT, &r_sel, NULL) != SQLITE_OK)
         return false;
+    if (!r_begin && sqlite3_prepare_v3(rdb, "BEGIN", -1, SQLITE_PREPARE_PERSISTENT, &r_begin, NULL) != SQLITE_OK)
+        return false;
+    if (!r_commit && sqlite3_prepare_v3(rdb, "COMMIT", -1, SQLITE_PREPARE_PERSISTENT, &r_commit, NULL) != SQLITE_OK)
+        return false;
     return true;
 }
 
@@ -279,7 +288,8 @@ void storage_index_authors_batch(const char *const *ids, size_t n, uint8_t (*aut
     if (!n || !found) return;
     memset(found, 0, n * sizeof(*found));
     if (!ids || !authors || !ensure_reader()) return;
-    bool in_tx = sqlite3_exec(rdb, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+    bool in_tx = sqlite3_step(r_begin) == SQLITE_DONE;
+    sqlite3_reset(r_begin);
     for (size_t i = 0; i < n; i++) {
         uint8_t id[32];
         if (!is_hex64(ids[i]) || !hex_decode(ids[i], 32, id)) continue;
@@ -290,5 +300,8 @@ void storage_index_authors_batch(const char *const *ids, size_t n, uint8_t (*aut
         }
         sqlite3_reset(r_sel);
     }
-    if (in_tx) sqlite3_exec(rdb, "COMMIT", NULL, NULL, NULL);
+    if (in_tx) {
+        sqlite3_step(r_commit);
+        sqlite3_reset(r_commit);
+    }
 }
