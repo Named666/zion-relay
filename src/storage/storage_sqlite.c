@@ -373,7 +373,10 @@ uint64_t ngdb_seq_peek(void) { return ng_atomic_load_explicit(&db_next_seq, NG_M
 static NG_THREAD_LOCAL uint64_t *mt_pending, *mt_ins;
 static NG_THREAD_LOCAL size_t mt_n, mt_cap, mt_ins_n, mt_ins_cap;
 static NG_THREAD_LOCAL memidx_post_t *mt_stage;
+static NG_THREAD_LOCAL size_t *mt_stage_off;
+static NG_THREAD_LOCAL char *mt_stage_buf;
 static NG_THREAD_LOCAL size_t mt_stage_n, mt_stage_cap, mt_sp_stage_n;
+static NG_THREAD_LOCAL size_t mt_stage_blen, mt_stage_bcap, mt_sp_stage_blen;
 static NG_THREAD_LOCAL uint64_t mt_stage_max_seq, mt_sp_stage_max_seq;
 void storage_set_replica_writer(bool on) { replica_writer = on; replica_ckpt_slot = -1; }
 
@@ -391,8 +394,14 @@ void storage_replica_checkpoint(void) {
     }
 }
 
+static void mt_stage_resolve(void) {
+    for (size_t i = 0; i < mt_stage_n; i++)
+        mt_stage[i].val = mt_stage[i].vlen ? mt_stage_buf + mt_stage_off[i] : NULL;
+}
+
 bool storage_savepoint_begin(void) {
     mt_sp_stage_n = mt_stage_n;
+    mt_sp_stage_blen = mt_stage_blen;
     mt_sp_stage_max_seq = mt_stage_max_seq;
     return ngdb_conn && sqlite3_exec(ngdb_conn, "SAVEPOINT ng_ev", NULL, NULL, NULL) == SQLITE_OK;
 }
@@ -401,15 +410,18 @@ void storage_savepoint_end(bool rollback) {
     if (!ngdb_conn) return;
     if (rollback) {
         mt_stage_n = mt_sp_stage_n;
+        mt_stage_blen = mt_sp_stage_blen;
         mt_stage_max_seq = mt_sp_stage_max_seq;
         (void) sqlite3_exec(ngdb_conn, "ROLLBACK TO ng_ev; RELEASE ng_ev", NULL, NULL, NULL);
     } else (void) sqlite3_exec(ngdb_conn, "RELEASE ng_ev", NULL, NULL, NULL);
 }
 
-static void mt_reset(void) { mt_n = 0; mt_ins_n = 0; mt_stage_n = 0; mt_stage_max_seq = 0; }
+static void mt_reset(void) { mt_n = 0; mt_ins_n = 0; mt_stage_n = 0; mt_stage_blen = 0; mt_stage_max_seq = 0; }
 static void mt_apply(void) {
-    if (mt_stage_n > 0 || mt_stage_max_seq > 0)
+    if (mt_stage_n > 0 || mt_stage_max_seq > 0) {
+        mt_stage_resolve();
         (void) memidx_add_batch(mt_stage, mt_stage_n, mt_stage_max_seq);
+    }
     for (size_t i = 0; i < mt_n; i++) memidx_tomb_set(mt_pending[i]);
     mt_reset();
 }
@@ -417,12 +429,17 @@ static void mt_free(void) {
     free(mt_pending); mt_pending = NULL; mt_cap = 0;
     free(mt_ins); mt_ins = NULL; mt_ins_cap = 0;
     free(mt_stage); mt_stage = NULL; mt_stage_cap = 0;
+    free(mt_stage_off); mt_stage_off = NULL;
+    free(mt_stage_buf); mt_stage_buf = NULL; mt_stage_bcap = 0;
     mt_reset();
 }
 
 size_t ngdb_mem_stage_mark(void) { return mt_stage_n; }
 void ngdb_mem_stage_rewind(size_t mark) {
-    if (mark <= mt_stage_n) mt_stage_n = mark;
+    if (mark < mt_stage_n) {
+        mt_stage_blen = mt_stage_off[mark];
+        mt_stage_n = mark;
+    }
 }
 
 void ngdb_mem_stage_keys(const void *kv, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind) {
@@ -432,28 +449,56 @@ void ngdb_mem_stage_keys(const void *kv, size_t n, bool overflow, uint64_t seq, 
         return;
     }
     size_t need = n + (overflow ? 1u : 0u);
+    size_t need_bytes = 0;
+    for (size_t i = 0; i < n; i++) need_bytes += k[i].vlen;
     if (mt_stage_n + need > mt_stage_cap) {
         size_t nc = ng_grow_cap(mt_stage_cap, mt_stage_n + need, 128);
         memidx_post_t *p = (memidx_post_t *) ng_realloc_array(mt_stage, nc, sizeof(*p));
-        if (!p) {
+        size_t *o = p ? (size_t *) ng_realloc_array(mt_stage_off, nc, sizeof(*o)) : NULL;
+        if (!p || !o) {
+            if (p) mt_stage = p;
             ngdb_mem_inserted(seq);
             (void) memidx_add_keys(k, n, overflow, seq, created_at, kind);
             return;
         }
         mt_stage = p;
+        mt_stage_off = o;
         mt_stage_cap = nc;
     }
+    if (mt_stage_blen + need_bytes > mt_stage_bcap) {
+        size_t nb = ng_grow_cap(mt_stage_bcap, mt_stage_blen + need_bytes, 4096);
+        char *b = (char *) realloc(mt_stage_buf, nb);
+        if (!b) {
+            ngdb_mem_inserted(seq);
+            (void) memidx_add_keys(k, n, overflow, seq, created_at, kind);
+            return;
+        }
+        mt_stage_buf = b;
+        mt_stage_bcap = nb;
+    }
     for (size_t i = 0; i < n; i++) {
-        memidx_post_t *mp = &mt_stage[mt_stage_n++];
-        mp->key = k[i].key;
+        size_t idx = mt_stage_n++;
+        mt_stage_off[idx] = mt_stage_blen;
+        if (k[i].vlen) {
+            memcpy(mt_stage_buf + mt_stage_blen, k[i].val, k[i].vlen);
+            mt_stage_blen += k[i].vlen;
+        }
+        memidx_post_t *mp = &mt_stage[idx];
+        mp->hash = k[i].hash;
+        mp->val = NULL;
+        mp->vlen = k[i].vlen;
         mp->seq = seq;
         mp->created_at = created_at;
         mp->kind = (uint16_t) kind;
         mp->letter = k[i].letter;
     }
     if (overflow) {
-        memidx_post_t *mp = &mt_stage[mt_stage_n++];
-        mp->key = 0;
+        size_t idx = mt_stage_n++;
+        mt_stage_off[idx] = mt_stage_blen;
+        memidx_post_t *mp = &mt_stage[idx];
+        mp->hash = 0;
+        mp->val = NULL;
+        mp->vlen = 0;
         mp->seq = seq;
         mp->created_at = created_at;
         mp->kind = (uint16_t) kind;
@@ -471,8 +516,10 @@ void ngdb_mem_flush_staged(void) {
             last_seq = mt_stage[i].seq;
         }
     }
+    mt_stage_resolve();
     (void) memidx_add_batch(mt_stage, mt_stage_n, mt_stage_max_seq);
     mt_stage_n = 0;
+    mt_stage_blen = 0;
     mt_stage_max_seq = 0;
 }
 
@@ -640,14 +687,14 @@ static bool exec_or_close(const char *sql) {
 /* tag_index = sqlite: the NIP-01 tag index as a table. One row per
  * (single-letter tag name, first value) of each stored event, written by
  * storage_write.c in the writer's batch transaction: name is the letter's
- * code point, value the 8-byte sq_tag_key8 key (collisions are rechecked
- * against the tags JSON by every reader). The key serves #<name> filters
+ * code point, value the exact full tag text (no prefixing or lossy hash,
+ * so indexed matches are exact without rescanning tags JSON). The key serves #<name> filters
  * newest-first; kind rides along so kinds filters are checked before the
  * join to event.
  *
  * Every delete path (replaceable overwrite, NIP-09, NIP-40, NIP-62) drops
  * the event's tag rows by recomputing their keys from the stored tags JSON
- * (ng_tagkey, registered on every read-write connection): point deletes on
+ * directly from the stored tags JSON: point deletes on
  * the primary key, no second index on ev.
  *
  * tag_overflow lists events with more indexed tags than
@@ -655,13 +702,13 @@ static bool exec_or_close(const char *sql) {
  * these events' tags JSON for the rest (storage_query.c). */
 static const char tag_table_sql[] =
     "CREATE TABLE IF NOT EXISTS tag ("
-    "    name INTEGER NOT NULL, value BLOB NOT NULL, created_at INTEGER NOT NULL,"
+    "    name INTEGER NOT NULL, value TEXT NOT NULL, created_at INTEGER NOT NULL,"
     "    ev INTEGER NOT NULL, kind INTEGER NOT NULL,"
     "    PRIMARY KEY (name, value, created_at, ev)"
     ") WITHOUT ROWID;"
     "CREATE TRIGGER IF NOT EXISTS event_tag_delete AFTER DELETE ON event BEGIN"
     "  DELETE FROM tag WHERE (name, value, created_at, ev) IN ("
-    "    SELECT unicode(n), ng_tagkey(v), old.created_at, old.seq"
+    "    SELECT unicode(n), v, old.created_at, old.seq"
     "    FROM (SELECT json_extract(j.value, '$[0]') AS n, json_extract(j.value, '$[1]') AS v"
     "          FROM json_each(CASE WHEN json_valid(old.tags) THEN old.tags ELSE '[]' END) AS j"
     "          WHERE json_type(j.value, '$[0]') = 'text' AND json_type(j.value, '$[1]') = 'text')"
@@ -677,14 +724,14 @@ static const char tag_table_drop_sql[] =
     "DROP TABLE IF EXISTS tag; DROP TABLE IF EXISTS tag_overflow;";
 
 /* The tag table holds rows for the configured letters and cap only, in
- * the k8 layout. When the settings differ from the ones it was built with
- * (or it predates them, or the k8 key), drop it and rebuild it and
+ * the exact layout. When the settings differ from the ones it was built with
+ * (or it predates exact keys, e.g. the old k8 layout), drop it and rebuild it and
  * tag_overflow from the stored events in one transaction. Same selection
  * as store_tags: string first values, the first `cap` qualifying tags in
  * order. */
 static bool tag_index_sync(void) {
     char want[96], have[96] = "";
-    snprintf(want, sizeof(want), "k8|%s|%d", sq_tag_letters(), db_tag_cap);
+    snprintf(want, sizeof(want), "exact|%s|%d", sq_tag_letters(), db_tag_cap);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(ngdb_conn, "SELECT v FROM meta WHERE k = 'tag_index'", -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
@@ -710,7 +757,7 @@ static bool tag_index_sync(void) {
     int w = snprintf(sql, sizeof(sql),
         "BEGIN IMMEDIATE;%s%s"
         "INSERT OR IGNORE INTO tag (name, value, created_at, ev, kind)"
-        " SELECT unicode(n), ng_tagkey(v), created_at, seq, kind FROM (%s) WHERE rn <= %d;"
+        " SELECT unicode(n), v, created_at, seq, kind FROM (%s) WHERE rn <= %d;"
         "INSERT INTO tag_overflow (ev, created_at, kind)"
         " SELECT seq, created_at, kind FROM (%s) WHERE rn = %d;"
         "INSERT OR REPLACE INTO meta (k, v) VALUES ('tag_index', '%s');"
@@ -919,23 +966,12 @@ static void mem_index_close(void) {
  * Thread safety: NOT thread-safe; must be called during init
  */
 
-/* ng_tagkey(text) -> the 8-byte sq_tag_key8 blob, for the tag table's
- * delete trigger and rebuild. Registered on every connection we open. */
-static void sql_tagkey(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void) argc;
-    const unsigned char *v = sqlite3_value_text(argv[0]);
-    if (!v) { sqlite3_result_null(ctx); return; }
-    unsigned char k[8];
-    sq_tag_key8((const char *) v, (size_t) sqlite3_value_bytes(argv[0]), k);
-    sqlite3_result_blob(ctx, k, 8, SQLITE_TRANSIENT);
-}
 static void register_fns(sqlite3 *db) {
     /* Plans never depend on bound values (query planner stability): without
      * this, a cached statement whose LIMIT or range is a parameter
      * (PS_Q_PROBE) is re-prepared on every rebind (sqlite3ExprIsInteger
      * marks LIMIT ? reprepare-on-bind), which cost more than the probe. */
     sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, (int *) 0);
-    sqlite3_create_function(db, "ng_tagkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sql_tagkey, NULL, NULL);
     sqlite3_create_function(db, "ng_tomb", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_tomb, NULL, NULL);
     sqlite3_create_function(db, "ng_touch", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_touch, NULL, NULL);
 }

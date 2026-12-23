@@ -101,14 +101,17 @@ int main(void) {
     g = cands('p', "x", NULL, 0, 0, 0, 0, 10, out);
     check("dup collapses", g == 1);
 
-    /* collisions: two values sharing the 8-byte prefix land on one key; the
-     * index returns both (the storage layer's JSON recheck tells them apart) */
+    /* exact full-value keys: two 64-hex values sharing their first 8 bytes do
+     * NOT collide; each returns only its own exact candidate (overflow=false) */
     char c1[65], c2[65];
     snprintf(c1, sizeof(c1), "%016x%048d", 0xabc, 1);
     snprintf(c2, sizeof(c2), "%016x%048d", 0xabc, 2);
     add1('p', c1, 90001, 10, 1);
     add1('p', c2, 90002, 11, 1);
-    check("collision: both candidates", cands('p', c1, NULL, 0, 0, 0, 0, 10, out) == 2);
+    check("exact key: no 8-byte prefix collision (c1)",
+          cands('p', c1, NULL, 0, 0, 0, 0, 10, out) == 1 && out[0].seq == 90001 && !out[0].overflow);
+    check("exact key: no 8-byte prefix collision (c2)",
+          cands('p', c2, NULL, 0, 0, 0, 0, 10, out) == 1 && out[0].seq == 90002 && !out[0].overflow);
 
     /* multi-value: one event via two values appears once */
     check("two values one event", memidx_add_event("[[\"t\",\"a\"],[\"t\",\"b\"]]", 0, 90003, 20, 1));
@@ -123,7 +126,7 @@ int main(void) {
 
     /* overflow: cap 3 indexed tags per event; the event is listed for every query */
     check("overflow event", memidx_add_event("[[\"t\",\"1\"],[\"t\",\"2\"],[\"t\",\"3\"],[\"t\",\"4\"]]", 0, 90005, 30, 1));
-    check("past-cap value: overflow candidate", cands('t', "4", NULL, 0, 0, 0, 0, 10, out) == 1 && out[0].seq == 90005);
+    check("past-cap value: overflow candidate", cands('t', "4", NULL, 0, 0, 0, 0, 10, out) == 1 && out[0].seq == 90005 && out[0].overflow);
     check("overflow also merged into other values", cands('t', "a", NULL, 0, 0, 0, 0, 10, out) == 3);
 
     /* keys taken off the writer (the overflow event above is a candidate too) (memidx_event_keys, any thread) then added

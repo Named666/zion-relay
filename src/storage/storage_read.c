@@ -112,7 +112,7 @@ static void render_row(sqlite3_stmt *stmt, send_records_callback_t sender, const
     render_event(&event, sender, sub);
 }
 
-static bool event_matches_filter(const filter_t *f, const event_t *ev, bool check_ids) {
+static bool event_matches_filter(const filter_t *f, const event_t *ev, bool check_ids, size_t skip_tag) {
     if (f->hide_gift_wraps && (ev->kind == 4 || ev->kind == 1059 || ev->kind == 21059)) return false;
     if (f->since > 0 && ev->created_at < f->since) return false;
     if (f->until > 0 && ev->created_at > f->until) return false;
@@ -132,6 +132,7 @@ static bool event_matches_filter(const filter_t *f, const event_t *ev, bool chec
         if (!ok) return false;
     }
     for (size_t t = 0; t < f->tags_count; t++) {
+        if (t == skip_tag) continue;
         const tag_t *tg = &f->tags[t];
         if (tg->count < 2 || !tg->elements[0]) return false;
         bool ok = false;
@@ -337,7 +338,7 @@ static ng_status_t mem_filter(const filter_t *f, size_t drive, sq_mode_t mode, i
                 event_t ev;
                 memset(&ev, 0, sizeof ev);
                 ngdb_row_event(rstmt, &ev);
-                if (event_matches_filter(f, &ev, false)) {
+                if (event_matches_filter(f, &ev, false, c[i].overflow ? f->tags_count : drive)) {
                     if (mode == SQ_MODE_ROWS) {
                         bool solo = gn == 0 && i + 1 < got && c[i + 1].ca != c[i].ca;
                         if (solo) {
@@ -451,7 +452,7 @@ static ng_status_t ids_dsht_filter(const filter_t *f, bool do_count, int limit,
                 event_t ev;
                 memset(&ev, 0, sizeof ev);
                 ngdb_row_event(s, &ev);
-                if (event_matches_filter(f, &ev, false)) {
+                if (event_matches_filter(f, &ev, false, f->tags_count)) {
                     if (do_count) matched++;
                     else if (!own_event_copy(&ev, &rows[n_rows])) st = NG_E_NOMEM;
                     else n_rows++;

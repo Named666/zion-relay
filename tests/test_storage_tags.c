@@ -327,6 +327,18 @@ static void suite(void) {
               overflow_rows() == ROWS(1, 0) && tag_rows() == ROWS(3, 4) && query(&s, fq, false) == 0, NULL);
         s.deinit();
         check("reopen with same settings: no rebuild needed", s.init(dsn) && tag_rows() == ROWS(3, 4), NULL);
+    /* Legacy k8 tag table: reopen automatically rebuilds to exact full-value TEXT rows. */
+    if (!ngdb_tag_memory()) {
+        sqlite3_exec(ngdb_conn, "UPDATE meta SET v = 'k8|px|2' WHERE k = 'tag_index';"
+                                "DELETE FROM tag; INSERT INTO tag VALUES (112, X'0102030405060708', 1, 1, 1);", NULL, NULL, NULL);
+        s.deinit();
+        check("k8 -> exact migration reopen", s.init(dsn), NULL);
+        check("k8 -> exact migration meta updated",
+              count_sql("SELECT COUNT(*) FROM meta WHERE k = 'tag_index' AND v = 'exact|px|2'") == 1, NULL);
+        check("k8 -> exact migration rebuilt exact text rows",
+              count_sql("SELECT COUNT(*) FROM tag WHERE typeof(value) = 'blob'") == 0 &&
+              count_sql("SELECT COUNT(*) FROM tag WHERE typeof(value) = 'text'") > 0, NULL);
+    }
         storage_set_tag_index(SQ_TAG_LETTERS_DEFAULT, NG_TAG_CAP_DEFAULT);
     }
 
@@ -383,7 +395,7 @@ static void memory_only(const char *dsn, const char *path) {
     snprintf(t2b, sizeof(t2b), "[[\"p\",\"%s\"]]", cb);
     event_t x2 = mk(101, 1, 101, t2b);
     check("mem: collision setup", s.insert_event(&x1) == STORAGE_PUT_INSERTED && s.insert_event(&x2) == STORAGE_PUT_INSERTED, NULL);
-    check("mem: colliding values share one key", live_cands('p', ca) == 2, NULL);
+    check("mem: shared 8-byte prefix does not collide", live_cands('p', ca) == 1 && live_cands('p', cb) == 1, NULL);
     snprintf(fq, sizeof(fq), "{\"#p\":[\"%s\"]}", ca);
     check("mem: collision rechecked (a)", query(&s, fq, false) == 1 && query(&s, fq, true) == 1, NULL);
     snprintf(fq, sizeof(fq), "{\"#p\":[\"%s\"]}", cb);
@@ -392,7 +404,7 @@ static void memory_only(const char *dsn, const char *path) {
     /* Stale postings after a delete: hidden at once, reclaimed by the sweep. */
     size_t d = 0;
     check("mem: delete one colliding event", s.delete_by_id(x1.id, &d) && d == 1, NULL);
-    check("mem: its posting is dead", live_cands('p', ca) == 1, NULL);
+    check("mem: its posting is dead, sibling intact", live_cands('p', ca) == 0 && live_cands('p', cb) == 1, NULL);
     snprintf(fq, sizeof(fq), "{\"#p\":[\"%s\"]}", ca);
     check("mem: deleted event not returned", query(&s, fq, false) == 0, NULL);
 

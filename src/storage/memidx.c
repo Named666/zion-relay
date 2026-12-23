@@ -16,7 +16,6 @@
 #include "platform/ng_alloc.h"
 #include "platform/ng_atomic.h"
 #include "platform/ng_platform.h"
-#include "storage_query.h"
 
 /* ------------------------------------------------------------ postings --- */
 /* 12 bytes: seq is 48 bits (2.8e14 events). Ordered by (created_at, seq). */
@@ -126,19 +125,19 @@ typedef struct {
 } body_t;
 
 typedef struct {
-    uint64_t key;
+    uint64_t hash;                   /* key_hash(letter, val, vlen) for shard & probe */
+    char *val;                       /* exact full tag value bytes (NULL for OVF_LETTER / vlen==0) */
+    uint32_t vlen;                   /* exact byte length of val */
     uint32_t n;                      /* postings; 0 = free slot */
     uint8_t letter;                  /* 0x7f = the overflow list (see OVF_LETTER) */
     uint8_t rep;
     uint16_t pad;
     union { body_t *b; uint8_t *small; post_t one; } u;
 } slot_t;
-NG_STATIC_ASSERT(sizeof(slot_t) == 32, slot_t_is_32_bytes);
 
 /* Events with more indexed tags than max_per_event are listed under this
  * pseudo key; every query merges it in (their JSON is rechecked). */
 #define OVF_LETTER MEMIDX_OVF_LETTER
-#define OVF_KEY 0
 
 typedef struct {
     pthread_rwlock_t lock;
@@ -164,8 +163,11 @@ static ng_atomic_ullong tombs_pending;
  * query falls back to SQL until the next start rebuilds it. */
 static ng_atomic_bool broken;
 
-static inline uint64_t mix(uint64_t key, unsigned letter) {
-    uint64_t h = key ^ ((uint64_t) letter * 0x9e3779b97f4a7c15ull);
+/* Hash of (letter, exact full value) used only for hash-table sharding and
+ * probing; equality always checks letter, vlen, and all vlen bytes. */
+static inline uint64_t key_hash(unsigned letter, const char *v, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ull ^ ((uint64_t) letter * 0x9e3779b97f4a7c15ull);
+    if (v) for (size_t i = 0; i < len; i++) { h ^= (unsigned char) v[i]; h *= 0x100000001b3ull; }
     h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
     h ^= h >> 33;
@@ -173,14 +175,6 @@ static inline uint64_t mix(uint64_t key, unsigned letter) {
 }
 static inline shard_t *shard_of(uint64_t h) { return &shards[h >> 58]; }
 NG_STATIC_ASSERT(MEMIDX_SHARDS == 64, shards_are_top_6_bits);
-
-static uint64_t key8(const char *v, size_t len) {
-    unsigned char b[8];
-    sq_tag_key8(v, len, b);
-    uint64_t x = 0;
-    for (int i = 0; i < 8; i++) x = x << 8 | b[i];
-    return x;
-}
 
 static void mem_acct(unsigned letter, size_t before, size_t after) {
     size_t d = after - before;                               /* mod 2^N */
@@ -258,11 +252,16 @@ void memidx_tomb_range(uint64_t from, uint64_t to) {
 }
 
 /* ----------------------------------------------------------- the table --- */
-static slot_t *slot_find(const shard_t *sh, uint64_t key, unsigned letter, uint64_t h) {
+static inline bool slot_eq(const slot_t *s, unsigned letter, const char *val, uint32_t vlen, uint64_t h) {
+    return s->hash == h && s->letter == letter && s->vlen == vlen &&
+           (vlen == 0 || memcmp(s->val, val, vlen) == 0);
+}
+
+static slot_t *slot_find(const shard_t *sh, unsigned letter, const char *val, uint32_t vlen, uint64_t h) {
     if (!sh->cap) return NULL;
     size_t m = sh->cap - 1, i = (size_t) h & m;
     while (sh->tab[i].n) {
-        if (sh->tab[i].key == key && sh->tab[i].letter == letter) return &sh->tab[i];
+        if (slot_eq(&sh->tab[i], letter, val, vlen, h)) return &sh->tab[i];
         i = (i + 1) & m;
     }
     return NULL;
@@ -276,14 +275,15 @@ static bool shard_rehash(shard_t *sh, size_t ncap, unsigned drop_letter) {
         slot_t *s = &sh->tab[i];
         if (!s->n) continue;
         if (s->letter == drop_letter) {                     /* memory cap: letter dropped */
-            mem_acct(s->letter, rep_bytes(s), 0);
+            mem_acct(s->letter, rep_bytes(s) + s->vlen, 0);
             posts_add(-(long long) s->n);
             ng_atomic_fetch_sub_explicit(&n_keys, 1, NG_MO_RELAXED);
             if (s->rep == REP_SMALL) free(s->u.small);
             else if (s->rep == REP_BODY) { free(s->u.b->data); free(s->u.b->dir); free(s->u.b); }
+            free(s->val);
             continue;
         }
-        size_t j = (size_t) mix(s->key, s->letter) & m;
+        size_t j = (size_t) s->hash & m;
         while (nt[j].n) j = (j + 1) & m;
         nt[j] = *s;
         n++;
@@ -295,30 +295,39 @@ static bool shard_rehash(shard_t *sh, size_t ncap, unsigned drop_letter) {
     return true;
 }
 
-/* The slot for (key, letter), created empty (n = 0, caller fills it) if
- * absent; NULL on OOM. Write lock held. */
-static slot_t *slot_get(shard_t *sh, uint64_t key, unsigned letter, uint64_t h) {
+/* The slot for (letter, val[0..vlen)), created empty (n = 0, caller fills it)
+ * if absent; NULL on OOM. Write lock held. */
+static slot_t *slot_get(shard_t *sh, unsigned letter, const char *val, uint32_t vlen, uint64_t h) {
     if ((sh->n + 1) * 4 > sh->cap * 3 && !shard_rehash(sh, sh->cap ? sh->cap * 2 : 64, 0)) return NULL;
     size_t m = sh->cap - 1, i = (size_t) h & m;
     while (sh->tab[i].n) {
-        if (sh->tab[i].key == key && sh->tab[i].letter == letter) return &sh->tab[i];
+        if (slot_eq(&sh->tab[i], letter, val, vlen, h)) return &sh->tab[i];
         i = (i + 1) & m;
+    }
+    char *copy = NULL;
+    if (vlen > 0) {
+        copy = (char *) malloc(vlen);
+        if (!copy) return NULL;
+        memcpy(copy, val, vlen);
     }
     slot_t *s = &sh->tab[i];
     memset(s, 0, sizeof(*s));
-    s->key = key; s->letter = (uint8_t) letter;
+    s->hash = h; s->val = copy; s->vlen = vlen; s->letter = (uint8_t) letter;
     return s;
 }
 
 /* Remove slot i (linear probing, backward shift). Write lock held; the
- * slot's heap is already freed. */
+ * slot's postings heap is already freed, its key bytes are freed here. */
 static void slot_remove(shard_t *sh, size_t i) {
-    ng_atomic_fetch_sub_explicit(&letter_keys[sh->tab[i].letter & 127], 1, NG_MO_RELAXED);
+    slot_t *rm = &sh->tab[i];
+    mem_acct(rm->letter, rm->vlen, 0);
+    free(rm->val);
+    ng_atomic_fetch_sub_explicit(&letter_keys[rm->letter & 127], 1, NG_MO_RELAXED);
     size_t m = sh->cap - 1, j = i;
     for (;;) {
         j = (j + 1) & m;
         if (!sh->tab[j].n) break;
-        size_t home = (size_t) mix(sh->tab[j].key, sh->tab[j].letter) & m;
+        size_t home = (size_t) sh->tab[j].hash & m;
         bool stays = i <= j ? (home > i && home <= j) : (home > i || home <= j);
         if (!stays) { sh->tab[i] = sh->tab[j]; i = j; }
     }
@@ -621,13 +630,14 @@ static bool body_add(slot_t *s, const post_t *p) {
     return true;
 }
 
-static bool add_posting_locked(shard_t *sh, unsigned letter, uint64_t key, uint64_t h, const post_t *p) {
+static bool add_posting_locked(shard_t *sh, unsigned letter, const char *val, uint32_t vlen, uint64_t h, const post_t *p) {
     bool ok = true;
-    slot_t *s = slot_get(sh, key, letter, h);
+    slot_t *s = slot_get(sh, letter, val, vlen, h);
     if (!s) ok = false;
     else if (!s->n) {
         s->rep = REP_ONE; s->u.one = *p; s->n = 1;
         sh->n++;
+        mem_acct(letter, 0, vlen);
         ng_atomic_fetch_add_explicit(&n_keys, 1, NG_MO_RELAXED);
         ng_atomic_fetch_add_explicit(&letter_keys[letter & 127], 1, NG_MO_RELAXED);
         posts_add(1);
@@ -662,11 +672,10 @@ static bool add_posting_locked(shard_t *sh, unsigned letter, uint64_t key, uint6
     return ok;
 }
 
-static bool add_posting(unsigned letter, uint64_t key, const post_t *p) {
-    uint64_t h = mix(key, letter);
+static bool add_posting(unsigned letter, const char *val, uint32_t vlen, uint64_t h, const post_t *p) {
     shard_t *sh = shard_of(h);
     pthread_rwlock_wrlock(&sh->lock);
-    bool ok = add_posting_locked(sh, letter, key, h, p);
+    bool ok = add_posting_locked(sh, letter, val, vlen, h, p);
     pthread_rwlock_unlock(&sh->lock);
     return ok;
 }
@@ -687,15 +696,20 @@ static void mark_broken(void) {
  * (*overflow past that). Reads only the JSON and the letter flags, so any
  * thread can call it (the workers do, off the writer). k: NULL when *n is
  * 0, else malloc'd. false: not open, or out of memory. */
+typedef struct { uint64_t hash; size_t off; uint32_t vlen; unsigned char letter; } raw_key_t;
+
 bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size_t *n, bool *overflow) {
     *k = NULL; *n = 0; *overflow = false;
     if (!mi_open) return false;
     if (!tags_json || !tags_json[0]) return true;
     if (!len) len = strlen(tags_json);
-    char stackbuf[1024];                                      /* unescaped values never exceed the JSON */
-    char *vb = len < sizeof(stackbuf) ? stackbuf : (char *) malloc(len + 1);
+    char stack_vb[1024];
+    char *vb = len < sizeof(stack_vb) ? stack_vb : (char *) malloc(len + 1);
     if (!vb) return false;
-    size_t cap = 0;
+    raw_key_t stack_rk[32];
+    raw_key_t *rk = stack_rk;
+    size_t rk_n = 0, rk_cap = 32;
+    size_t used = 0;
     bool ok = true;
     jstr_t key, tag, tags = jl_str_n(tags_json, len);
     size_t off = 0;
@@ -704,21 +718,50 @@ bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size
         size_t to = jl_next(tag, 0, &k2, &nm);
         if (!to || nm.len != 3 || nm.buf[0] != '"' || !memidx_letter(nm.buf[1])) continue;
         if (jl_next(tag, to, &k2, &v) == 0 || !v.buf || v.buf[0] != '"') continue;
-        if (*n >= per_event_cap) { *overflow = true; break; }
+        if (rk_n >= per_event_cap) { *overflow = true; break; }
         size_t vl;
-        if (!jl_unescape(v, vb, &vl) || memchr(vb, '\0', vl)) continue;
-        if (*n == cap) {
-            size_t c = ng_grow_cap(cap, *n + 1, 8);
-            memidx_key_t *nk = (memidx_key_t *) ng_realloc_array(*k, c, sizeof(memidx_key_t));
-            if (!nk) { ok = false; break; }
-            *k = nk; cap = c;
+        if (!jl_unescape(v, vb + used, &vl) || vl > UINT32_MAX || memchr(vb + used, '\0', vl)) continue;
+        if (rk_n == rk_cap) {
+            size_t c = ng_grow_cap(rk_cap, rk_n + 1, 64);
+            raw_key_t *nr = (raw_key_t *) ng_malloc_array(c, sizeof(raw_key_t));
+            if (!nr) { ok = false; break; }
+            memcpy(nr, rk, rk_n * sizeof(raw_key_t));
+            if (rk != stack_rk) free(rk);
+            rk = nr; rk_cap = c;
         }
-        (*k)[*n].letter = (unsigned char) nm.buf[1];
-        (*k)[*n].key = key8(vb, vl);
-        (*n)++;
+        unsigned char L = (unsigned char) nm.buf[1];
+        rk[rk_n].letter = L;
+        rk[rk_n].off = used;
+        rk[rk_n].vlen = (uint32_t) vl;
+        rk[rk_n].hash = key_hash(L, vb + used, vl);
+        rk_n++;
+        used += vl;
     }
-    if (vb != stackbuf) free(vb);
-    if (!ok) { free(*k); *k = NULL; *n = 0; *overflow = false; }
+    if (ok && rk_n > 0) {
+        size_t hdr_bytes = 0, total = 0;
+        if (!ng_size_mul(rk_n, sizeof(memidx_key_t), &hdr_bytes) || !ng_size_add(hdr_bytes, used, &total)) {
+            ok = false;
+        } else {
+            memidx_key_t *out = (memidx_key_t *) malloc(total);
+            if (!out) {
+                ok = false;
+            } else {
+                char *pool = (char *) out + hdr_bytes;
+                if (used) memcpy(pool, vb, used);
+                for (size_t i = 0; i < rk_n; i++) {
+                    out[i].hash = rk[i].hash;
+                    out[i].val = rk[i].vlen ? pool + rk[i].off : NULL;
+                    out[i].vlen = rk[i].vlen;
+                    out[i].letter = rk[i].letter;
+                }
+                *k = out;
+                *n = rk_n;
+            }
+        }
+    }
+    if (rk != stack_rk) free(rk);
+    if (vb != stack_vb) free(vb);
+    if (!ok) { *k = NULL; *n = 0; *overflow = false; }
     return ok;
 }
 
@@ -735,8 +778,10 @@ bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t se
     bool ok = true;
     post_t p = mkpost(created_at, seq, kind);
     for (size_t i = 0; ok && i < n; i++)
-        if (memidx_letter((char) k[i].letter)) ok = add_posting(k[i].letter, k[i].key, &p);
-    if (ok && overflow) ok = add_posting(OVF_LETTER, OVF_KEY, &p);
+        if (memidx_letter((char) k[i].letter))
+            ok = add_posting(k[i].letter, k[i].val, k[i].vlen, k[i].hash, &p);
+    if (ok && overflow)
+        ok = add_posting(OVF_LETTER, NULL, 0, key_hash(OVF_LETTER, NULL, 0), &p);
     if (!ok) mark_broken();
     note_max_seq(seq);
     ng_atomic_fetch_add_explicit(&changes, 1, NG_MO_RELAXED);
@@ -755,7 +800,7 @@ bool memidx_add_batch(const memidx_post_t *posts, size_t n, uint64_t max_seq) {
         for (size_t i = n; i-- > 0; ) {
             unsigned L = posts[i].letter;
             if (L != OVF_LETTER && !memidx_letter((char) L)) { next[i] = -1; continue; }
-            uint64_t h = mix(posts[i].key, L);
+            uint64_t h = L == OVF_LETTER ? key_hash(OVF_LETTER, NULL, 0) : posts[i].hash;
             size_t si = (size_t) (h >> 58);
             next[i] = head[si];
             head[si] = (int) i;
@@ -768,8 +813,8 @@ bool memidx_add_batch(const memidx_post_t *posts, size_t n, uint64_t max_seq) {
                 const memidx_post_t *mp = &posts[idx];
                 if (mp->seq >= ((uint64_t) 1 << 48)) { ok = false; break; }
                 post_t p = mkpost(mp->created_at, mp->seq, (int) mp->kind);
-                uint64_t h = mix(mp->key, mp->letter);
-                ok = add_posting_locked(sh, mp->letter, mp->key, h, &p);
+                uint64_t h = mp->letter == OVF_LETTER ? key_hash(OVF_LETTER, NULL, 0) : mp->hash;
+                ok = add_posting_locked(sh, mp->letter, mp->val, mp->vlen, h, &p);
                 if (mp->seq > max_seq) max_seq = mp->seq;
             }
             pthread_rwlock_unlock(&sh->lock);
@@ -794,10 +839,15 @@ bool memidx_add_event(const char *tags_json, size_t len, uint64_t seq, uint32_t 
 }
 
 /* ------------------------------------------------------------- reading --- */
-typedef struct { post_t *p; size_t n, pos; } run_t;
+typedef struct { post_t *p; size_t n, pos; bool is_ovf; } run_t;
 
-/* Max-heap of runs by their head posting (newest first). */
-static bool run_less(const run_t *a, const run_t *b) { return pcmp(&a->p[a->pos], &b->p[b->pos]) < 0; }
+/* Max-heap of runs by their head posting (newest first). Ties break with
+ * exact runs before overflow runs so deduplication keeps overflow=false. */
+static bool run_less(const run_t *a, const run_t *b) {
+    int c = pcmp(&a->p[a->pos], &b->p[b->pos]);
+    if (c != 0) return c < 0;
+    return a->is_ovf && !b->is_ovf;
+}
 static void heap_down(run_t **h, size_t n, size_t i) {
     for (;;) {
         size_t l = 2 * i + 1, r = l + 1, m = i;
@@ -825,20 +875,25 @@ ng_status_t memidx_candidates(char letter, char *const *values, size_t n, const 
     ng_status_t st = NG_OK;
     for (size_t i = 0; i <= n && st == NG_OK; i++) {        /* i == n: the overflow list */
         unsigned let = i < n ? L : OVF_LETTER;
-        uint64_t key = i < n ? key8(values[i], strlen(values[i])) : OVF_KEY;
-        uint64_t h = mix(key, let);
+        const char *val = i < n ? values[i] : NULL;
+        size_t vlen = val ? strlen(val) : 0;
+        if (vlen > UINT32_MAX) continue;
+        uint64_t h = key_hash(let, val, vlen);
         shard_t *sh = shard_of(h);
         pthread_rwlock_rdlock(&sh->lock);
         if (!ng_atomic_load_explicit(&letter_on[L], NG_MO_ACQUIRE)) st = NG_E_UNKNOWN;   /* dropped meanwhile */
-        const slot_t *s = st == NG_OK ? slot_find(sh, key, let, h) : NULL;
+        const slot_t *s = st == NG_OK ? slot_find(sh, let, val, (uint32_t) vlen, h) : NULL;
         if (s) {
             size_t cap = want < s->n ? want : s->n;
             post_t *buf = cap ? (post_t *) ng_malloc_array(cap, sizeof(post_t)) : NULL;
             if (cap && !buf) st = NG_E_NOMEM;
             else if (cap) {
                 size_t k = slot_collect(s, &q, cap, buf);
-                if (k) { runs[nr].p = buf; runs[nr].n = k; runs[nr].pos = 0; heap[nr] = &runs[nr]; nr++; }
-                else free(buf);
+                if (k) {
+                    runs[nr].p = buf; runs[nr].n = k; runs[nr].pos = 0;
+                    runs[nr].is_ovf = (i == n);
+                    heap[nr] = &runs[nr]; nr++;
+                } else free(buf);
             }
         }
         pthread_rwlock_unlock(&sh->lock);
@@ -851,6 +906,7 @@ ng_status_t memidx_candidates(char letter, char *const *values, size_t n, const 
         uint64_t last = 0;
         while (hn && o < max) {
             run_t *r = heap[0];
+            bool ovf = r->is_ovf;
             const post_t *p = &r->p[r->pos++];
             if (r->pos == r->n) heap[0] = heap[--hn];
             heap_down(heap, hn, 0);
@@ -858,7 +914,7 @@ ng_status_t memidx_candidates(char letter, char *const *values, size_t n, const 
             if (have_last && sq == last) continue;           /* same event via two values */
             have_last = true; last = sq;
             if (passed++ < skip) continue;
-            out[o].seq = sq; out[o].ca = p->ca; out[o].kind = p->kind;
+            out[o].seq = sq; out[o].ca = p->ca; out[o].kind = p->kind; out[o].overflow = ovf;
             o++;
         }
     }
@@ -873,11 +929,13 @@ size_t memidx_estimate(char letter, char *const *values, size_t n) {
     size_t total = 0;
     for (size_t i = 0; i <= n; i++) {
         unsigned let = i < n ? (unsigned char) letter : OVF_LETTER;
-        uint64_t key = i < n ? key8(values[i], strlen(values[i])) : OVF_KEY;
-        uint64_t h = mix(key, let);
+        const char *val = i < n ? values[i] : NULL;
+        size_t vlen = val ? strlen(val) : 0;
+        if (vlen > UINT32_MAX) continue;
+        uint64_t h = key_hash(let, val, vlen);
         shard_t *sh = shard_of(h);
         pthread_rwlock_rdlock(&sh->lock);
-        const slot_t *s = slot_find(sh, key, let, h);
+        const slot_t *s = slot_find(sh, let, val, (uint32_t) vlen, h);
         if (s) total += s->n;
         pthread_rwlock_unlock(&sh->lock);
     }
@@ -886,11 +944,12 @@ size_t memidx_estimate(char letter, char *const *values, size_t n) {
 
 bool memidx_key_stats(char letter, const char *value, size_t *postings, size_t *bytes) {
     if (!mi_open || !value) return false;
-    uint64_t key = key8(value, strlen(value));
-    uint64_t h = mix(key, (unsigned char) letter);
+    size_t vlen = strlen(value);
+    if (vlen > UINT32_MAX) return false;
+    uint64_t h = key_hash((unsigned char) letter, value, vlen);
     shard_t *sh = shard_of(h);
     pthread_rwlock_rdlock(&sh->lock);
-    const slot_t *s = slot_find(sh, key, (unsigned char) letter, h);
+    const slot_t *s = slot_find(sh, (unsigned char) letter, value, (uint32_t) vlen, h);
     if (s) { if (postings) *postings = s->n; if (bytes) *bytes = rep_bytes(s); }
     pthread_rwlock_unlock(&sh->lock);
     return s != NULL;
@@ -908,6 +967,7 @@ void memidx_stats(memidx_stats_t *o) {
             if (!s->n) continue;
             o->keys++;
             o->postings += s->n;
+            o->table_bytes += s->vlen;
             if (s->rep == REP_ONE) o->inline_postings++;
             else if (s->rep == REP_SMALL) { o->frozen_postings += s->n; o->frozen_bytes += rep_bytes(s); }
             else {
@@ -964,13 +1024,11 @@ void memidx_maintain(size_t budget) {
         size_t steps = 0;
         while (sweep_slot < sh->cap && budget && steps < 4096) {
             if (sh->tab[sweep_slot].n) {
-                uint64_t k0 = sh->tab[sweep_slot].key;
-                uint8_t l0 = sh->tab[sweep_slot].letter;
+                uint64_t g0 = sh->gen;
                 size_t cost = sweep_one(sh, sweep_slot);
                 budget = cost >= budget ? 0 : budget - cost;
-                const slot_t *now = &sh->tab[sweep_slot];
                 /* removed and another slot shifted in: examine that one next */
-                if (!(now->n && (now->key != k0 || now->letter != l0))) sweep_slot++;
+                if (!(sh->gen != g0 && sh->tab[sweep_slot].n)) sweep_slot++;
             } else {
                 sweep_slot++;
             }
@@ -1079,7 +1137,7 @@ void memidx_close(void) {
     memidx_snapshot_stop();
     for (size_t i = 0; i < MEMIDX_SHARDS; i++) {
         shard_t *sh = &shards[i];
-        for (size_t k = 0; k < sh->cap; k++) if (sh->tab[k].n) heap_free(&sh->tab[k]);
+        for (size_t k = 0; k < sh->cap; k++) if (sh->tab[k].n) { heap_free(&sh->tab[k]); free(sh->tab[k].val); }
         free(sh->tab);
         sh->tab = NULL; sh->cap = sh->n = 0;
         pthread_rwlock_destroy(&sh->lock);
@@ -1099,8 +1157,8 @@ void memidx_close(void) {
  *   nblk x { off u32, last_ca u32 }, dlen bytes of blocks
  * holding the key's live postings ascending (dead ones dropped). The
  * header checksum covers the header; payload_sum (FNV-1a 64) the records. */
-#define SNAP_MAGIC "NGMIDX\x00\x01"
-#define SNAP_VERSION 1
+#define SNAP_MAGIC "NGMIDX\x00\x02"
+#define SNAP_VERSION 2
 typedef struct {
     char magic[8];
     uint32_t version, hdr_size;
@@ -1110,8 +1168,8 @@ typedef struct {
     char letters[64];
     uint64_t hdr_sum;
 } snap_hdr_t;
-typedef struct { uint8_t letter, pad[3]; uint32_t n; uint64_t key; uint32_t nblk, dlen; } snap_rec_t;
-NG_STATIC_ASSERT(sizeof(snap_rec_t) == 24, snap_rec_is_24_bytes);
+typedef struct { uint8_t letter, pad[3]; uint32_t n; uint32_t vlen; uint32_t nblk; uint32_t dlen; } snap_rec_t;
+NG_STATIC_ASSERT(sizeof(snap_rec_t) == 20, snap_rec_is_20_bytes);
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *) p;
@@ -1142,11 +1200,12 @@ static size_t snap_slot(const slot_t *s, sbuf_t *out) {
     if (!live) return 0;
     snap_rec_t r;
     memset(&r, 0, sizeof(r));
-    r.letter = s->letter; r.n = (uint32_t) live; r.key = s->key;
+    r.letter = s->letter; r.n = (uint32_t) live; r.vlen = s->vlen;
     r.nblk = (uint32_t) ((live + MEMIDX_BLOCK - 1) / MEMIDX_BLOCK);
     uint8_t enc[BLK_MAX_BYTES];
     size_t rec_at = out->n;
     sb_put(out, &r, sizeof(r));
+    if (s->vlen) sb_put(out, s->val, s->vlen);
     size_t dir_at = out->n;
     blkdir_t zero = { 0, 0 };
     for (uint32_t i = 0; i < r.nblk; i++) sb_put(out, &zero, sizeof(zero));
@@ -1244,11 +1303,11 @@ ng_status_t memidx_snapshot_write(const char *path, uint64_t token) {
 }
 
 /* Install one record's postings as a slot (init thread, no concurrency). */
-static bool snap_install(const snap_rec_t *r, const blkdir_t *dir, const uint8_t *data) {
-    uint64_t h = mix(r->key, r->letter);
+static bool snap_install(const snap_rec_t *r, const char *val, const blkdir_t *dir, const uint8_t *data) {
+    uint64_t h = key_hash(r->letter, val, r->vlen);
     shard_t *sh = shard_of(h);
-    if (slot_find(sh, r->key, r->letter, h)) return false;  /* duplicate key: corrupt */
-    slot_t *s = slot_get(sh, r->key, r->letter, h);
+    if (slot_find(sh, r->letter, val, r->vlen, h)) return false;  /* duplicate key: corrupt */
+    slot_t *s = slot_get(sh, r->letter, val, r->vlen, h);
     if (!s) return false;
     bool ok;
     if (r->n <= SMALL_MAX) {
@@ -1282,16 +1341,18 @@ static bool snap_install(const snap_rec_t *r, const blkdir_t *dir, const uint8_t
         if (ok) { s->rep = REP_BODY; s->u.b = b; s->n = r->n; mem_acct(r->letter, 0, body_size(b)); posts_add(r->n); }
         else if (b) { free(b->data); free(b->dir); free(b); }
     }
-    if (!ok) { memset(s, 0, sizeof(*s)); return false; }
+    if (!ok) { free(s->val); memset(s, 0, sizeof(*s)); return false; }
     sh->n++;
+    mem_acct(r->letter, 0, r->vlen);
     ng_atomic_fetch_add_explicit(&n_keys, 1, NG_MO_RELAXED);
+    ng_atomic_fetch_add_explicit(&letter_keys[r->letter & 127], 1, NG_MO_RELAXED);
     return true;
 }
 
 static void reset_all(void) {
     for (size_t i = 0; i < MEMIDX_SHARDS; i++) {
         shard_t *sh = &shards[i];
-        for (size_t k = 0; k < sh->cap; k++) if (sh->tab[k].n) heap_free(&sh->tab[k]);
+        for (size_t k = 0; k < sh->cap; k++) if (sh->tab[k].n) { heap_free(&sh->tab[k]); free(sh->tab[k].val); }
         free(sh->tab);
         sh->tab = NULL; sh->cap = sh->n = 0; sh->gen++;
     }
@@ -1329,12 +1390,16 @@ ng_status_t memidx_snapshot_load(const char *path, uint64_t token, uint64_t *cov
         p += sizeof(r);
         size_t dirb;
         if (!r.n || r.nblk != (r.n + MEMIDX_BLOCK - 1) / MEMIDX_BLOCK || !ng_size_mul(r.nblk, sizeof(blkdir_t), &dirb) ||
-            (size_t) (end - p) < dirb || (size_t) (end - p) - dirb < r.dlen ||
-            !(r.letter == OVF_LETTER || memidx_letter((char) r.letter))) { st = NG_E_INVALID; break; }
+            (size_t) (end - p) < r.vlen || (size_t) (end - p) - r.vlen < dirb ||
+            (size_t) (end - p) - r.vlen - dirb < r.dlen ||
+            !(r.letter == OVF_LETTER || memidx_letter((char) r.letter)) ||
+            (r.letter == OVF_LETTER && r.vlen != 0)) { st = NG_E_INVALID; break; }
+        const char *val = r.vlen ? (const char *) p : NULL;
+        p += r.vlen;
         blkdir_t *dir = (blkdir_t *) ng_malloc_array(r.nblk, sizeof(blkdir_t));
         if (!dir) { st = NG_E_NOMEM; break; }
         memcpy(dir, p, dirb);                                /* aligned copy */
-        if (!snap_install(&r, dir, p + dirb)) st = NG_E_INVALID;
+        if (!snap_install(&r, val, dir, p + dirb)) st = NG_E_INVALID;
         free(dir);
         p += dirb + r.dlen;
         keys++; posts += r.n;

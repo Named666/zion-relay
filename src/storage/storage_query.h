@@ -73,9 +73,6 @@ void sq_set_seq_param(bool on);
  * set event_table to "<schema>.event" so SQLite probes only that shard. */
 void sq_set_sharded_view(bool on);
 void sq_set_event_table(const char *table);
-/* 8-byte index key of a tag value (64-hex prefix or seeded FNV-1a 64,
- * big-endian); collisions are possible, matches are rechecked. */
-void sq_tag_key8(const char *v, size_t len, unsigned char out[8]);
 
 /* Compile `filter` into q (q must be zeroed or sq_free'd). do_count selects
  * a COUNT (no ORDER BY / LIMIT); otherwise SQ_EVENT_COLUMNS,

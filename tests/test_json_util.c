@@ -404,6 +404,56 @@ static void test_nip91_and_filters(void) {
            sizeof(ok) / sizeof(ok[0]), sizeof(bad) / sizeof(bad[0]));
 }
 
+static void test_parse_event_slice_edge_cases(void) {
+    event_t ev;
+    const char *why = NULL;
+    size_t consumed = 0;
+    const char *id1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const char *pk1 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const char *sg1 = "3333333333333333333333333333333333333333333333333333333333333333"
+                      "4444444444444444444444444444444444444444444444444444444444444444";
+    char buf[1024];
+
+    /* Valid event with duplicate key (first wins), unknown field, escaped content, 2 tags */
+    snprintf(buf, sizeof(buf),
+             "{\"id\":\"%s\",\"id\":\"bad\",\"extra\":[1,true,null],"
+             "\"pubkey\":\"%s\",\"created_at\":1700000000,\"kind\":1,"
+             "\"tags\":[[\"p\",\"%s\"],[\"t\",\"hello\"]],\"content\":\"hi\\nworld\",\"sig\":\"%s\"}   ",
+             id1, pk1, pk1, sg1);
+    if (!json_parse_event_slice(buf, strlen(buf), &consumed, &ev, &why) ||
+        consumed != strlen(buf) - 3 ||
+        strcmp(ev.id, id1) != 0 || strcmp(ev.pubkey, pk1) != 0 || strcmp(ev.sig, sg1) != 0 ||
+        ev.created_at != 1700000000 || ev.kind != 1 ||
+        ev.content_len != 8 || strcmp(ev.content, "hi\nworld") != 0 ||
+        !ev.tag_count_set || ev.tag_count != 2 || json_event_tag_count(&ev) != 2) {
+        fprintf(stderr, "FAIL: test_parse_event_slice_edge_cases (valid)\n");
+        exit(1);
+    }
+    event_release(&ev);
+
+    /* Bad escape in content takes priority over bad kind (same order as before) */
+    snprintf(buf, sizeof(buf),
+             "{\"id\":\"%s\",\"pubkey\":\"%s\",\"sig\":\"%s\","
+             "\"content\":\"bad\\q\",\"created_at\":1,\"kind\":\"nope\",\"tags\":[]}",
+             id1, pk1, sg1);
+    if (json_parse_event_why(buf, &ev, &why) || !why || strcmp(why, "invalid: content must be a string") != 0) {
+        fprintf(stderr, "FAIL: test_parse_event_slice_edge_cases (content escape priority)\n");
+        exit(1);
+    }
+
+    /* Embedded NUL in tag element rejected */
+    snprintf(buf, sizeof(buf),
+             "{\"id\":\"%s\",\"pubkey\":\"%s\",\"sig\":\"%s\","
+             "\"content\":\"ok\",\"created_at\":1,\"kind\":1,\"tags\":[[\"t\",\"a\\u0000b\"]]}",
+             id1, pk1, sg1);
+    if (json_parse_event_why(buf, &ev, &why) || !why || strcmp(why, "invalid: tags must be an array of arrays of strings") != 0) {
+        fprintf(stderr, "FAIL: test_parse_event_slice_edge_cases (embedded NUL)\n");
+        exit(1);
+    }
+
+    printf("PASS: test_parse_event_slice_edge_cases\n");
+}
+
 int main(void) {
     printf("Running json_util security regression tests...\n");
     test_filter_many_ids();
@@ -419,6 +469,7 @@ int main(void) {
     test_builder_overflow_is_error();
     test_builder_scratch_reuse();
     test_escape_fast_path();
+    test_parse_event_slice_edge_cases();
     printf("json_util security regression tests complete.\n");
     return 0;
 }

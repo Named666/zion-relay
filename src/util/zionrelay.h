@@ -57,7 +57,8 @@ typedef struct {
      * tags_json; tag_keys_set false: the writer derives them itself. */
     void *tag_keys;
     size_t tag_keys_n;
-    bool tag_keys_set, tag_keys_overflow;
+    size_t tag_count;
+    bool tag_keys_set, tag_keys_overflow, tag_count_set;
 } event_t;
 
 /* ============================================================================

@@ -1,13 +1,11 @@
 /* memidx - the in-memory NIP-01 tag index (tag_index = memory).
  *
- * A derived, lossy-by-design index over the event table: for every stored
+ * A derived, exact-key in-memory index over the event table: for every stored
  * event, each of its first tag_index_max_per_event tags whose name is an
  * indexed letter and whose first value is a string contributes one posting
- * (created_at, seq, kind) to the key (letter, sq_tag_key8(value)). SQLite
- * stays the only source of truth: every candidate the index returns is
- * re-read by seq with the full filter, the tag JSON recheck included, so
- * key collisions, postings of deleted or rolled-back events and a stale
- * snapshot can cost lookups but never change a result.
+ * (created_at, seq, kind) to the exact key (letter, full value). SQLite stays
+ * the source of truth for rows; exact index matches skip rescanning the
+ * driving tag's JSON, while overflow-list candidates still recheck JSON.
  *
  * Layout per key: a frozen, delta-encoded run (blocks of MEMIDX_BLOCK
  * postings with a directory of (offset, last created_at)) plus a small
@@ -39,8 +37,10 @@
 #define MEMIDX_SHARDS 64
 #define MEMIDX_BLOCK 64
 
-/* One candidate event, newest first. */
-typedef struct { uint64_t seq; uint32_t ca; uint16_t kind; } memidx_cand_t;
+/* One candidate event, newest first. overflow is true only when the candidate
+ * came solely from the overflow list (tags_json must be rechecked); false when
+ * it matched an exact indexed tag value. */
+typedef struct { uint64_t seq; uint32_t ca; uint16_t kind; bool overflow; } memidx_cand_t;
 
 typedef struct {
     const char *letters;        /* indexed letters, validated A-Za-z */
@@ -65,20 +65,28 @@ void memidx_close(void);
  * Any thread. */
 bool memidx_letter(char c);
 
-/* One posting key of an event: its tag letter and the 8-byte value key. */
-typedef struct { uint64_t key; unsigned char letter; } memidx_key_t;
+/* One exact posting key of an event: tag letter, full value bytes, and hash. */
+typedef struct {
+    uint64_t hash;
+    const char *val;
+    uint32_t vlen;
+    unsigned char letter;
+} memidx_key_t;
 /* The keys memidx_add_event would add for tags_json (same selection), read
  * from the JSON only: any thread, so the workers take them off the writer.
- * *k is malloc'd (NULL when *n is 0); *overflow: more indexed tags than the
- * per-event cap. false when not open or out of memory. */
+ * *k is a single malloc'd block holding both the array and its value bytes
+ * (NULL when *n is 0; caller frees with free(*k)); *overflow: more indexed
+ * tags than the per-event cap. false when not open or out of memory. */
 bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size_t *n, bool *overflow);
 
 #define MEMIDX_OVF_LETTER 0x7fu
 
 typedef struct {
-    uint64_t key;
+    uint64_t hash;
+    const char *val;
     uint64_t seq;
     uint32_t created_at;
+    uint32_t vlen;
     uint16_t kind;
     unsigned char letter;
 } memidx_post_t;

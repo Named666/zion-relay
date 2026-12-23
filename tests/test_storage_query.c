@@ -52,20 +52,16 @@ static void test_tags_and_search_fts(void) {
     f.search = (char *) "Best \"nostr\" apps! include:spam 50%_off";
     sq_query_t q = {0};
     ng_status_t st = sq_build(&q, &f, false, 10);
-    /* tag table keys (sq_tag_key8), then the exact JSON recheck */
+    /* exact tag table values, no redundant JSON recheck */
     const char *want = "SELECT DISTINCT " SQ_EVENT_COLUMNS " FROM tag t JOIN event e ON e.seq = t.ev "
                        "JOIN event_fts ON event_fts.rowid = e.seq "
-                       "WHERE t.name = 116 AND t.value IN (?,?) AND "
-                       "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END) j "
-                       "WHERE json_extract(j.value, '$[0]') = ? AND json_extract(j.value, '$[1]') IN (?,?)) "
+                       "WHERE t.name = 116 AND t.value IN (?,?) "
                        "AND event_fts MATCH ? "
                        "ORDER BY event_fts.rank, e.created_at DESC, e.id ASC LIMIT ?";
     check("multi-value tag + NIP-50 search SQL", st == NG_OK && strcmp(q.sql, want) == 0, q.sql);
-    int ok = q.n == 7 && q.params[0].owned && strlen(q.params[0].text) == 16 && q.params[1].owned &&
-             strcmp(q.params[2].text, "t") == 0 && strcmp(q.params[3].text, "a%b") == 0 &&
-             strcmp(q.params[4].text, "c_d") == 0 &&
-             q.params[5].owned && strcmp(q.params[5].text, "\"Best\" \"nostr\" \"apps\" \"50\" \"off\"") == 0;
-    check("tag values exact, FTS5 query quoted terms, extension dropped", ok, q.n > 5 ? q.params[5].text : NULL);
+    int ok = q.n == 4 && strcmp(q.params[0].text, "a%b") == 0 && strcmp(q.params[1].text, "c_d") == 0 &&
+             q.params[2].owned && strcmp(q.params[2].text, "\"Best\" \"nostr\" \"apps\" \"50\" \"off\"") == 0;
+    check("tag values exact, FTS5 query quoted terms, extension dropped", ok, q.n > 2 ? q.params[2].text : NULL);
     sq_free(&q);
     f.search = (char *) "  include:spam !!! ";
     st = sq_build(&q, &f, false, 10);
@@ -90,19 +86,15 @@ static void test_tag_join(void) {
     sq_query_t q = {0};
     ng_status_t st = sq_build(&q, &f, false, 50);
     const char *want = "SELECT " SQ_EVENT_COLUMNS " FROM (SELECT e.seq AS s FROM tag t JOIN event e ON e.seq = t.ev "
-                       "WHERE t.name = 112 AND t.value = ? AND "
-                       "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END) j "
-                       "WHERE json_extract(j.value, '$[0]') = ? AND json_extract(j.value, '$[1]') = ?) "
+                       "WHERE t.name = 112 AND t.value = ? "
                        "AND t.kind IN (?,?) AND t.created_at >= 9 "
                        "AND EXISTS (SELECT 1 FROM tag x WHERE x.name = 116 AND x.value IN (?,?) "
-                       "AND x.created_at = e.created_at AND x.ev = e.seq) AND "
-                       "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END) j "
-                       "WHERE json_extract(j.value, '$[0]') = ? AND json_extract(j.value, '$[1]') IN (?,?)) "
+                       "AND x.created_at = e.created_at AND x.ev = e.seq) "
                        "ORDER BY t.created_at DESC, e.id ASC LIMIT ?) k CROSS JOIN event e ON e.seq = k.s";
     check("tag join SQL", st == NG_OK && strcmp(q.sql, want) == 0, q.sql);
-    check("tag join params", q.n == 11 && strcmp(q.params[0].text, "1111111111111111") == 0 &&
-          strcmp(q.params[1].text, "p") == 0 && q.params[2].text == H1 &&
-          q.params[3].num == 1 && q.params[4].num == 7 && strcmp(q.params[7].text, "t") == 0, NULL);
+    check("tag join params", q.n == 6 && q.params[0].text == H1 &&
+          q.params[1].num == 1 && q.params[2].num == 7 &&
+          strcmp(q.params[3].text, "nostr") == 0 && strcmp(q.params[4].text, "bitcoin") == 0, NULL);
     sq_free(&q);
     st = sq_build(&q, &f, true, 50);
     check("tag COUNT", st == NG_OK && strncmp(q.sql, "SELECT COUNT(*) FROM tag t JOIN", 31) == 0, q.sql);

@@ -159,27 +159,10 @@ static NG_THREAD_LOCAL const char *sq_event_table;
 void sq_set_event_table(const char *table) { sq_event_table = table; }
 
 
-/* The 8-byte key both tag indexes (the SQLite tag table and memidx) use
- * for a tag value: a 64-char lowercase hex value (ids, pubkeys) maps to
- * its first 8 bytes, anything else to a seeded FNV-1a 64 of its text,
- * big-endian. Lossy on purpose (strfry / eventstore do the same): every
- * indexed match is rechecked against the event's tags JSON. */
-void sq_tag_key8(const char *v, size_t len, unsigned char out[8]) {
-    if (len == 64 && hex_is(v, 64)) { hex_decode(v, 8, out); return; }
-    unsigned long long h = 0xcbf29ce484222325ull ^ 0x6e67746167ull;
-    for (size_t i = 0; i < len; i++) { h ^= (unsigned char) v[i]; h *= 0x100000001b3ull; }
-    for (int i = 0; i < 8; i++) out[i] = (unsigned char) (h >> (56 - 8 * i));
-}
-
-/* One tag-table key placeholder, bound as the 8-byte key (SQ_HEX). */
-static void sq_tag_value(sq_query_t *q, const char *value) {
-    unsigned char k[8];
-    sq_tag_key8(value, strlen(value), k);
-    char *hx = (char *) malloc(17);
-    if (hx) hex_encode(k, 8, hx);
+/* One tag-table value placeholder, bound as the exact full tag text. */
+static void sq_tag_value(sq_query_t *q, char *value) {
     sq_sql(q, "?");
-    sq_owned(q, hx);
-    if (q->status == NG_OK) q->params[q->n - 1].type = SQ_HEX;
+    sq_text(q, value);
 }
 
 /* "<alias>.name = <letter code> AND <alias>.value IN (<keys>)" for one tag
@@ -277,7 +260,6 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
 
     if (sq_seq_first) { NEXT(); sq_sql(q, "e.seq = ?"); sq_int(q, 0); }   /* rebound per candidate */
     if (tagged && !sq_overflow) { NEXT(); sq_tag_match(q, "t", &f->tags[drive]); }
-    if (tagged) { NEXT(); sq_tag_json(q, "e", &f->tags[drive]); }   /* key collisions: exact recheck */
     if (f->ids_count > 0) {
         NEXT();
         if (f->ids_count == 1) sq_sql(q, "e.id = ?");
@@ -315,8 +297,7 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
         if (!sq_tag_indexed(f->tags[t].elements[0])) { sq_tag_json(q, "e", &f->tags[t]); continue; }
         sq_sql(q, sq_overflow ? "(EXISTS (SELECT 1 FROM tag x WHERE " : "EXISTS (SELECT 1 FROM tag x WHERE ");
         sq_tag_match(q, "x", &f->tags[t]);
-        sq_sql(q, " AND x.created_at = e.created_at AND x.ev = e.seq) AND ");
-        sq_tag_json(q, "e", &f->tags[t]);                              /* exact recheck */
+        sq_sql(q, " AND x.created_at = e.created_at AND x.ev = e.seq)");
         if (sq_overflow) {
             sq_sql(q, " OR (e.seq IN (SELECT ev FROM tag_overflow) AND ");
             sq_tag_json(q, "e", &f->tags[t]);

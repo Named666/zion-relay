@@ -743,10 +743,31 @@ static bool append_filter_tag(filter_t *filter, const char *name,
     return true;
 }
 
+static inline size_t scan_ws(const char *s, size_t len, size_t i) {
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    return i;
+}
+
+/* Scan a JSON string starting at s[i] == '"'. Returns the offset right after
+ * the closing '"', or 0 on error. Sets *has_esc if any backslash was seen. */
+static size_t scan_json_str(const char *s, size_t len, size_t i, bool *has_esc) {
+    bool esc = false;
+    if (i >= len || s[i] != '"') return 0;
+    for (i++; i < len; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '"') { if (has_esc) *has_esc = esc; return i + 1; }
+        if (c == '\\') { esc = true; if (++i >= len) return 0; continue; }
+        if (c < 0x20) return 0;
+    }
+    return 0;
+}
+
 /* One tag element: a JSON string that decodes without errors and without
- * an embedded NUL (elements are C strings everywhere downstream). */
-static bool tag_element_ok(jstr_t el) {
+ * an embedded NUL (elements are C strings everywhere downstream). Plain
+ * strings (no backslash) were already verified control-free by scan_json_str. */
+static bool tag_element_ok(jstr_t el, bool has_esc) {
     if (el.len < 2 || el.buf[0] != '"') return false;
+    if (!has_esc) return true;
     char stackbuf[512];
     char *buf = el.len <= sizeof(stackbuf) ? stackbuf : (char *) malloc(el.len);
     size_t n = 0;
@@ -755,28 +776,55 @@ static bool tag_element_ok(jstr_t el) {
     return ok;
 }
 
-/* tags: an array of arrays of strings, each tag at most MAX_TAG_ELEMENTS
- * elements (matches the canonical serializer in crypto.c). The tag count
- * is a relay limit checked with a reason in nip01_precheck_event. */
-static bool validate_event_tags(jstr_t tags) {
-    jstr_t key, tag;
-    size_t tag_offset = 0;
-    if (!tags.buf || tags.len < 2 || tags.buf[0] != '[') return false;
-    while ((tag_offset = jl_next(tags, tag_offset, &key, &tag)) != 0) {
-        jstr_t element_key, element;
-        size_t element_offset = 0;
-        size_t element_count = 0;
-        if (key.buf != NULL || tag.len < 2 || tag.buf[0] != '[') return false;
-        while ((element_offset = jl_next(tag, element_offset, &element_key, &element)) != 0) {
-            if (element_key.buf != NULL || ++element_count > MAX_TAG_ELEMENTS) return false;
-            if (!tag_element_ok(element)) return false;
-        }
+/* Single-pass validation and counting of a tags array starting at s[0] == '['.
+ * On success writes *end_out (offset right after the closing ']') and
+ * *count_out (number of tags). Mirrors validate_event_tags: array of arrays
+ * of valid NUL-free strings, each tag at most MAX_TAG_ELEMENTS elements. */
+static bool parse_and_validate_tags(const char *s, size_t len, size_t *end_out, size_t *count_out) {
+    if (!s || len < 2 || s[0] != '[') return false;
+    size_t i = scan_ws(s, len, 1);
+    size_t tag_count = 0;
+    if (i < len && s[i] == ']') {
+        *end_out = i + 1;
+        *count_out = 0;
+        return true;
     }
-    return true;
+    for (;;) {
+        if (i >= len || s[i] != '[') return false;
+        tag_count++;
+        i = scan_ws(s, len, i + 1);
+        if (i < len && s[i] == ']') {
+            i++;
+        } else {
+            size_t el_count = 0;
+            for (;;) {
+                if (i >= len || s[i] != '"') return false;
+                bool has_esc = false;
+                size_t next = scan_json_str(s, len, i, &has_esc);
+                if (!next || ++el_count > MAX_TAG_ELEMENTS) return false;
+                if (!tag_element_ok(jl_str_n(s + i, next - i), has_esc)) return false;
+                i = scan_ws(s, len, next);
+                if (i >= len) return false;
+                if (s[i] == ']') { i++; break; }
+                if (s[i] != ',') return false;
+                i = scan_ws(s, len, i + 1);
+            }
+        }
+        i = scan_ws(s, len, i);
+        if (i >= len) return false;
+        if (s[i] == ']') {
+            *end_out = i + 1;
+            *count_out = tag_count;
+            return true;
+        }
+        if (s[i] != ',') return false;
+        i = scan_ws(s, len, i + 1);
+    }
 }
 
 size_t json_event_tag_count(const event_t *event) {
     if (!event || !event->tags_json) return 0;
+    if (event->tag_count_set) return event->tag_count;
     jstr_t tags = jl_str_n(event->tags_json, event->tags_json_len), key, tag;
     size_t offset = 0, n = 0;
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) n++;
@@ -964,56 +1012,219 @@ bool json_event_id_hint(const char *json_str, char out[MAX_ID_SIZE + 1]) {
     return ok;
 }
 
-bool json_parse_event_why(const char *json_str, event_t *event, const char **why) {
+static bool decode_hex_token(jstr_t tok, bool has_esc, size_t want_len, char *out) {
+    if (!tok.buf || tok.len < 2 || tok.buf[0] != '"') return false;
+    if (!has_esc) {
+        if (tok.len != want_len + 2 || !is_lower_hex(tok.buf + 1, want_len)) return false;
+        memcpy(out, tok.buf + 1, want_len);
+        out[want_len] = '\0';
+        return true;
+    }
+    /* Rare: escaped characters inside id/pubkey/sig. */
+    char stackbuf[512];
+    char *buf = tok.len <= sizeof(stackbuf) ? stackbuf : (char *) malloc(tok.len);
+    if (!buf) return false;
+    size_t n = 0;
+    bool ok = jl_unescape(tok, buf, &n) && n == want_len && is_lower_hex(buf, want_len);
+    if (ok) { memcpy(out, buf, want_len); out[want_len] = '\0'; }
+    if (buf != stackbuf) free(buf);
+    return ok;
+}
+
+static bool parse_num_token_int64(jstr_t tok, int64_t *out) {
+    if (!tok.buf || tok.len == 0) return false;
+    const char *s = tok.buf;
+    size_t n = tok.len, i = 0;
+    bool neg = false;
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] < '0' || s[0] > '9') return false;
+    /* Fast path: plain decimal integer with <= 18 digits (no '.', 'e', 'E'). */
+    if (i < n && n - i <= 18) {
+        bool plain = true;
+        int64_t v = 0;
+        for (size_t k = i; k < n; k++) {
+            char c = s[k];
+            if (c < '0' || c > '9') { plain = false; break; }
+            v = v * 10 + (c - '0');
+        }
+        if (plain) {
+            *out = neg ? -v : v;
+            return true;
+        }
+    }
+    /* Fallback: match jl_get_num's strtod semantics exactly (e.g. 1e2). */
+    char tmp[64];
+    if (n >= sizeof(tmp)) return false;
+    memcpy(tmp, s, n);
+    tmp[n] = '\0';
+    char *end = NULL;
+    double d = strtod(tmp, &end);
+    if (!end || *end != '\0' || !(d >= -9223372036854775808.0 && d < 9223372036854775808.0) || d != (double) (time_t) d) return false;
+    *out = (int64_t) (time_t) d;
+    return true;
+}
+
+bool json_parse_event_slice(const char *s, size_t len, size_t *consumed, event_t *event, const char **why) {
     const char *dummy;
     if (!why) why = &dummy;
-    jstr_t json;
-    jstr_t tags;
-    char *id, *pubkey, *content, *sig;
-    double created_at, kind;
-    if (!json_str || !event) return false;
-    memset(event, 0, sizeof(*event));
-    json = jl_str(json_str);
-    id = jl_get_str(json, "$.id");
-    pubkey = jl_get_str(json, "$.pubkey");
-    content = jl_get_str(json, "$.content");
-    sig = jl_get_str(json, "$.sig");
-    tags = jl_get_tok(json, "$.tags");
     *why = NULL;
-    if (!id || strlen(id) != MAX_ID_SIZE || !is_lower_hex(id, MAX_ID_SIZE))
+    if (!s || !event) return false;
+    memset(event, 0, sizeof(*event));
+
+    size_t i = scan_ws(s, len, 0);
+    if (i >= len || s[i] != '{') {
         *why = "invalid: id must be 64-character lowercase hex";
-    else if (!pubkey || strlen(pubkey) != MAX_PUBKEY_SIZE || !is_lower_hex(pubkey, MAX_PUBKEY_SIZE))
-        *why = "invalid: pubkey must be 64-character lowercase hex";
-    else if (!sig || strlen(sig) != MAX_SIG_SIZE || !is_lower_hex(sig, MAX_SIG_SIZE))
-        *why = "invalid: sig must be 128-character lowercase hex";
-    else if (!content)
-        *why = "invalid: content must be a string";
-    else if (!jl_get_num(json, "$.created_at", &created_at) || created_at != (double)(time_t)created_at)
-        *why = "invalid: created_at must be an integer";
-    else if (!jl_get_num(json, "$.kind", &kind) || kind != (int) kind || kind < 0 || kind > 65535)
-        *why = "invalid: kind must be an integer 0-65535";
-    else if (!tags.buf || !validate_event_tags(tags))
-        *why = "invalid: tags must be an array of arrays of strings";
-    if (*why || !content || !tags.buf) {   /* (the last two imply *why; explicit for analyzers) */
-        free(id); free(pubkey); free(content); free(sig);
         return false;
     }
-    strcpy(event->id, id);
-    strcpy(event->pubkey, pubkey);
-    strcpy(event->sig, sig);
+    i = scan_ws(s, len, i + 1);
+
+    enum {
+        F_ID = 1 << 0, F_PUBKEY = 1 << 1, F_SIG = 1 << 2,
+        F_CONTENT = 1 << 3, F_CREATED = 1 << 4, F_KIND = 1 << 5, F_TAGS = 1 << 6
+    };
+    unsigned seen = 0, valid = 0;
+    jstr_t content_tok = { NULL, 0 };
+    bool content_esc = false;
+    jstr_t tags_tok = { NULL, 0 };
+    size_t tag_count = 0;
+    int64_t created_at = 0, kind = 0;
+    bool syntax_ok = false;
+
+    if (i < len && s[i] == '}') {
+        i++;
+        syntax_ok = true;
+    } else {
+        for (;;) {
+            if (i >= len || s[i] != '"') break;
+            size_t knext = scan_json_str(s, len, i, NULL);
+            if (!knext) break;
+            const char *kbuf = s + i + 1;
+            size_t klen = knext - i - 2;
+            i = scan_ws(s, len, knext);
+            if (i >= len || s[i] != ':') break;
+            i = scan_ws(s, len, i + 1);
+            if (i >= len) break;
+
+            /* Identify known Nostr fields (first occurrence wins, matching jl_get). */
+            unsigned field = 0;
+            if (klen == 2 && memcmp(kbuf, "id", 2) == 0) field = F_ID;
+            else if (klen == 6 && memcmp(kbuf, "pubkey", 6) == 0) field = F_PUBKEY;
+            else if (klen == 3 && memcmp(kbuf, "sig", 3) == 0) field = F_SIG;
+            else if (klen == 7 && memcmp(kbuf, "content", 7) == 0) field = F_CONTENT;
+            else if (klen == 10 && memcmp(kbuf, "created_at", 10) == 0) field = F_CREATED;
+            else if (klen == 4 && memcmp(kbuf, "kind", 4) == 0) field = F_KIND;
+            else if (klen == 4 && memcmp(kbuf, "tags", 4) == 0) field = F_TAGS;
+
+            if (field == F_TAGS && !(seen & F_TAGS) && s[i] == '[') {
+                seen |= F_TAGS;
+                size_t tlen = 0, tcnt = 0;
+                if (parse_and_validate_tags(s + i, len - i, &tlen, &tcnt)) {
+                    tags_tok = jl_str_n(s + i, tlen);
+                    tag_count = tcnt;
+                    valid |= F_TAGS;
+                    i += tlen;
+                } else {
+                    size_t vl = jl_value_len(s + i, len - i);
+                    if (!vl) break;
+                    i += vl;
+                }
+            } else if ((field == F_ID || field == F_PUBKEY || field == F_SIG || field == F_CONTENT) &&
+                       !(seen & field) && s[i] == '"') {
+                seen |= field;
+                bool has_esc = false;
+                size_t vnext = scan_json_str(s, len, i, &has_esc);
+                if (!vnext) break;
+                jstr_t vtok = jl_str_n(s + i, vnext - i);
+                if (field == F_ID) {
+                    if (decode_hex_token(vtok, has_esc, MAX_ID_SIZE, event->id)) valid |= F_ID;
+                } else if (field == F_PUBKEY) {
+                    if (decode_hex_token(vtok, has_esc, MAX_PUBKEY_SIZE, event->pubkey)) valid |= F_PUBKEY;
+                } else if (field == F_SIG) {
+                    if (decode_hex_token(vtok, has_esc, MAX_SIG_SIZE, event->sig)) valid |= F_SIG;
+                } else {
+                    content_tok = vtok;
+                    content_esc = has_esc;
+                    valid |= F_CONTENT;
+                }
+                i = vnext;
+            } else if ((field == F_CREATED || field == F_KIND) && !(seen & field)) {
+                seen |= field;
+                size_t vl = jl_value_len(s + i, len - i);
+                if (!vl) break;
+                jstr_t vtok = jl_str_n(s + i, vl);
+                if (field == F_CREATED) {
+                    if (parse_num_token_int64(vtok, &created_at)) valid |= F_CREATED;
+                } else {
+                    if (parse_num_token_int64(vtok, &kind) && kind >= 0 && kind <= 65535) valid |= F_KIND;
+                }
+                i += vl;
+            } else {
+                if (field) seen |= field;
+                size_t vl = jl_value_len(s + i, len - i);
+                if (!vl) break;
+                i += vl;
+            }
+
+            i = scan_ws(s, len, i);
+            if (i >= len) break;
+            if (s[i] == '}') { i++; syntax_ok = true; break; }
+            if (s[i] != ',') break;
+            i = scan_ws(s, len, i + 1);
+        }
+    }
+
+    if (consumed && !syntax_ok) return false;
+
+    char *escaped_content = NULL;
+    if (!(valid & F_ID))
+        *why = "invalid: id must be 64-character lowercase hex";
+    else if (!(valid & F_PUBKEY))
+        *why = "invalid: pubkey must be 64-character lowercase hex";
+    else if (!(valid & F_SIG))
+        *why = "invalid: sig must be 128-character lowercase hex";
+    else if (!(valid & F_CONTENT))
+        *why = "invalid: content must be a string";
+    else if (content_esc && !(escaped_content = jl_unquote(content_tok)))
+        *why = "invalid: content must be a string";
+    else if (!(valid & F_CREATED))
+        *why = "invalid: created_at must be an integer";
+    else if (!(valid & F_KIND))
+        *why = "invalid: kind must be an integer 0-65535";
+    else if (!(valid & F_TAGS))
+        *why = "invalid: tags must be an array of arrays of strings";
+    if (*why) { free(escaped_content); return false; }
+
+    /* Unescape content (zero-escape fast path avoids jl_unquote + strlen). */
+    if (!content_esc) {
+        size_t clen = content_tok.len - 2;
+        event->content = (char *) ng_malloc_add(clen, 1);
+        if (!event->content) { *why = "error: out of memory"; return false; }
+        if (clen) memcpy(event->content, content_tok.buf + 1, clen);
+        event->content[clen] = '\0';
+        event->content_len = clen;
+    } else {
+        event->content = escaped_content;
+        event->content_len = strlen(event->content);
+    }
+
     event->created_at = (time_t) created_at;
     event->kind = (int) kind;
-    event->content = content;
-    event->content_len = strlen(content);
-    event->tags_json = copy_json_value(tags.buf, tags.buf + tags.len);
-    event->tags_json_len = tags.len;
-    free(id); free(pubkey); free(sig);
+    event->tags_json = copy_json_value(tags_tok.buf, tags_tok.buf + tags_tok.len);
+    event->tags_json_len = tags_tok.len;
+    event->tag_count = tag_count;
+    event->tag_count_set = true;
     if (!event->tags_json) {
         event_release(event);
         *why = "error: out of memory";
         return false;
     }
+    if (consumed) *consumed = i;
     return true;
+}
+
+bool json_parse_event_why(const char *json_str, event_t *event, const char **why) {
+    if (!json_str || !event) return false;
+    return json_parse_event_slice(json_str, strlen(json_str), NULL, event, why);
 }
 
 size_t json_serialized_event_size(const event_t *event) {

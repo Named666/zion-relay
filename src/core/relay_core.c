@@ -1252,15 +1252,9 @@ void relay_core_send_ok(relay_conn_t *conn, const event_t *event, const nip01_pr
     relay_core_send_ok_id(conn, event->id, result);
 }
 
-static void handle_event(relay_conn_t *connection, json_value_t *values, size_t count) {
-    event_t event;
+static void handle_parsed_event(relay_conn_t *connection, event_t *evp) {
+    event_t event = *evp;
     char reject_reason[256] = {0};
-
-    const char *bad = NULL;
-    if (count != 2 || values[1].type != JSON_TYPE_OBJECT || !json_parse_event_why(values[1].value.string_val, &event, &bad)) {
-        nip_plugin_reject_event(connection, count == 2 && values[1].type == JSON_TYPE_OBJECT ? values[1].value.string_val : NULL, bad);
-        return;
-    }
     log_message(connection, "event kind=%d id=%.*s pubkey=%.*s created_at=%lld",
                 event.kind, (int) sizeof(event.id), event.id,
                 (int) sizeof(event.pubkey), event.pubkey, (long long) event.created_at);
@@ -1389,11 +1383,52 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     event_release(&event);
 }
 
+static void handle_event(relay_conn_t *connection, json_value_t *values, size_t count) {
+    event_t event;
+    const char *bad = NULL;
+    if (count != 2 || values[1].type != JSON_TYPE_OBJECT || !json_parse_event_why(values[1].value.string_val, &event, &bad)) {
+        nip_plugin_reject_event(connection, count == 2 && values[1].type == JSON_TYPE_OBJECT ? values[1].value.string_val : NULL, bad);
+        return;
+    }
+    handle_parsed_event(connection, &event);
+}
+
+static inline size_t msg_skip_ws(const char *s, size_t len, size_t i) {
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    return i;
+}
+
+/* Fast path for ["EVENT", {...}]: parse the event object once, in place, with
+ * no copy of the object. Any non-EVENT message or malformed array/object falls
+ * back to json_array_parse so error grammar and replies stay byte-identical. */
+static bool try_handle_event_inplace(relay_conn_t *connection, const char *payload, size_t len) {
+    size_t i = msg_skip_ws(payload, len, 0);
+    if (i >= len || payload[i] != '[') return false;
+    i = msg_skip_ws(payload, len, i + 1);
+    if (len - i < 7 || memcmp(payload + i, "\"EVENT\"", 7) != 0) return false;
+    i = msg_skip_ws(payload, len, i + 7);
+    if (i >= len || payload[i] != ',') return false;
+    i = msg_skip_ws(payload, len, i + 1);
+    if (i >= len || payload[i] != '{') return false;
+    event_t event;
+    size_t obj_len = 0;
+    const char *bad = NULL;
+    if (!json_parse_event_slice(payload + i, len - i, &obj_len, &event, &bad)) return false;
+    size_t after = msg_skip_ws(payload, len, i + obj_len);
+    if (after >= len || payload[after] != ']') {
+        event_release(&event);
+        return false;
+    }
+    handle_parsed_event(connection, &event);
+    return true;
+}
+
 void relay_core_on_message(relay_conn_t *connection, char *payload, size_t len) {
     json_value_t values[MAX_JSON_ARRAY_ELEMENTS] = {{0}};
     size_t count; const char *method;
     if (len > ng_lim()->max_message_length) { nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: message too large"); return; }
     log_message(connection, "recv: %s", payload);
+    if (try_handle_event_inplace(connection, payload, len)) return;
     count = json_array_parse(payload, values, MAX_JSON_ARRAY_ELEMENTS);
     method = json_array_get_string(values, count, 0);
 

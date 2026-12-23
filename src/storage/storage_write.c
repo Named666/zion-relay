@@ -231,10 +231,8 @@ void ngdb_write_scratch_free(void) {
 
 static void bind_tag_row(sqlite3_stmt *st, int base, const tag_row_t *r, const event_t *ev,
                          sqlite3_int64 seq) {
-    unsigned char k8[8];
-    sq_tag_key8(tr_buf + r->off, r->len, k8);
     sqlite3_bind_int(st, base + 1, (int) (unsigned char) r->name);
-    sqlite3_bind_blob(st, base + 2, k8, 8, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, base + 2, tr_buf + r->off, (int) r->len, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, base + 3, (sqlite3_int64) ev->created_at);
     sqlite3_bind_int64(st, base + 4, seq);
     sqlite3_bind_int(st, base + 5, ev->kind);
@@ -833,17 +831,26 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
     sqlite3_stmt *sel = NULL, *del = NULL;
     bool ok;
     if (st == NG_OK) {
-        ok = prepare(kind > 0 ? "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND x.kind = ?4 AND " TAG_JSON_MATCH
-                              : "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND " TAG_JSON_MATCH, &sel) &&
+        sqlite3_stmt *sel_ovf = NULL;
+        ok = prepare(kind > 0 ? "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?1 AND x.kind = ?2"
+                              : "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?1", &sel) &&
+             prepare(kind > 0 ? "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND x.kind = ?4 AND " TAG_JSON_MATCH
+                              : "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND " TAG_JSON_MATCH, &sel_ovf) &&
              prepare("DELETE FROM event WHERE seq = ?", &del);
         for (size_t i = 0; ok && i < got; i++) {
-            sqlite3_bind_text(sel, 1, n, 1, SQLITE_STATIC);
-            sqlite3_bind_text(sel, 2, value, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(sel, 3, (sqlite3_int64) c[i].seq);
-            if (kind > 0) sqlite3_bind_int(sel, 4, kind);
-            int rc = sqlite3_step(sel);
+            sqlite3_stmt *q = c[i].overflow ? sel_ovf : sel;
+            if (c[i].overflow) {
+                sqlite3_bind_text(q, 1, n, 1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 2, value, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(q, 3, (sqlite3_int64) c[i].seq);
+                if (kind > 0) sqlite3_bind_int(q, 4, kind);
+            } else {
+                sqlite3_bind_int64(q, 1, (sqlite3_int64) c[i].seq);
+                if (kind > 0) sqlite3_bind_int(q, 2, kind);
+            }
+            int rc = sqlite3_step(q);
             if (rc == SQLITE_ROW) {
-                const char *id = (const char *) sqlite3_column_text(sel, 0);
+                const char *id = (const char *) sqlite3_column_text(q, 0);
                 if (forget && id) forget(id);
                 sqlite3_bind_int64(del, 1, (sqlite3_int64) c[i].seq);
                 storage_dsht_event_changes();
@@ -851,10 +858,11 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
                 total += (size_t) storage_dsht_event_changes();
                 sqlite3_reset(del);
             } else if (rc != SQLITE_DONE) ok = false;
-            sqlite3_reset(sel);
+            sqlite3_reset(q);
         }
         if (!ok) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         sqlite3_finalize(sel);
+        sqlite3_finalize(sel_ovf);
         sqlite3_finalize(del);
         free(c);
         ngdb_mem_settle();
@@ -888,7 +896,7 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
 /* ngdb_vanish - NIP-62: durable vanish record plus the deletes (see
  * storage.h). Runs inside the writer's batch transaction. */
 #define VANISH_AUTHOR "pubkey = unhex(?1) AND created_at <= ?2 AND kind != 62"
-#define VANISH_WRAPS "seq IN (SELECT t.ev FROM tag t JOIN event x ON x.seq = t.ev WHERE t.name = 112 AND t.value = ng_tagkey(?1) AND t.kind = 1059 AND EXISTS (SELECT 1 FROM json_each(x.tags) j WHERE json_extract(j.value, '$[0]') = 'p' AND json_extract(j.value, '$[1]') = ?1))"
+#define VANISH_WRAPS "seq IN (SELECT t.ev FROM tag t WHERE t.name = 112 AND t.value = ?1 AND t.kind = 1059)"
 
 bool ngdb_vanish(const char *pubkey, time_t until, void (*forget)(const char *hex_id),
                  size_t *deleted) {
@@ -955,7 +963,7 @@ bool ngdb_delete_by_id(const char *id, size_t *deleted) {
     return rc == SQLITE_DONE;
 }
 
-/* Tag rows hold sq_tag_key8 keys: the exact value is rechecked in JSON. */
+/* Tag rows hold exact full values: no JSON recheck needed. */
 bool ngdb_delete_by_tag(char name, const char *value, void (*forget)(const char *hex_id), size_t *deleted) {
     sqlite3_stmt *stmt;
     char n[2] = { name, '\0' };
@@ -967,7 +975,7 @@ bool ngdb_delete_by_tag(char name, const char *value, void (*forget)(const char 
         return ok;
     }
     if (forget) {
-        if (!prepare("SELECT lower(hex(x.id)) FROM tag t JOIN event x ON x.seq = t.ev WHERE t.name = unicode(?1) AND t.value = ng_tagkey(?2) AND EXISTS (SELECT 1 FROM json_each(x.tags) j WHERE json_extract(j.value, '$[0]') = ?1 AND json_extract(j.value, '$[1]') = ?2)", &stmt))
+        if (!prepare("SELECT lower(hex(x.id)) FROM tag t JOIN event x ON x.seq = t.ev WHERE t.name = unicode(?1) AND t.value = ?2", &stmt))
             return false;
         sqlite3_bind_text(stmt, 1, n, 1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
@@ -979,7 +987,7 @@ bool ngdb_delete_by_tag(char name, const char *value, void (*forget)(const char 
         sqlite3_finalize(stmt);
         if (rc != SQLITE_DONE) return false;
     }
-    if (!prepare("DELETE FROM event WHERE seq IN (SELECT t.ev FROM tag t JOIN event x ON x.seq = t.ev WHERE t.name = unicode(?1) AND t.value = ng_tagkey(?2) AND EXISTS (SELECT 1 FROM json_each(x.tags) j WHERE json_extract(j.value, '$[0]') = ?1 AND json_extract(j.value, '$[1]') = ?2))", &stmt))
+    if (!prepare("DELETE FROM event WHERE seq IN (SELECT t.ev FROM tag t WHERE t.name = unicode(?1) AND t.value = ?2)", &stmt))
         return false;
     sqlite3_bind_text(stmt, 1, n, 1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
