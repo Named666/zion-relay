@@ -12,7 +12,7 @@
  * - Event validation (SHA256 hashing and Schnorr signature verification)
  * - Proof of work validation (NIP-13)
  * 
- * Hashing: in-tree SHA-256 (Windows: CNG); signatures: libsecp256k1.
+ * Hashing: portable in-tree SHA-256 (Linux x86_64: optional runtime SHA-NI); signatures: libsecp256k1.
  *
  * Threading: crypto_init / crypto_deinit single-threaded. Everything else
  * is thread-safe (shared read-only secp256k1 context; per-thread caches
@@ -66,6 +66,10 @@ void crypto_deinit(void);
  * Note: digest must point to at least 32 bytes of writable memory
  */
 void sha256(const uint8_t *data, size_t len, uint8_t digest[32]);
+/* Portable C SHA-256 (always available; identical digest to sha256()). */
+void sha256_portable(const uint8_t *data, size_t len, uint8_t digest[32]);
+/* True when runtime CPUID enabled the Linux x86_64 SHA-NI fast path. */
+bool crypto_sha256_has_shani(void);
 
 /* ============================================================================
  * Hex Encoding and Decoding
@@ -183,6 +187,8 @@ typedef enum {
     CHECK_EVENT_ERROR        /* malformed fields or out of memory */
 } check_event_status_t;
 check_event_status_t check_event_status(const event_t *ev);
+/* Compute the NIP-01 canonical event id digest (SHA-256). */
+bool crypto_event_digest(const event_t *ev, uint8_t digest[32]);
 
 /* ============================================================================
  * Proof of Work (NIP-13)

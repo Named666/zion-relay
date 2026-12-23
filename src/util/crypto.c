@@ -14,7 +14,13 @@
 #include <secp256k1_schnorrsig.h>
 #include "schnorr_batch.h"
 #include "platform/ng_alloc.h"
+#include "platform/ng_atomic.h"
 #include "hex.h"
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#define NG_HAVE_SHANI_RUNTIME 1
+#endif
 
 #ifdef _WIN32
 #ifndef STATUS_SUCCESS
@@ -23,10 +29,10 @@
 #endif
 
 /* ============================================================================
- * Portable SHA-256 implementation (used on non-Windows platforms; Windows
- * uses CNG/BCrypt in sha256() below).
+ * Portable C SHA-256 implementation (always compiled; fallback everywhere).
+ * On Linux x86_64, an optional SHA-NI compression path is selected at runtime
+ * via CPUID when the CPU supports SHA-NI + SSE4.1.
  * ============================================================================ */
-#ifndef _WIN32
 
 #include <stdint.h>
 
@@ -35,6 +41,7 @@ typedef struct {
     uint64_t bitlen;
     uint8_t data[64];
     uint32_t datalen;
+    bool use_shani;
 } sha256_ctx;
 
 static const uint32_t sha256_k[64] = {
@@ -52,40 +59,193 @@ static uint32_t sha256_rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32 - n));
 }
 
-static void sha256_transform(sha256_ctx *ctx, const uint8_t data[64]) {
-    uint32_t m[64];
-    uint32_t a, b, c, d, e, f, g, h, t1, t2;
+static void sha256_transform_portable(uint32_t state[8], const uint8_t *data, size_t blocks) {
+    for (size_t blk = 0; blk < blocks; blk++, data += 64) {
+        uint32_t m[64];
+        uint32_t a, b, c, d, e, f, g, h, t1, t2;
 
-    for (uint32_t i = 0, j = 0; i < 16; i++, j += 4)
-        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j+1] << 16) |
-               ((uint32_t)data[j+2] << 8) | (uint32_t)data[j+3];
-    for (uint32_t i = 16; i < 64; i++) {
-        uint32_t s0 = sha256_rotr(m[i-15], 7) ^ sha256_rotr(m[i-15], 18) ^ (m[i-15] >> 3);
-        uint32_t s1 = sha256_rotr(m[i-2], 17) ^ sha256_rotr(m[i-2], 19) ^ (m[i-2] >> 10);
-        m[i] = m[i-16] + s0 + m[i-7] + s1;
+        for (uint32_t i = 0, j = 0; i < 16; i++, j += 4)
+            m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j+1] << 16) |
+                   ((uint32_t)data[j+2] << 8) | (uint32_t)data[j+3];
+        for (uint32_t i = 16; i < 64; i++) {
+            uint32_t s0 = sha256_rotr(m[i-15], 7) ^ sha256_rotr(m[i-15], 18) ^ (m[i-15] >> 3);
+            uint32_t s1 = sha256_rotr(m[i-2], 17) ^ sha256_rotr(m[i-2], 19) ^ (m[i-2] >> 10);
+            m[i] = m[i-16] + s0 + m[i-7] + s1;
+        }
+
+        a = state[0]; b = state[1]; c = state[2]; d = state[3];
+        e = state[4]; f = state[5]; g = state[6]; h = state[7];
+
+        for (uint32_t i = 0; i < 64; i++) {
+            uint32_t S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            t1 = h + S1 + ch + sha256_k[i] + m[i];
+            uint32_t S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
     }
-
-    a = ctx->state[0]; b = ctx->state[1]; c = ctx->state[2]; d = ctx->state[3];
-    e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
-
-    for (uint32_t i = 0; i < 64; i++) {
-        uint32_t S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        t1 = h + S1 + ch + sha256_k[i] + m[i];
-        uint32_t S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
 }
 
-static void sha256_init(sha256_ctx *ctx) {
+#ifdef NG_HAVE_SHANI_RUNTIME
+/* Runtime CPUID probe: 0 = unchecked, 1 = portable, 2 = SHA-NI + SSE4.1. */
+static ng_atomic_int sha256_shani_cap;
+
+static bool sha256_detect_shani(void) {
+    int st = ng_atomic_load(&sha256_shani_cap);
+    if (st) return st == 2;
+    bool has = false;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) >= 7 && __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        const unsigned int need_sse41_ssse3 = (1u << 9) | (1u << 19);
+        if ((ecx & need_sse41_ssse3) == need_sse41_ssse3) {
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+            has = (ebx & (1u << 29)) != 0;
+        }
+    }
+    ng_atomic_store(&sha256_shani_cap, has ? 2 : 1);
+    return has;
+}
+
+__attribute__((target("sha,sse4.1")))
+static void sha256_transform_shani(uint32_t state[8], const uint8_t *data, size_t blocks) {
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i state0 = _mm_set_epi32((int)state[0], (int)state[1], (int)state[4], (int)state[5]);
+    __m128i state1 = _mm_set_epi32((int)state[2], (int)state[3], (int)state[6], (int)state[7]);
+
+    for (size_t blk = 0; blk < blocks; blk++, data += 64) {
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+        __m128i msg, tmp;
+
+        /* Rounds 0-3 */
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 0)), shuf_mask);
+        msg = _mm_add_epi32(msg0, _mm_loadu_si128((const __m128i *)&sha256_k[0]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        /* Rounds 4-7 */
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 16)), shuf_mask);
+        msg = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&sha256_k[4]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        /* Rounds 8-11 */
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 32)), shuf_mask);
+        msg = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&sha256_k[8]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        /* Rounds 12-15 */
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 48)), shuf_mask);
+        msg = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&sha256_k[12]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg3, msg2, 4);
+        msg0 = _mm_add_epi32(msg0, tmp);
+        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        /* Rounds 16-51 (9 groups of 4 rounds) */
+        for (size_t k = 16; k < 52; k += 16) {
+            /* +0..3 */
+            msg = _mm_add_epi32(msg0, _mm_loadu_si128((const __m128i *)&sha256_k[k]));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp = _mm_alignr_epi8(msg0, msg3, 4);
+            msg1 = _mm_add_epi32(msg1, tmp);
+            msg1 = _mm_sha256msg2_epu32(msg1, msg0);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+            /* +4..7 */
+            msg = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&sha256_k[k + 4]));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp = _mm_alignr_epi8(msg1, msg0, 4);
+            msg2 = _mm_add_epi32(msg2, tmp);
+            msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+            /* +8..11 */
+            msg = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&sha256_k[k + 8]));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp = _mm_alignr_epi8(msg2, msg1, 4);
+            msg3 = _mm_add_epi32(msg3, tmp);
+            msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            if (k + 12 < 52) {
+                msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+                /* +12..15 */
+                msg = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&sha256_k[k + 12]));
+                state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+                tmp = _mm_alignr_epi8(msg3, msg2, 4);
+                msg0 = _mm_add_epi32(msg0, tmp);
+                msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+                msg = _mm_shuffle_epi32(msg, 0x0E);
+                state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+                msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+            }
+        }
+
+        /* Rounds 60-63 (msg3 is already computed by k=48 +8..11 above!) */
+        msg = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&sha256_k[60]));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    __m128i t0 = _mm_shuffle_epi32(state0, 0x1B); /* [A, B, E, F] */
+    __m128i t1 = _mm_shuffle_epi32(state1, 0x1B); /* [C, D, G, H] */
+    _mm_storeu_si128((__m128i *)&state[0], _mm_unpacklo_epi64(t0, t1));
+    _mm_storeu_si128((__m128i *)&state[4], _mm_unpackhi_epi64(t0, t1));
+}
+#endif /* NG_HAVE_SHANI_RUNTIME */
+
+bool crypto_sha256_has_shani(void) {
+#ifdef NG_HAVE_SHANI_RUNTIME
+    return sha256_detect_shani();
+#else
+    return false;
+#endif
+}
+
+static void sha256_transform(sha256_ctx *ctx, const uint8_t *data, size_t blocks) {
+#ifdef NG_HAVE_SHANI_RUNTIME
+    if (ctx->use_shani) {
+        sha256_transform_shani(ctx->state, data, blocks);
+        return;
+    }
+#endif
+    sha256_transform_portable(ctx->state, data, blocks);
+}
+
+static void sha256_init_mode(sha256_ctx *ctx, bool allow_shani) {
     ctx->datalen = 0;
     ctx->bitlen = 0;
+#ifdef NG_HAVE_SHANI_RUNTIME
+    ctx->use_shani = allow_shani && sha256_detect_shani();
+#else
+    (void)allow_shani;
+    ctx->use_shani = false;
+#endif
     ctx->state[0] = 0x6a09e667;
     ctx->state[1] = 0xbb67ae85;
     ctx->state[2] = 0x3c6ef372;
@@ -96,15 +256,36 @@ static void sha256_init(sha256_ctx *ctx) {
     ctx->state[7] = 0x5be0cd19;
 }
 
+static void sha256_init(sha256_ctx *ctx) {
+    sha256_init_mode(ctx, true);
+}
+
 static void sha256_update(sha256_ctx *ctx, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        ctx->data[ctx->datalen] = data[i];
-        ctx->datalen++;
-        if (ctx->datalen == 64) {
-            sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
+    if (!len) return;
+    if (ctx->datalen > 0) {
+        size_t fill = 64 - ctx->datalen;
+        if (len < fill) {
+            memcpy(ctx->data + ctx->datalen, data, len);
+            ctx->datalen += (uint32_t)len;
+            return;
         }
+        memcpy(ctx->data + ctx->datalen, data, fill);
+        sha256_transform(ctx, ctx->data, 1);
+        ctx->bitlen += 512;
+        ctx->datalen = 0;
+        data += fill;
+        len -= fill;
+    }
+    if (len >= 64) {
+        size_t blocks = len >> 6;
+        sha256_transform(ctx, data, blocks);
+        ctx->bitlen += (uint64_t)blocks * 512;
+        data += blocks << 6;
+        len &= 63;
+    }
+    if (len > 0) {
+        memcpy(ctx->data, data, len);
+        ctx->datalen = (uint32_t)len;
     }
 }
 
@@ -113,11 +294,11 @@ static void sha256_final(sha256_ctx *ctx, uint8_t hash[32]) {
 
     if (ctx->datalen < 56) {
         ctx->data[i++] = 0x80;
-        while (i < 56) ctx->data[i++] = 0x00;
+        memset(ctx->data + i, 0, 56 - i);
     } else {
         ctx->data[i++] = 0x80;
-        while (i < 64) ctx->data[i++] = 0x00;
-        sha256_transform(ctx, ctx->data);
+        memset(ctx->data + i, 0, 64 - i);
+        sha256_transform(ctx, ctx->data, 1);
         memset(ctx->data, 0, 56);
     }
 
@@ -130,21 +311,19 @@ static void sha256_final(sha256_ctx *ctx, uint8_t hash[32]) {
     ctx->data[58] = (uint8_t)(ctx->bitlen >> 40);
     ctx->data[57] = (uint8_t)(ctx->bitlen >> 48);
     ctx->data[56] = (uint8_t)(ctx->bitlen >> 56);
-    sha256_transform(ctx, ctx->data);
+    sha256_transform(ctx, ctx->data, 1);
 
     for (i = 0; i < 4; i++) {
-        hash[i]      = (ctx->state[0] >> (24 - i * 8)) & 0xff;
-        hash[i + 4]  = (ctx->state[1] >> (24 - i * 8)) & 0xff;
-        hash[i + 8]  = (ctx->state[2] >> (24 - i * 8)) & 0xff;
-        hash[i + 12] = (ctx->state[3] >> (24 - i * 8)) & 0xff;
-        hash[i + 16] = (ctx->state[4] >> (24 - i * 8)) & 0xff;
-        hash[i + 20] = (ctx->state[5] >> (24 - i * 8)) & 0xff;
-        hash[i + 24] = (ctx->state[6] >> (24 - i * 8)) & 0xff;
-        hash[i + 28] = (ctx->state[7] >> (24 - i * 8)) & 0xff;
+        hash[i]      = (uint8_t)((ctx->state[0] >> (24 - i * 8)) & 0xff);
+        hash[i + 4]  = (uint8_t)((ctx->state[1] >> (24 - i * 8)) & 0xff);
+        hash[i + 8]  = (uint8_t)((ctx->state[2] >> (24 - i * 8)) & 0xff);
+        hash[i + 12] = (uint8_t)((ctx->state[3] >> (24 - i * 8)) & 0xff);
+        hash[i + 16] = (uint8_t)((ctx->state[4] >> (24 - i * 8)) & 0xff);
+        hash[i + 20] = (uint8_t)((ctx->state[5] >> (24 - i * 8)) & 0xff);
+        hash[i + 24] = (uint8_t)((ctx->state[6] >> (24 - i * 8)) & 0xff);
+        hash[i + 28] = (uint8_t)((ctx->state[7] >> (24 - i * 8)) & 0xff);
     }
 }
-
-#endif /* !_WIN32 */
 
 /* ============================================================================
  * Cryptographic Context
@@ -430,46 +609,19 @@ bool hex_to_bytes(const char *hex, size_t hex_len, uint8_t *bytes,
  * caller must ensure valid inputs
  */
 void sha256(const uint8_t *data, size_t len, uint8_t digest[32]) {
-#ifndef _WIN32
     sha256_ctx ctx;
-    if (!data || !digest) return;
+    if ((!data && len) || !digest) return;
     sha256_init(&ctx);
     sha256_update(&ctx, data, len);
     sha256_final(&ctx, digest);
-#else
-    BCRYPT_ALG_HANDLE algorithm = NULL;
-    BCRYPT_HASH_HANDLE hash = NULL;
-    DWORD hash_object_size = 0;
-    DWORD result_size = 0;
-    PUCHAR hash_object = NULL;
+}
 
-    if (!data || !digest || len > ULONG_MAX) return;
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM,
-                                    NULL, 0) != STATUS_SUCCESS) {
-        return;
-    }
-    if (BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
-                          (PUCHAR)&hash_object_size, sizeof(hash_object_size),
-                          &result_size, 0) != STATUS_SUCCESS) {
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-        return;
-    }
-
-    hash_object = malloc(hash_object_size);
-    if (!hash_object || BCryptCreateHash(algorithm, &hash, hash_object,
-                                         hash_object_size, NULL, 0, 0) != STATUS_SUCCESS ||
-        BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) != STATUS_SUCCESS ||
-        BCryptFinishHash(hash, digest, 32, 0) != STATUS_SUCCESS) {
-        if (hash) BCryptDestroyHash(hash);
-        free(hash_object);
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-        return;
-    }
-
-    BCryptDestroyHash(hash);
-    free(hash_object);
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-#endif /* _WIN32 */
+void sha256_portable(const uint8_t *data, size_t len, uint8_t digest[32]) {
+    sha256_ctx ctx;
+    if ((!data && len) || !digest) return;
+    sha256_init_mode(&ctx, false);
+    sha256_update(&ctx, data, len);
+    sha256_final(&ctx, digest);
 }
 
 /* ============================================================================
@@ -633,94 +785,109 @@ static char *canonical_tags_json(const char *raw) {
  * 
  * Fails gracefully with detailed logging on any step failure.
  */
-/* NIP-01 event hash: sha256 of [0,pubkey,created_at,kind,tags,content]. */
+/* Stream a NUL-terminated UTF-8 string into SHA-256 with NIP-01 JSON string
+ * escaping (identical to json_escape_string: '/' stays literal, control bytes
+ * < 0x20 become \u00XX, standard two-char escapes for " \ \b \f \n \r \t). */
+static void sha256_update_json_escaped(sha256_ctx *ctx, const char *s) {
+    static const char hex[] = "0123456789abcdef";
+    const char *p = s;
+    const char *run = p;
+    for (; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        if (p > run) sha256_update(ctx, (const uint8_t *)run, (size_t)(p - run));
+        const char *esc = NULL;
+        switch (c) {
+            case '"':  esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b";  break;
+            case '\f': esc = "\\f";  break;
+            case '\n': esc = "\\n";  break;
+            case '\r': esc = "\\r";  break;
+            case '\t': esc = "\\t";  break;
+            default: {
+                uint8_t u[6] = { '\\', 'u', '0', '0', (uint8_t)hex[c >> 4], (uint8_t)hex[c & 0xf] };
+                sha256_update(ctx, u, 6);
+                run = p + 1;
+                continue;
+            }
+        }
+        sha256_update(ctx, (const uint8_t *)esc, 2);
+        run = p + 1;
+    }
+    if (p > run) sha256_update(ctx, (const uint8_t *)run, (size_t)(p - run));
+}
+
+/* NIP-01 event hash: sha256 of [0,pubkey,created_at,kind,tags,content].
+ * Streams directly into sha256_ctx with zero heap allocation on the common
+ * path (canonical tags). Non-canonical tags still go through
+ * canonical_tags_json() so \uXXXX escapes, surrogate pairs, and whitespace
+ * produce the exact NIP-01 canonical digest. */
 static bool event_digest(const event_t *ev, uint8_t digest[32]) {
-    
-    /* Build the event hash input: [0, pubkey, created_at, kind, tags, content]
-     * Content and pubkey must be JSON-escaped for proper serialization.
-     *
-     * Stack usage is kept minimal: the content escape buffer and the
-     * serialization buffer are heap-allocated because this function runs on
-     * every incoming event (possibly concurrently). Worst case for JSON
-     * escaping is 6 output bytes per input byte (\u00XX for control chars).
-     */
+    if (!ev || !digest) return false;
+
     char escaped_pubkey[MAX_PUBKEY_SIZE * 2 + 1];
-    
-    /* Escape pubkey for JSON (64 hex chars -> 129-byte stack buffer, safe) */
     if (!json_escape_string(ev->pubkey, escaped_pubkey, sizeof(escaped_pubkey))) {
         return false;
     }
-    
-    /* Escape content for JSON - heap allocated, sized for worst-case escaping */
-    const char *content = ev->content ? ev->content : "";
-    size_t content_len = strlen(content);
-    
-    size_t escaped_content_cap;
-    if (!ng_size_flex(1, content_len, 6, &escaped_content_cap)) return false;
-    char *escaped_content = (char *) malloc(escaped_content_cap);
-    if (!escaped_content) {
+
+    char hdr[MAX_PUBKEY_SIZE * 2 + 64];
+    int hdr_len = snprintf(hdr, sizeof(hdr), "[0,\"%s\",%lld,%d,",
+                           escaped_pubkey, (long long)ev->created_at, ev->kind);
+    if (hdr_len < 0 || (size_t)hdr_len >= sizeof(hdr)) {
         return false;
     }
-    if (!json_escape_string(content, escaped_content, escaped_content_cap)) {
-        free(escaped_content);
-        return false;
-    }
-    
-    /* Size the serialization buffer: fixed overhead + tags + escaped content */
+
     char *canon_tags = NULL;
     const char *tags_json = "[]";
+    size_t tags_len = 2;
     if (ev->tags_json) {
-        if (tags_json_is_canonical(ev->tags_json, strlen(ev->tags_json))) tags_json = ev->tags_json;
-        else if (!(canon_tags = canonical_tags_json(ev->tags_json))) { free(escaped_content); return false; }
-        else tags_json = canon_tags;
+        size_t raw_len = strlen(ev->tags_json);
+        if (tags_json_is_canonical(ev->tags_json, raw_len)) {
+            tags_json = ev->tags_json;
+            tags_len = raw_len;
+        } else {
+            canon_tags = canonical_tags_json(ev->tags_json);
+            if (!canon_tags) return false;
+            tags_json = canon_tags;
+            tags_len = strlen(canon_tags);
+        }
     }
-    size_t tags_len = strlen(tags_json);
-    size_t buffer_cap;
-    char *buffer = ng_size_add3(128 + 1, tags_len, strlen(escaped_content), &buffer_cap) ? (char *) malloc(buffer_cap) : NULL;
-    if (!buffer) {
-        free(escaped_content);
-        free(canon_tags);
-        return false;
-    }
-    
-    int written = snprintf(buffer, buffer_cap,
-                          "[0,\"%s\",%lld,%d,%s,\"%s\"]",
-                          escaped_pubkey, (long long)ev->created_at, ev->kind,
-                          tags_json,
-                          escaped_content);
-    free(escaped_content);
-    escaped_content = NULL;
+
+    sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const uint8_t *)hdr, (size_t)hdr_len);
+    sha256_update(&ctx, (const uint8_t *)tags_json, tags_len);
     free(canon_tags);
-    
-    if (written < 0 || (size_t)written >= buffer_cap) {
-        free(buffer);
-        return false;
-    }
-    
-    sha256((const uint8_t *)buffer, strlen(buffer), digest);
-    free(buffer);
+
+    static const uint8_t sep[2] = { ',', '"' };
+    sha256_update(&ctx, sep, 2);
+    sha256_update_json_escaped(&ctx, ev->content ? ev->content : "");
+    static const uint8_t tail[2] = { '"', ']' };
+    sha256_update(&ctx, tail, 2);
+    sha256_final(&ctx, digest);
     return true;
+}
+
+bool crypto_event_digest(const event_t *ev, uint8_t digest[32]) {
+    return event_digest(ev, digest);
 }
 
 check_event_status_t check_event_status(const event_t *ev) {
     if (!ev) return CHECK_EVENT_ERROR;
     uint8_t digest[32];
     if (!event_digest(ev, digest)) return CHECK_EVENT_ERROR;
-    
-    /* Convert digest to hex and compare with event ID */
-    char *id_hex = bytes_to_hex(digest, 32);
-    if (!id_hex) return CHECK_EVENT_ERROR;
-    
-    bool id_matches = (strcmp(id_hex, ev->id) == 0);
-    free(id_hex);
-    
-    if (!id_matches) return CHECK_EVENT_BAD_ID;
-    
+
+    /* Compare digest hex against event ID without heap allocation */
+    char id_hex[65];
+    hex_encode(digest, 32, id_hex);
+    if (strcmp(id_hex, ev->id) != 0) return CHECK_EVENT_BAD_ID;
+
     /* Verify signature */
     if (!signature_verify(ev->sig, ev->pubkey, digest)) {
         return CHECK_EVENT_BAD_SIG;
     }
-    
+
     return CHECK_EVENT_OK;
 }
 

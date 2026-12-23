@@ -5,7 +5,11 @@
 **ZION Relay** (`zionrelay`) is a single-process C99 Nostr relay with SQLite persistence. It uses its own
 in-tree multithreaded WebSocket server, ngws (`src/net/ngws`, pure C on vendored
 uSockets, epoll, TLS 1.2 on vendored BearSSL; nginx is optional), and bundled libsecp256k1 for
-Schnorr signature verification. The build targets Linux with GCC. See
+Schnorr signature verification. SHA-256 always includes the portable C
+implementation as the fallback; on Linux x86_64 an optional SHA-NI fast path is
+detected at runtime via CPUID (SHA-NI is not available on every Linux CPU or
+distro, is never required at compile time, and falls back to portable C
+automatically when absent). The build targets Linux with GCC. See
 [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Repository Structure
