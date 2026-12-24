@@ -752,7 +752,7 @@ bool server_run(int port) {
     n_io_loops = n_loops;
     ngb_workers_on_drained(on_worker_drained, opt.worker_queue_max / 2);
     n_shards = ngb_workers_start(n_workers, !(bv && strcmp(bv, "0") == 0));
-    n_query = n_shards > 0 ? ngb_workers_start_queries(env_int("NG_QUERY_THREADS", opt.query_threads < 0 ? 2 * n_shards : opt.query_threads)) : 0;
+    n_query = n_shards > 0 ? ngb_workers_start_queries(env_int("NG_QUERY_THREADS", opt.query_threads < 0 ? n_shards : opt.query_threads)) : 0;
     if (opt.stats_log_secs > 0) ngb_writer_set_periodic(stats_log, opt.stats_log_secs);
     bool ok = n_shards > 0 && ngb_writer_start(opt.writer_queue_max);
     if (!ok) fprintf(stderr, "server: could not start worker/writer threads\n");

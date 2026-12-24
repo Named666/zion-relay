@@ -75,7 +75,9 @@ nip01_process_result_t nip01_precheck_event(const event_t *event) {
     if (lim->max_content_length > 0 && event->content_len > lim->max_content_length &&
         utf8_chars(event->content, event->content_len) > lim->max_content_length)
         return rejectf("invalid: content is longer than %zu characters", lim->max_content_length);
-    if (json_serialized_event_size(event) > lim->max_event_size)
+    if ((event->content_len > lim->max_event_size / 6 || event->tags_json_len > lim->max_event_size ||
+         1600 + event->tags_json_len + 6 * event->content_len > lim->max_event_size) &&
+        json_serialized_event_size(event) > lim->max_event_size)
         return rejectf("invalid: event is larger than %zu bytes", lim->max_event_size);
     if (json_event_tag_count(event) > (size_t) lim->max_event_tags)
         return rejectf("invalid: more than %d tags", lim->max_event_tags);

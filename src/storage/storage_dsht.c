@@ -344,9 +344,9 @@ bool storage_dsht_refresh(void) {
     pthread_mutex_lock(&layout_mu);
     bool ok = detach_view(db);
     bool writable = sqlite3_db_readonly(db, "main") == 0;
-    int cache_kib = writable ? 262144 : (layout.n > 1 ? 65536 / layout.n : 65536);
-    if (cache_kib < 8192) cache_kib = 8192;
-    if (ok && !writable && layout.n > 1)
+    int cache_kib = writable ? 2048 : (layout.n > 1 ? 2048 / layout.n : 2048);
+    if (cache_kib < 512) cache_kib = 512;
+    if (ok && layout.n > 1)
         run_alloc(db, sqlite3_mprintf("PRAGMA main.cache_size=-%d", cache_kib));
     for (int i = 1; ok && i < layout.n; i++) {
         ok = attach(db, layout.shard[i].path, i);

@@ -364,8 +364,6 @@ typedef struct storage_context {
      * calls the write functions / begin_batch / commit_batch. */
     bool (*thread_open)(bool readonly);
     void (*thread_close)(void);
-    /* optional: page cache budget of this thread's connection (after thread_open) */
-    void (*thread_cache_kib)(int kib);
     bool (*begin_batch)(void);
     bool (*commit_batch)(void);
     bool (*rollback_batch)(void);   /* after a failed commit */

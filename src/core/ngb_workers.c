@@ -365,12 +365,6 @@ static void *query_thread(void *arg) {
 #endif
     storage_context_t *st = relay_core_storage();
     if (st->thread_open && !st->thread_open(true)) fprintf(stderr, "query thread: no reader db\n");
-    /* the workers' reader cache budget (64 MiB each), shared by the query
-     * threads (there are more of them; mmap and the OS cache hold the rest) */
-    else if (st->thread_cache_kib) {
-        int kib = (int) (65536LL * n_workers / (qpool.total > 0 ? qpool.total : 1));
-        st->thread_cache_kib(kib < 8192 ? 8192 : kib > 65536 ? 65536 : kib);
-    }
     for (;;) {
         pthread_mutex_lock(&qpool.mu);
         /* light threads: light heap only; heavy threads: heavy first, then light */

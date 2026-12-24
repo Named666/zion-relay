@@ -1070,7 +1070,7 @@ static bool storage_init_sqlite3(const char *dsn) {
     const char *pragmas_sql =
         "PRAGMA synchronous = FULL;"
         "PRAGMA busy_timeout = 5000;"
-        "PRAGMA cache_size = -262144;"
+        "PRAGMA cache_size = -4096;"
         "PRAGMA foreign_keys = true;"
         "PRAGMA temp_store = memory;";
 
@@ -1265,7 +1265,7 @@ static bool storage_thread_open_sqlite3(bool readonly) {
     if (!readonly) apply_max_pages(ngdb_conn);
     sqlite3_exec(ngdb_conn,
                  "PRAGMA busy_timeout = 5000;"
-                 "PRAGMA cache_size = -65536;"
+                 "PRAGMA cache_size = -2048;"
                  "PRAGMA temp_store = memory;"
                  "PRAGMA mmap_size = 268435456;"
                  "PRAGMA foreign_keys = true;", NULL, NULL, NULL);
@@ -1274,7 +1274,7 @@ static bool storage_thread_open_sqlite3(bool readonly) {
          * can opt into NORMAL (process-crash safe, not power-loss durable). */
         char sql[160];
         snprintf(sql, sizeof(sql),
-                 "PRAGMA synchronous = %s; PRAGMA cache_size = -262144;"
+                 "PRAGMA synchronous = %s; PRAGMA cache_size = -4096;"
                  "PRAGMA wal_autocheckpoint = %d;",
                  db_sync,
                  getenv("NG_WAL_CKPT") ? atoi(getenv("NG_WAL_CKPT")) : 0);
@@ -1370,11 +1370,6 @@ static bool storage_checkpoint_sqlite3(void) {
     if (log >= ckpt_restart_frames())
         sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_RESTART, &log, &done);
     return true;
-}
-static void storage_thread_cache_kib_sqlite3(int kib) {
-    char sql[64];
-    snprintf(sql, sizeof sql, "PRAGMA cache_size = -%d;", kib > 0 ? kib : 1);
-    if (ngdb_conn) sqlite3_exec(ngdb_conn, sql, NULL, NULL, NULL);
 }
 static bool storage_begin_sqlite3(void) {
     ngdb_fts_reset();
@@ -1501,7 +1496,6 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->put_seq = ngdb_put_seq;
     ctx->purge_expired = ngdb_purge_expired;
     ctx->thread_open = storage_thread_open_sqlite3;
-    ctx->thread_cache_kib = storage_thread_cache_kib_sqlite3;
     ctx->thread_close = storage_thread_close_sqlite3;
     ctx->begin_batch = storage_begin_sqlite3;
     ctx->commit_batch = storage_commit_sqlite3;
