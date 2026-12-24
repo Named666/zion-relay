@@ -121,6 +121,11 @@ typedef struct {
 
 static subscription_t *shard_subs[RELAY_MAX_SHARDS];
 static shard_index_t *shard_idx[RELAY_MAX_SHARDS];
+static ng_atomic_size live_subs;   /* total indexed subscriptions across all shards */
+
+bool relay_core_has_subs(void) {
+    return ng_atomic_load_explicit(&live_subs, NG_MO_SEQ_CST) > 0;
+}
 static storage_context_t *storage_ctx;
 static bool debug_logging;
 static relay_publish_fn publisher;
@@ -344,6 +349,7 @@ static bool index_add(int shard, subscription_t *s) {
     s->entries_count = e;
     ix->n_entries += e;
     ix->n_subs++;
+    ng_atomic_fetch_add_explicit(&live_subs, 1, NG_MO_SEQ_CST);
     return true;
 }
 
@@ -353,40 +359,85 @@ static void index_del(int shard, subscription_t *s) {
     shard_index_t *ix = shard_idx[shard];
     if (ix) ix->n_entries = ix->n_entries >= s->entries_count ? ix->n_entries - s->entries_count : 0;
     free(s->entries); s->entries = NULL; s->entries_count = 0;
-    if (ix && ix->n_subs) ix->n_subs--;
+    if (ix && ix->n_subs) {
+        ix->n_subs--;
+        ng_atomic_fetch_sub_explicit(&live_subs, 1, NG_MO_SEQ_CST);
+    }
 }
 
 /* ------------------------------------------------------- event tags ---- */
 bool relay_tags_parse(const event_t *ev, relay_tags_t *out) {
     memset(out, 0, sizeof(*out));
     if (!ev->tags_json || !ev->tags_json[0]) return true;
-    jstr_t tags = jl_str(ev->tags_json), k, tag;
-    size_t o = 0, cap = 0;
-    while ((o = jl_next(tags, o, &k, &tag)) != 0) cap++;
-    if (!cap) return true;
-    size_t store_len;   /* unescaped names/values never exceed the JSON, + 2 NULs per tag */
-    if (!ng_size_flex(strlen(ev->tags_json) + 1, cap, 2, &store_len)) return false;
-    out->p = (relay_tagpair_t *) ng_malloc_array(cap, sizeof(relay_tagpair_t));
-    out->store = (char *) malloc(store_len);
-    if (!out->p || !out->store) { free(out->p); free(out->store); out->p = NULL; out->store = NULL; return false; }
-    size_t so = 0; o = 0;
+    size_t tlen = ev->tags_json_len ? ev->tags_json_len : strlen(ev->tags_json);
+    jstr_t tags = jl_str_n(ev->tags_json, tlen), k, tag;
+    relay_tagpair_t stack_p[16];
+    relay_tagpair_t *p = stack_p;
+    size_t n_pairs = 0, cap = 16;
+    char *store = NULL;
+    size_t so = 0;
+    size_t o = 0;
     while ((o = jl_next(tags, o, &k, &tag)) != 0) {
         jstr_t kk, n, v; size_t to = 0;
         if ((to = jl_next(tag, 0, &kk, &n)) == 0) continue;
         if (jl_next(tag, to, &kk, &v) == 0) { v.buf = NULL; v.len = 0; }
-        if (!n.buf || n.buf[0] != '"') continue;
-        size_t nl;
-        if (!jl_unescape(n, out->store + so, &nl)) continue;
-        relay_tagpair_t *tp = &out->p[out->n];
-        tp->name = out->store + so; tp->nlen = nl; so += nl; out->store[so++] = '\0';
-        tp->val = NULL; tp->vlen = 0;
-        if (v.buf && v.buf[0] == '"') {
-            size_t vl;
-            if (jl_unescape(v, out->store + so, &vl)) { tp->val = out->store + so; tp->vlen = vl; so += vl; out->store[so++] = '\0'; }
+        if (!n.buf || n.len < 2 || n.buf[0] != '"') continue;
+        const char *name; size_t nl;
+        if (!memchr(n.buf + 1, '\\', n.len - 2)) {
+            name = n.buf + 1; nl = n.len - 2;
+        } else {
+            if (!store) {
+                store = (char *) malloc(tlen + 1);
+                if (!store) goto oom;
+            }
+            if (!jl_unescape(n, store + so, &nl)) continue;
+            name = store + so; so += nl;
         }
-        out->n++;
+        const char *val = NULL; size_t vl = 0;
+        if (v.buf && v.len >= 2 && v.buf[0] == '"') {
+            if (!memchr(v.buf + 1, '\\', v.len - 2)) {
+                val = v.buf + 1; vl = v.len - 2;
+            } else {
+                if (!store) {
+                    store = (char *) malloc(tlen + 1);
+                    if (!store) goto oom;
+                }
+                if (jl_unescape(v, store + so, &vl)) { val = store + so; so += vl; }
+            }
+        }
+        if (n_pairs == cap) {
+            size_t ncap = cap * 2;
+            relay_tagpair_t *np = p == stack_p
+                ? (relay_tagpair_t *) ng_malloc_array(ncap, sizeof(*np))
+                : (relay_tagpair_t *) ng_realloc_array(p, ncap, sizeof(*np));
+            if (!np) goto oom;
+            if (p == stack_p) memcpy(np, stack_p, n_pairs * sizeof(*np));
+            p = np; cap = ncap;
+        }
+        p[n_pairs].name = name; p[n_pairs].nlen = nl;
+        p[n_pairs].val = val;   p[n_pairs].vlen = vl;
+        n_pairs++;
     }
+    if (!n_pairs) {
+        if (p != stack_p) free(p);
+        free(store);
+        return true;
+    }
+    if (p == stack_p) {
+        out->p = (relay_tagpair_t *) ng_malloc_array(n_pairs, sizeof(*out->p));
+        if (!out->p) goto oom;
+        memcpy(out->p, stack_p, n_pairs * sizeof(*out->p));
+    } else {
+        out->p = p;
+    }
+    out->n = n_pairs;
+    out->store = store;
     return true;
+oom:
+    if (p != stack_p) free(p);
+    free(store);
+    memset(out, 0, sizeof(*out));
+    return false;
 }
 void relay_tags_free(relay_tags_t *t) { free(t->p); free(t->store); memset(t, 0, sizeof(*t)); }
 
@@ -560,17 +611,37 @@ static bool plugins_personalized(relay_conn_t *connection) {
     return false;
 }
 
-relay_bcast_t *relay_bcast_new(event_t *ev) {
+relay_bcast_t *relay_bcast_new_raw(event_t *ev) {
     relay_bcast_t *b = (relay_bcast_t *) calloc(1, sizeof(*b));
     if (!b) { event_release(ev); return NULL; }   /* ev is consumed either way */
     b->ev = *ev;                       /* ownership of tags/content moves */
+    return b;
+}
+
+bool relay_bcast_prepare(relay_bcast_t *b) {
+    if (!b) return false;
+    if (b->body) return true;
     json_builder_t *body = json_builder_scratch(JSON_SCRATCH_BCAST);
     json_serialize_event(&b->ev, body);
     const char *j = json_builder_finish(body);    /* "[{...}]", NULL on OOM / cap */
     size_t jl = j ? json_builder_length(body) : 0;
     b->body = jl >= 2 ? relay_body_new(j + 1, jl - 2) : NULL;
-    bool tags_ok = relay_tags_parse(&b->ev, &b->tags);
-    if (!b->body || !tags_ok) { relay_bcast_free(b); return NULL; }   /* never fan out partial tags */
+    bool tags_ok = b->body && relay_tags_parse(&b->ev, &b->tags);
+    if (!tags_ok) {
+        relay_body_release(b->body); b->body = NULL;
+        relay_tags_free(&b->tags);
+        return false;
+    }
+    return true;
+}
+
+relay_bcast_t *relay_bcast_new(event_t *ev) {
+    relay_bcast_t *b = relay_bcast_new_raw(ev);
+    if (!b) return NULL;
+    if (relay_core_has_subs() && !relay_bcast_prepare(b)) {
+        relay_bcast_free(b);
+        return NULL;
+    }
     return b;
 }
 
@@ -1328,7 +1399,7 @@ static void handle_parsed_event(relay_conn_t *connection, event_t *evp) {
          * read planner knows the author's signed write relays. */
         if (event.kind == 10002) fwd_local_too = true;
         else {
-        relay_bcast_t *b = relay_bcast_new(&event);   /* takes ownership */
+        relay_bcast_t *b = relay_bcast_new_raw(&event);   /* takes ownership */
         if (b) {
             relay_conn_retain(connection);
             if (acquire_forward && acquire_forward(connection, b)) return;
@@ -1349,7 +1420,7 @@ static void handle_parsed_event(relay_conn_t *connection, event_t *evp) {
         if ((event.tags_json && !copy.tags_json) || (event.content && !copy.content)) {
             free(copy.tags_json); free(copy.content);
         } else {
-            relay_bcast_t *fb = relay_bcast_new(&copy);   /* takes copy */
+            relay_bcast_t *fb = relay_bcast_new_raw(&copy);   /* takes copy */
             if (fb && !acquire_forward_also(fb)) relay_bcast_free(fb);
         }
     }
@@ -1373,11 +1444,15 @@ static void handle_parsed_event(relay_conn_t *connection, event_t *evp) {
     {
         relay_bcast_t *em[EMIT_MAX];
         size_t m = relay_core_take_emits(em, EMIT_MAX);
-        for (size_t i = 0; i < m; i++) { relay_core_broadcast_shard(0, em[i]); relay_conn_commit_bodies(); relay_bcast_free(em[i]); }
+        for (size_t i = 0; i < m; i++) {   /* emits are unprepared when no subscription existed at emit time */
+            if (relay_core_has_subs() && relay_bcast_prepare(em[i])) { relay_core_broadcast_shard(0, em[i]); relay_conn_commit_bodies(); }
+            relay_bcast_free(em[i]);
+        }
     }
-    if (result.accepted && result.should_broadcast && !result.duplicate) {
+    if (result.accepted && result.should_broadcast && !result.duplicate && relay_core_has_subs()) {
         relay_bcast_t *b = relay_bcast_new(&event);       /* takes ownership */
-        if (b) { b->seq = result.seq; relay_core_broadcast_shard(0, b); relay_conn_commit_bodies(); relay_bcast_free(b); }
+        if (b && relay_bcast_prepare(b)) { b->seq = result.seq; relay_core_broadcast_shard(0, b); relay_conn_commit_bodies(); }
+        relay_bcast_free(b);
         return;
     }
     event_release(&event);
@@ -1642,4 +1717,5 @@ void relay_core_shutdown(void) {
         if (shard_idx[i]) { free(shard_idx[i]->buckets); free(shard_idx[i]->pend); }
         free(shard_idx[i]); shard_idx[i] = NULL;
     }
+    ng_atomic_store_explicit(&live_subs, 0, NG_MO_SEQ_CST);
 }

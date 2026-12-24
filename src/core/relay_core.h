@@ -171,8 +171,14 @@ typedef struct relay_bcast {
     relay_tags_t tags;
     int64_t seq;      /* storage seq of the stored row; 0 = not stored / unknown (never suppressed) */
 } relay_bcast_t;
-/* Consumes ev's heap fields in every case; NULL on allocation failure. */
+/* Consumes ev's heap fields in every case; NULL on allocation failure.
+ * relay_bcast_new prepares body/tags only when live subscriptions exist;
+ * relay_bcast_new_raw never prepares them (DSHT forwarding);
+ * relay_bcast_prepare ensures body/tags are built before fan-out. */
 relay_bcast_t *relay_bcast_new(event_t *ev);
+relay_bcast_t *relay_bcast_new_raw(event_t *ev);
+bool relay_bcast_prepare(relay_bcast_t *b);
+bool relay_core_has_subs(void);
 void relay_bcast_free(relay_bcast_t *b);
 void relay_core_broadcast_shard(int shard, const relay_bcast_t *b);
 

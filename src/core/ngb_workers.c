@@ -207,10 +207,19 @@ static void bset_unref(bset_t *s) {
 
 void ngb_workers_broadcast(relay_bcast_t *const *b, int n) {
     if (n <= 0) return;
+    if (!relay_core_has_subs()) {
+        for (int i = 0; i < n; i++) relay_bcast_free(b[i]);
+        return;
+    }
     bset_t *set = (bset_t *) ng_malloc_flex(sizeof(bset_t), (size_t) n, sizeof(relay_bcast_t *));
     if (!set) { for (int i = 0; i < n; i++) relay_bcast_free(b[i]); return; }   /* stored; not fanned out */
-    set->n = n;
-    memcpy(set->b, b, (size_t) n * sizeof(*b));
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (relay_bcast_prepare(b[i])) set->b[m++] = b[i];
+        else relay_bcast_free(b[i]);
+    }
+    if (!m) { free(set); return; }
+    set->n = m;
     ng_atomic_init(&set->refs, n_workers);
     for (int w = 0; w < n_workers; w++) {
         job_t *j = job_new(J_BSET, NULL, 0);
