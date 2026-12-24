@@ -104,7 +104,7 @@ We questioned the requirements:
    - A connection that just burnt 300 ms of CPU waits behind light connections. A light connection's queries keep arrival order (FIFO), which fixed the startup-EOSE regression that plain round robin caused (335 → ~210 ms p50).
    - A connection has **at most one query in the pool** (it is parked), so pipelining many REQs on one socket gains nothing.
 4. **Preemption by the kernel, not cursors.**
-   - The default is `query_threads` = 2 × workers. With more runnable threads than cores, CFS/EEVDF time-slices a long scan against short ones.
+   - The default is `query_threads` = workers. With more runnable threads than cores, CFS/EEVDF time-slices a long scan against short ones.
    - At 1× workers, 4 attackers held all 4 query threads (tagmiss 4:2 browse p50 533 ms). At 2×, it dropped to 0.52 ms.
    - The worker reader-cache budget is split across the query threads, so memory stays flat: RssAnon +22 MB at 8 threads. VmHWM double-counts mmap pages of the database.
 5. **Heavy connections go to a small, low-priority pool.**

@@ -35,7 +35,7 @@ output and posts it to the I/O loop that owns the socket.
 
 | Thread | Job |
 |---|---|
-| `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: 2 x workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
+| `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
 | `projector` | follow graph and interest tables |
 | `acquire` | pulls from upstream relays (section 9); pushes to mirror upstreams (section 7) |
 | `ng-shard-write` | writes one SQLite file for a DSHT owner, including self |
