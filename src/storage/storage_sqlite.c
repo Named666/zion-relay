@@ -301,22 +301,15 @@ static int wal_slot_for(const char *name) {
     return 0;
 }
 
-static int ckpt_min_frames(void) {
-    static int min_frames = -1;
-    if (min_frames < 0) {
-        const char *v = getenv("NG_CKPT_MIN_FRAMES");
-        min_frames = v && atoi(v) >= 0 ? atoi(v) : 4096;
-    }
-    return min_frames;
-}
+/* Read once by init: the writer and the shard writers share them. */
+static int ckpt_min_frames = 4096;
+static int ckpt_restart_frames = 262144;
 
-static int ckpt_restart_frames(void) {
-    static int restart_frames;
-    if (!restart_frames) {
-        const char *v = getenv("NG_WAL_RESTART_FRAMES");
-        restart_frames = v && atoi(v) > 0 ? atoi(v) : 262144;
-    }
-    return restart_frames;
+static void ckpt_knobs_read(void) {
+    const char *v = getenv("NG_CKPT_MIN_FRAMES");
+    ckpt_min_frames = v && atoi(v) >= 0 ? atoi(v) : 4096;
+    v = getenv("NG_WAL_RESTART_FRAMES");
+    ckpt_restart_frames = v && atoi(v) > 0 ? atoi(v) : 262144;
 }
 
 void storage_wal_stats(unsigned long long *commits, unsigned long long *frames) {
@@ -342,7 +335,7 @@ static int gen_wal_hook(void *arg, sqlite3 *db, const char *name, int frames) {
     ng_atomic_store(&wal_commit_ms, mono_ms());
     ng_atomic_fetch_add(&wal_commits, 1);
     gen_publish();
-    if (replica_writer && slot > 0 && frames >= ckpt_min_frames()) replica_ckpt_slot = slot;
+    if (replica_writer && slot > 0 && frames >= ckpt_min_frames) replica_ckpt_slot = slot;
     if (db_wal_ckpt > 0 && frames >= db_wal_ckpt) sqlite3_wal_checkpoint(db, name);
     return SQLITE_OK;
 }
@@ -389,7 +382,7 @@ void storage_replica_checkpoint(void) {
     int log = 0, done = 0;
     if (sqlite3_wal_checkpoint_v2(ngdb_conn, alias, SQLITE_CHECKPOINT_PASSIVE, &log, &done) == SQLITE_OK) {
         if (done >= log) ng_atomic_store(&wal_shard_frames[slot], 0);
-        if (log >= ckpt_restart_frames())
+        if (log >= ckpt_restart_frames)
             (void) sqlite3_wal_checkpoint_v2(ngdb_conn, alias, SQLITE_CHECKPOINT_RESTART, &log, &done);
     }
 }
@@ -1019,6 +1012,7 @@ static bool db_lock(const char *path) { (void) path; return true; }
 #endif
 
 static bool storage_init_sqlite3(const char *dsn) {
+    ckpt_knobs_read();
     snprintf(db_dsn, sizeof(db_dsn), "%s", dsn ? dsn : "");
     if (!db_lock(dsn)) return false;
     if (!ngdb_vfs_register()) fprintf(stderr, "warning: WAL write coalescing unavailable\n");
@@ -1296,6 +1290,7 @@ static bool storage_thread_open_sqlite3(bool readonly) {
 }
 
 static void storage_thread_close_sqlite3(void) {
+    storage_index_thread_close();
     ps_finalize_all();
     storage_dsht_thread_close();
     mt_free();
@@ -1334,7 +1329,7 @@ static bool storage_checkpoint_sqlite3(void) {
     if (!ngdb_conn) return false;
     static int idle_ms;
     static unsigned long long done_n = ~0ull, trunc_n = ~0ull;  /* commit counts at the last full backfill / truncate (this thread only) */
-    const int min_frames = ckpt_min_frames();
+    const int min_frames = ckpt_min_frames;
     if (!idle_ms) {
         const char *w = getenv("NG_CKPT_IDLE_MS");
         idle_ms = w && atoi(w) > 0 ? atoi(w) : 30000;
@@ -1367,7 +1362,7 @@ static bool storage_checkpoint_sqlite3(void) {
     if (n == done_n || ng_atomic_load(&wal_shard_frames[0]) < min_frames) return true;
     if (sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) return false;
     if (done >= log) { ng_atomic_store(&wal_shard_frames[0], 0); done_n = n; }
-    if (log >= ckpt_restart_frames())
+    if (log >= ckpt_restart_frames)
         sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_RESTART, &log, &done);
     return true;
 }

@@ -358,6 +358,7 @@ typedef struct {
 } shard_writer_t;
 
 static shard_writer_t writers[NG_DSHT_PEERS];
+static bool writers_init[NG_DSHT_PEERS];   /* mu and cv live for the process: workers may still reach them */
 static int replicas;
 static ng_atomic_int ready_replicas;
 int ngb_writer_count(void) { return 1 + ng_atomic_load(&ready_replicas); }
@@ -377,7 +378,7 @@ static bool replica_try_enqueue(wjob_t *w) {
     if (slot <= 0 || slot > nrep) return false;
     shard_writer_t *sw = &writers[slot - 1];
     pthread_mutex_lock(&sw->mu);
-    if (sw->paused || sw->stop || sw->ready != 1) {
+    if (sw->paused || sw->stop || sw->ready != 1 || slot > ng_atomic_load_explicit(&ready_replicas, NG_MO_ACQUIRE)) {
         pthread_mutex_unlock(&sw->mu);
         return false;
     }
@@ -519,8 +520,6 @@ static void replicas_close(void) {
     while (replicas) {
         shard_writer_t *w = &writers[--replicas];
         pthread_join(w->thread, NULL);
-        pthread_mutex_destroy(&w->mu);
-        pthread_cond_destroy(&w->cv);
     }
 }
 
@@ -530,16 +529,20 @@ static bool replicas_open(void) {
     if (bmax > WRITER_BATCH) bmax = WRITER_BATCH;
     while (replicas + 1 < count) {
         shard_writer_t *w = &writers[replicas];
-        memset(w, 0, sizeof *w);
+        if (!writers_init[replicas]) {
+            pthread_mutex_init(&w->mu, NULL);
+            pthread_cond_init(&w->cv, NULL);
+            writers_init[replicas] = true;
+        }
+        pthread_mutex_lock(&w->mu);
         w->slot = replicas + 1;
         w->batch_max = bmax;
-        pthread_mutex_init(&w->mu, NULL);
-        pthread_cond_init(&w->cv, NULL);
-        if (pthread_create(&w->thread, NULL, replica_thread, w)) {
-            pthread_mutex_destroy(&w->mu);
-            pthread_cond_destroy(&w->cv);
-            return false;
-        }
+        w->ready = w->count = 0;
+        w->running = w->paused = w->stop = false;
+        w->q_head = w->q_tail = w->r_head = w->r_tail = NULL;
+        w->r_at = 0;
+        pthread_mutex_unlock(&w->mu);
+        if (pthread_create(&w->thread, NULL, replica_thread, w)) return false;
         replicas++;
         pthread_mutex_lock(&w->mu);
         while (!w->ready) pthread_cond_wait(&w->cv, &w->mu);
