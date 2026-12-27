@@ -36,7 +36,9 @@ src/*/relay_core.*        nips core qcache sub_release consistency query_offload
 src/*/relay_conn.*        nips sub_release overload
 src/*/relay_body.*        nips qcache sub_release overload
 src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86 mirror zdr_live
-src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services plain_policy zdr_quiet
+src/*/backend_ngws.c      metrics landing overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services plain_policy zdr_quiet
+src/*/landing_assets.*    landing
+landing/*                 landing
 src/*/projector.*         projections follow_list interest_share
 src/*/acquire*            acquire acquire_bad acquire_targeted acquire_limits acquire_resume acquire_cursor acquire_reload acquire_hinted acquire_ring acquire_tls acquire_repair fetch nip05 mirror zdr_services wot_fetch
 src/*/*dsht*              dsht acquire_ring

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ZION Relay — Zero-trust Identity Oriented Network</title>
+  <meta name="description" content="ZION Relay: a single-process C Nostr relay with SQLite durability, Web of Trust write policy, NIP-17 DMs, trust-first acquisition, and Chord-DSHT storage.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/landing.css">
+</head>
+<body>
+  <noscript>
+    <header class="sitebar"><strong>ZION Relay</strong></header>
+    <main>
+      <h1 class="hero-title">ZION <span>Relay</span></h1>
+      <p class="subtitle">Zero-trust Identity Oriented Network</p>
+      <p class="lede">A single-process C Nostr relay with SQLite durability, Web of Trust write gating, NIP-17 direct messages, trust-first acquisition, and Chord-DSHT storage.</p>
+      <p>Connect with a Nostr client over WebSocket. A GET with <code>Accept: application/nostr+json</code> returns the NIP-11 document.</p>
+      <section id="compare">
+        <h2>Compared with strfry</h2>
+        <p>zion-relay e4df55c vs strfry e96f967. Built-in on zion and not on strfry: Web of Trust, NIP-50 search, NIP-86 management, native BearSSL TLS, NIP-17 gift-wrap write gating, Chord-DSHT sharding, NIP-05, NIP-13, NIP-29, NIP-43, NIP-62, NIP-67, NIP-91, HyperLogLog COUNT, NIP-65 routing, SIGUSR2 restart, and built-in rate limits. zion has --export and --import in strfry JSONL format, plus --backup and --check-db. strfry has permessage-deflate, an external write-policy plugin, extra database commands, and NodeInfo 2.1.</p>
+        <p>Standalone medians of 3 completed runs, 16,200 events, zion db_sync=full and wot=off, strfry default durable LMDB with compression off: ingest 23,154 vs 11,264 events/s; live fan-out p99 5.7 vs 182.6 ms (about 32× faster); idle PSS 50.3 vs 75.5 MiB. Not every metric is a zion win: standalone mixed reads were 910 vs 1,043 queries/s.</p>
+      </section>
+    </main>
+  </noscript>
+  <div id="app"></div>
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

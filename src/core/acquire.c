@@ -2718,7 +2718,7 @@ static bool info_feed(sess_t *s) {
             s->lim_limit = info_num(j, "$.max_limit");
         }
         /* the ring (XΞS t98u): the relay key, "self" (NIP-11) else "pubkey" (its operator's); 64 hex or npub */
-        uint8_t nk[32], owner[32];
+        uint8_t nk[32] = { 0 }, owner[32] = { 0 };
         bool self_key = false, has_owner = false;
         for (int f = 0; f < 2; f++) {
             jstr_t v = jl_get_tok(jl_str_n(doc, dl), f ? "$.pubkey" : "$.self");
@@ -3123,6 +3123,9 @@ static void *acq_thread(void *arg) {
     pthread_setname_np(pthread_self(), "ng-acquire");
 #endif
     us_loop_run(loop);
+    fwd_shutdown();
+    ngb_outbox_thread_done();
+    storage_index_thread_close();               /* plan_fetch may open it without r_db */
     if (r_db) { storage_context_t *st = relay_core_storage(); if (st && st->thread_close) st->thread_close(); r_db = false; }
     return NULL;
 }
@@ -3663,7 +3666,6 @@ void acquire_stop(void) {
         ng_atomic_store(&stopping, true);
         us_wakeup_loop(loop);
         pthread_join(th, NULL);
-        fwd_shutdown();
     }
     bool had_sessions = n_sess > 0;              /* after the join: take_hints (acquisition thread) grows n_sess */
     started = false;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """GET /metrics (metrics = 1): Prometheus text with live protocol counters;
-off by default (the path then gets the plain banner, no counters)."""
+off by default (the path then gets no Prometheus counters)."""
 import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary

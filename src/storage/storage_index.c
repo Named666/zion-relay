@@ -123,7 +123,7 @@ static void scan_src(const char *path) {
             rc = sqlite3_step(st);
         }
         if (ok) ok = sqlite3_exec(wdb, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-        if (!ok) sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL);
+        if (!ok) { sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL); cache_ok = false; }
         else { from = last; s->seq = last; }
         if (!ok || n < BATCH_MAX) break;
     }
@@ -160,7 +160,7 @@ static void drain_notes(void) {
     bool ok = sqlite3_exec(wdb, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
     for (note_t *n = list; ok && n; n = n->next) ok = insert_pair(n->id, n->pk);
     if (ok) ok = sqlite3_exec(wdb, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-    if (!ok) sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL);
+    if (!ok) { sqlite3_exec(wdb, "ROLLBACK", NULL, NULL, NULL); cache_ok = false; }
     while (list) { note_t *n = list->next; free(list); list = n; }
 }
 
@@ -191,6 +191,20 @@ void storage_index_note(const char *id_hex, const char *pubkey_hex) {
     pthread_mutex_unlock(&notes_mu);
 }
 
+static void writer_close(void) {
+    sqlite3_finalize(w_ins); w_ins = NULL;
+    sqlite3_finalize(w_author); w_author = NULL;
+    sqlite3_finalize(w_aid); w_aid = NULL;
+    sqlite3_close_v2(wdb); wdb = NULL;
+}
+
+void storage_index_thread_close(void) {
+    sqlite3_finalize(r_sel); r_sel = NULL;
+    sqlite3_finalize(r_begin); r_begin = NULL;
+    sqlite3_finalize(r_commit); r_commit = NULL;
+    sqlite3_close_v2(rdb); rdb = NULL;
+}
+
 void storage_index_start(void) {
     if (running || !ngdb_conn) return;
     const char *main = sqlite3_db_filename(ngdb_conn, "main");
@@ -203,7 +217,7 @@ void storage_index_start(void) {
     if (snprintf(index_path, sizeof index_path, "%s/index.sqlite", base_dir) >= (int) sizeof index_path) return;
     if (sqlite3_open_v2(index_path, &wdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
         fprintf(stderr, "index: cannot open %s: %s\n", index_path, sqlite3_errmsg(wdb));
-        sqlite3_close_v2(wdb); wdb = NULL;
+        writer_close(); index_path[0] = '\0';
         return;
     }
     sqlite3_busy_timeout(wdb, 5000);
@@ -224,17 +238,18 @@ void storage_index_start(void) {
         sqlite3_prepare_v2(wdb, "INSERT OR IGNORE INTO event_author(event_id, author_row) VALUES(?1, ?2)", -1, &w_ins, NULL) != SQLITE_OK) {
         fprintf(stderr, "index: setup failed: %s\n", err ? err : sqlite3_errmsg(wdb));
         sqlite3_free(err);
-        sqlite3_close_v2(wdb); wdb = NULL;
+        writer_close(); index_path[0] = '\0';
         return;
     }
     n_srcs = 0;
+    cache_ok = false;
     ng_atomic_store(&stop_flag, 0);
     running = pthread_create(&th, NULL, index_thread, NULL) == 0;
-    cache_ok = false;
-    if (!running) { sqlite3_finalize(w_ins); w_ins = NULL; sqlite3_close_v2(wdb); wdb = NULL; }
+    if (!running) { writer_close(); index_path[0] = '\0'; }
 }
 
 void storage_index_stop(void) {
+    storage_index_thread_close();
     if (!running) return;
     ng_atomic_store(&stop_flag, 1);
     pthread_join(th, NULL);
@@ -243,10 +258,7 @@ void storage_index_stop(void) {
     int rc = sqlite3_wal_checkpoint_v2(wdb, NULL, SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
     if (rc != SQLITE_OK)
         fprintf(stderr, "index: shutdown WAL truncate failed: rc=%d (%s)\n", rc, sqlite3_errmsg(wdb));
-    sqlite3_finalize(w_ins); w_ins = NULL;
-    sqlite3_finalize(w_author); w_author = NULL;
-    sqlite3_finalize(w_aid); w_aid = NULL;
-    sqlite3_close_v2(wdb); wdb = NULL;
+    writer_close();
     free(srcs); srcs = NULL; n_srcs = cap_srcs = 0;
 }
 

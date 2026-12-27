@@ -75,6 +75,7 @@
 #include "relay_core.h"
 #include "relay_wire.h"
 #include "server.h"
+#include "landing_assets.h"
 
 /* Default I/O loop count for n usable CPUs (io_threads = auto): one per CPU.
  * Fan-out is kernel-send bound on the loops (loopback: ~90% system time), so
@@ -284,11 +285,21 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
         h = eol + 1;
     }
     char *doc = nostr_json ? relay_core_info_document() : NULL;   /* the running config, rendered now */
-    if (doc) { ngws_http_respond(s, "200 OK", cors, "application/nostr+json", doc, strlen(doc)); free(doc); }
-    else {
+    if (doc) { ngws_http_respond(s, "200 OK", cors, "application/nostr+json", doc, strlen(doc)); free(doc); return; }
+    if (nostr_json) {
         static const char msg[] = "zion relay: connect with a Nostr client (WebSocket)\n";
         ngws_http_respond(s, "200 OK", cors, "text/plain", msg, sizeof(msg) - 1);
+        return;
     }
+    /* Browser GET of / (and the landing assets) is the HTML page. The files
+     * are embedded at build time from landing/dist; serving needs no Node. */
+    const landing_asset_t *asset = landing_asset_find(req->path, req->path_len);
+    if (asset) {
+        ngws_http_respond(s, "200 OK", cors, asset->ctype, asset->data, asset->len);
+        return;
+    }
+    static const char missing[] = "not found\n";
+    ngws_http_respond(s, "404 Not Found", cors, "text/plain", missing, sizeof(missing) - 1);
 }
 
 /* ---- NIP-86 blockip: close the open connections of a blocked address ----

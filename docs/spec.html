@@ -101,7 +101,7 @@
 
 <h2 id="http">9. HTTP and TLS</h2>
 <ul>
-<li><code>GET /</code> with <code>Accept: application/nostr+json</code> returns NIP-11. <code>GET /metrics</code> returns Prometheus text when <code>metrics = 1</code>. NIP-86 is a POST to its URL.</li>
+<li><code>GET /</code> with <code>Accept: application/nostr+json</code> returns NIP-11. A browser <code>GET /</code> returns the HTML landing page (and its <code>/main.js</code>, <code>/landing.css</code>, <code>/favicon.svg</code> assets). <code>GET /metrics</code> returns Prometheus text when <code>metrics = 1</code>. NIP-86 is a POST to its URL.</li>
 <li>TLS 1.2 (BearSSL) runs on the same port, chosen by the first bytes. The certificate is reloaded with the config.</li>
 <li>Plain <code>ws://</code> and <code>http://</code> are accepted only from loopback and <code>plain_allow_from</code>. Others get <code>426 Upgrade Required</code> (ngws.c:176).</li>
 <li>The client address is taken from <code>X-Forwarded-For</code> only when the TCP peer is in <code>trusted_proxies</code> (loopback by default).</li>

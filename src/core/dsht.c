@@ -22,6 +22,8 @@ static ng_dsht_t membership;
 static ring_t ring;
 static uint8_t tokens[NG_DSHT_PEERS + 1][32];
 static size_t position[NG_DSHT_PEERS + 1];
+/* Workers ask dsht_local_holds / dsht_is_peer_key while a reload replaces the ring. */
+static pthread_mutex_t ring_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Only NIP-11 crosses the acquire_prepare/stop lifetime. */
 static pthread_mutex_t ad_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -101,14 +103,21 @@ int dsht_holder_distance(int peer, const uint8_t author[32]) {
 }
 
 bool dsht_is_peer_key(const char *key_hex) {
-    if (!ring.n || !key_hex) return false;
-    for (int i = 0; i < membership.count; i++)
-        if (!strcasecmp(membership.peers[i].key, key_hex)) return true;
-    return false;
+    if (!key_hex) return false;
+    bool peer = false;
+    pthread_mutex_lock(&ring_mu);
+    for (int i = 0; ring.n && !peer && i < membership.count; i++)
+        peer = !strcasecmp(membership.peers[i].key, key_hex);
+    pthread_mutex_unlock(&ring_mu);
+    return peer;
 }
 
+/* No ring (between a reload's stop and prepare): keep the storage path. */
 bool dsht_local_holds(const uint8_t author[32]) {
-    return ring.n && dsht_holder_distance(0, author) >= 0;
+    pthread_mutex_lock(&ring_mu);
+    bool held = !ring.n || dsht_holder_distance(0, author) >= 0;
+    pthread_mutex_unlock(&ring_mu);
+    return held;
 }
 
 int dsht_forward_targets(const uint8_t author[32], int *peers, int cap) {
@@ -129,21 +138,25 @@ int dsht_forward_targets(const uint8_t author[32], int *peers, int cap) {
 
 bool dsht_prepare(const ng_dsht_t *cfg) {
     if (!ng_dsht_enabled(cfg)) return storage_dsht_disable();
-    membership = *cfg;
-    if (membership.replicas < 0) membership.replicas = 3;
     uint8_t digest[32];
     const char *keys[NG_DSHT_PEERS + 1];
-    int owners[NG_DSHT_PEERS + 1];
+    int owners[NG_DSHT_PEERS + 1] = { 0 };
     if (!canonical(ng_info()->relay_url, endpoint)) return false;
+    pthread_mutex_lock(&ring_mu);
+    membership = *cfg;
+    if (membership.replicas < 0) membership.replicas = 3;
     for (int i = 0; i <= membership.count; i++) {
         keys[i] = i ? membership.peers[i - 1].key : crypto_relay_pubkey();
-        if (!keys[i] || !ring_from_hex(keys[i], tokens[i])) return false;
+        if (!keys[i] || !ring_from_hex(keys[i], tokens[i])) { pthread_mutex_unlock(&ring_mu); return false; }
         owners[i] = i;
     }
     if (!ring_build(&ring, (const uint8_t (*)[32]) tokens, owners, (size_t) membership.count + 1)) {
+        pthread_mutex_unlock(&ring_mu);
         fprintf(stderr, "dsht: duplicate node identity or cannot build ring\n");
         return false;
     }
+    for (size_t i = 0; i < ring.n; ++i) position[ring.owner[i]] = i;
+    pthread_mutex_unlock(&ring_mu);
     /* The commitment is independent of config order and local RTT. */
     uint8_t data[2 + sizeof tokens];
     data[0] = 4; /* placement version: replica count excludes the owner */
@@ -151,7 +164,6 @@ bool dsht_prepare(const ng_dsht_t *cfg) {
     memcpy(data + 2, ring.tok, ring.n * 32);
     sha256(data, 2 + ring.n * 32, digest);
     hex_encode(digest, 32, view);
-    for (size_t i = 0; i < ring.n; ++i) position[ring.owner[i]] = i;
     if (!storage_dsht_open(keys, membership.count + 1, view, instance, holds)) return false;
     int local_only = 0;
     for (int i = 0; i < membership.count; i++) local_only += membership.peers[i].local_only;
@@ -175,8 +187,10 @@ void dsht_stop(void) {
     pthread_mutex_lock(&ad_mu);
     active = false;
     pthread_mutex_unlock(&ad_mu);
+    pthread_mutex_lock(&ring_mu);
     ring_free(&ring);
     memset(&membership, 0, sizeof membership);
+    pthread_mutex_unlock(&ring_mu);
 }
 
 /* Short-lived proof of the relay key, canonical endpoint, complete admitted

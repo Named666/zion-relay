@@ -24,6 +24,8 @@
 void storage_index_start(void);
 /* Before storage deinit: final scan, drain, TRUNCATE checkpoint, close. */
 void storage_index_stop(void);
+/* Close the calling thread's reader connection (thread exit). */
+void storage_index_thread_close(void);
 /* Queue a verified (id, pubkey) pair, 64 lowercase hex each. Any thread. */
 void storage_index_note(const char *id_hex, const char *pubkey_hex);
 /* Read-only lookup (its own reader connection per thread). */
