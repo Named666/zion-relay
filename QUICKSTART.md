@@ -24,6 +24,7 @@ owner; without one the relay refuses to start. Name yourself, or turn it off:
 echo 'owner = npub1...' >> zionrelay.conf      # or: echo 'wot = off' >> zionrelay.conf
 ./build/main --port 7447 --config ./zionrelay.conf
 curl -H "Accept: application/nostr+json" http://localhost:7447/   # NIP-11
+# A browser GET of http://localhost:7447/ is the HTML landing page.
 ```
 
 `--port 0` binds any free port and prints it in the startup line

@@ -30,6 +30,7 @@ zionrelay/
 ├── tests/                     C unit tests (test_*.c) and protocol suites (test_*.py)
 ├── tools/                     test tiers, work loop, benchmarks (tools/bench)
 ├── docs/                      Markdown docs and the GitHub Pages site (index.html)
+├── landing/                   Browser landing page (BaseDOM + Vite); dist/ is embedded
 └── thirdparty/                Vendored: SQLite, secp256k1, uSockets, BearSSL
                                (patches listed in thirdparty/VENDOR.md)
 ```
@@ -46,7 +47,11 @@ cc -o nob nob.c && ./nob            # build/main (+ ngload, ngws_bench_server)
 
 The relay serves `wss://` itself when `tls_cert_file` and `tls_key_file` are
 set (TLS 1.2 on the vendored BearSSL, one port), or sits
-behind nginx; set `relay_url` to the public `wss://` address. Plain `ws://` is
+behind nginx; set `relay_url` to the public `wss://` address. A browser
+`GET /` returns the HTML landing page; `Accept: application/nostr+json`
+still returns NIP-11. Rebuild that page from `landing/` (see
+[landing/README.md](landing/README.md)); `./nob` embeds the committed
+static files and does not need Node. Plain `ws://` is
 accepted from loopback only (`plain_allow_from` for a proxy elsewhere).
 `./nob upgrade` builds, checks and swaps the running relay's binary and
 `kill -USR2` restarts it into a new binary, both without closing any

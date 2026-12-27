@@ -48,7 +48,7 @@ the default list.
 
 ## TLS (wss://) without a proxy
 
-The relay serves `wss://` and `https://` (NIP-11, NIP-86, `/metrics`) itself
+The relay serves `wss://` and `https://` (landing page, NIP-11, NIP-86, `/metrics`) itself
 with the vendored BearSSL. **To serve the public you must give it a
 certificate**: put the two paths in `zionrelay.conf` (the file `--config`
 points at; `./zionrelay.conf` by default):

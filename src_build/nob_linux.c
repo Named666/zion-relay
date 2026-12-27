@@ -124,7 +124,7 @@ static void pgo_flags(Cmd *cmd)
 
 #define CORE_SOURCES \
     SRC_FOLDER"core/main.c", SRC_FOLDER"util/ng_config.c", SRC_FOLDER"core/relay_core.c", SRC_FOLDER"core/relay_conn.c", SRC_FOLDER"util/relay_body.c", \
-    SRC_FOLDER"core/backend_ngws.c", SRC_FOLDER"core/ngb_outbox.c", SRC_FOLDER"core/ngb_workers.c", \
+    SRC_FOLDER"core/backend_ngws.c", SRC_FOLDER"core/landing_assets.c", SRC_FOLDER"core/ngb_outbox.c", SRC_FOLDER"core/ngb_workers.c", \
     SRC_FOLDER"core/ngb_writer.c", SRC_FOLDER"core/relay_wire.c", SRC_FOLDER"util/dedupe.c", SRC_FOLDER"util/pushq.c", \
     SRC_FOLDER"util/json_lite.c", SRC_FOLDER"util/crypto.c", SRC_FOLDER"storage/storage_sqlite.c", \
     SRC_FOLDER"storage/storage_write.c", SRC_FOLDER"storage/memidx.c", SRC_FOLDER"storage/storage_query.c", SRC_FOLDER"storage/storage_read.c", \
