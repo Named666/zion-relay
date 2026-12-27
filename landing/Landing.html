@@ -3,6 +3,7 @@
     <strong><a href="/">ZION Relay</a></strong>
     <a href="#connect">Connect</a>
     <a href="#features">Features</a>
+    <a href="#compare">vs strfry</a>
     <a href="#live">This relay</a>
     <a href="#limits">Limits</a>
     <a class="nav-gh" href="https://github.com/Named666/zion-relay">GitHub</a>
@@ -93,6 +94,37 @@
           <p>The acquisition and storage rings ship today. Peer federation with provider records and snapshot transfer remains a proposed pilot profile.</p>
         </article>
       </div>
+    </section>
+
+    <section id="compare" class="panel compare-panel">
+      <h2>Compared with strfry</h2>
+      <p class="section-lede">zion-relay <code>e4df55c</code> against strfry <code>e96f967</code>. The rows below are the built-in differences that matter for running a relay, plus the measured medians where zion is clearly ahead.</p>
+
+      <div class="stat-grid">
+        <article class="stat-card" x-for="stat in benchHighlights" x-key="stat.k">
+          <span class="kicker">{{ stat.k }}</span>
+          <strong class="stat-zion">{{ stat.zion }}</strong>
+          <p>strfry {{ stat.strfry }}</p>
+          <span class="stat-note">{{ stat.note }}</span>
+        </article>
+      </div>
+      <p class="compare-note">Medians of 3 completed runs, 16,200 events. zion: <code>db_sync=full</code>, <code>wot=off</code>. strfry: default durable LMDB, compression off. These highlights are standalone zion. Not every metric is a zion win: standalone mixed reads were 910 vs 1,043 queries/s, where strfry was faster.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Feature</th><th>ZION Relay</th><th>strfry</th></tr>
+          </thead>
+          <tbody>
+            <tr x-for="row in featureRows" x-key="row.k">
+              <td>{{ row.k }}</td>
+              <td>{{ row.zion }}</td>
+              <td>{{ row.strfry }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-note">Both relays speak the core Nostr protocol. zion also has <code>--export</code> and <code>--import</code> in strfry’s JSONL format, plus <code>--backup</code> and <code>--check-db</code>. strfry additionally has compact, delete, scan, dict, info, and monitor, plus separate router, stream, sync, download, and upload tools. strfry has permessage-deflate and NodeInfo 2.1; zion does not.</p>
     </section>
 
     <section id="live" class="panel live-panel">

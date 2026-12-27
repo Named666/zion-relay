@@ -337,6 +337,7 @@ code {
 }
 
 .card p, .live-card p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+.live-card strong, .live-card p { overflow-wrap: anywhere; }
 
 .kicker {
   font-family: var(--mono);
@@ -404,6 +405,45 @@ th {
   font-size: 0.84rem;
 }
 
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin: 1.1rem 0 0.9rem;
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 1.05rem 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.stat-zion {
+  font-family: var(--mono);
+  font-size: clamp(1.45rem, 3vw, 1.9rem);
+  letter-spacing: -0.03em;
+  color: var(--cyan);
+}
+
+.stat-card p, .stat-note, .compare-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.stat-note { color: var(--violet); font-weight: 600; }
+
+.compare-note { margin-top: 0.85rem; max-width: 78ch; }
+
+.compare-panel .table-wrap { margin-top: 1.15rem; }
+
+.compare-panel td:nth-child(2) { color: var(--fg); }
+.compare-panel td:nth-child(3) { color: var(--muted); }
+
 footer {
   margin-top: 3rem;
   padding-top: 1.2rem;
@@ -417,6 +457,39 @@ footer {
   .hero-visual { order: -1; }
   .orbit { width: min(100%, 16.5rem); }
   .sitebar .nav-gh { margin-left: 0; }
+  .stat-grid { grid-template-columns: 1fr; }
+  .compare-panel .table-wrap { overflow: visible; }
+  .compare-panel table,
+  .compare-panel tbody,
+  .compare-panel tr,
+  .compare-panel td { display: block; width: 100%; }
+  .compare-panel thead { display: none; }
+  .compare-panel tr {
+    padding: 0.85rem 0.95rem 0.95rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .compare-panel tr:last-child { border-bottom: 0; }
+  .compare-panel td {
+    padding: 0.12rem 0;
+    border: 0;
+  }
+  .compare-panel td:first-child {
+    color: var(--cyan);
+    font-weight: 700;
+    margin-bottom: 0.25rem;
+  }
+  .compare-panel td:nth-child(2)::before,
+  .compare-panel td:nth-child(3)::before {
+    display: block;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .compare-panel td:nth-child(2)::before { content: "ZION Relay"; }
+  .compare-panel td:nth-child(3)::before { content: "strfry"; }
 }
 
 @media (prefers-reduced-motion: reduce) {

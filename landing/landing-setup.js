@@ -67,6 +67,23 @@ export default function setup() {
     return keys.filter((k) => lim[k] !== undefined).map((k) => ({ k, v: String(lim[k]) }));
   });
 
+  const benchHighlights = [
+    { k: 'Ingest events/s', zion: '23,154', strfry: '11,264', note: '2.06× standalone ingest' },
+    { k: 'Live fan-out p99', zion: '5.7 ms', strfry: '182.6 ms', note: 'about 32× lower p99' },
+    { k: 'Idle PSS', zion: '50.3 MiB', strfry: '75.5 MiB', note: 'about 33% lower idle memory' }
+  ];
+
+  const featureRows = [
+    { k: 'Web of Trust', zion: 'Built-in, on by default', strfry: 'Not built in' },
+    { k: 'NIP-50 search', zion: 'SQLite FTS5, on by default', strfry: 'Not supported' },
+    { k: 'NIP-86 management', zion: 'Full HTTP JSON-RPC API', strfry: 'Not supported' },
+    { k: 'Native TLS', zion: 'BearSSL TLS 1.2 on the relay port', strfry: 'Needs a reverse proxy' },
+    { k: 'NIP-17 gift wraps', zion: 'Write-gated: AUTH + recipient follows sender', strfry: 'Accepts kind 1059 without a follow check' },
+    { k: 'Chord-DSHT sharding', zion: 'Built-in shard storage and routing', strfry: 'Single-node LMDB' },
+    { k: 'Other built-in NIPs', zion: '05, 13, 29, 43, 62, 67, 91', strfry: 'Not built in or not supported' },
+    { k: 'Import / export', zion: '--export / --import JSONL, --backup, --check-db', strfry: 'export / import, plus compact, delete, scan, dict, info, monitor' }
+  ];
+
   const copyWsLabel = computed(() => copied() === 'ws' ? 'Copied' : 'Copy URL');
   const copyNipLabel = computed(() => copied() === 'nip11' ? 'Copied' : 'Copy command');
 
@@ -86,6 +103,6 @@ export default function setup() {
     wsUrl, nip11Curl, copyWs, copyNip11, copyWsLabel, copyNipLabel, reloadInfo,
     infoLoading, infoFailed, infoReady, infoError,
     infoName, infoDescription, infoSoftware, infoVersion, infoSelf, writesLabel,
-    infoNips, limitRows
+    infoNips, limitRows, benchHighlights, featureRows
   };
 }

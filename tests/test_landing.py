@@ -12,12 +12,14 @@ check("browser GET / is 200", head.startswith("HTTP/1.1 200"), head.splitlines()
 check("browser GET / is HTML", "text/html" in head.lower(), head)
 check("landing page names ZION Relay", b"ZION Relay" in body and b"id=\"app\"" in body, body[:200])
 check("landing page loads BaseDOM bundle", b"/main.js" in body, body[:200])
+check("GET / includes the strfry comparison", b"Compared with strfry" in body and b"23,154" in body and b"182.6" in body, body[-400:])
 
 head_idx, body_idx = r.http("/index.html")
 check("GET /index.html is the same HTML", head_idx.startswith("HTTP/1.1 200") and b"ZION Relay" in body_idx)
 
 head_js, body_js = r.http("/main.js")
 check("GET /main.js is JavaScript", head_js.startswith("HTTP/1.1 200") and "javascript" in head_js.lower() and len(body_js) > 1000, head_js.splitlines()[:4])
+check("bundle includes comparison highlights", b"23,154" in body_js and b"5.7 ms" in body_js and b"50.3 MiB" in body_js and b"Web of Trust" in body_js)
 
 head_css, body_css = r.http("/landing.css")
 check("GET /landing.css is CSS", head_css.startswith("HTTP/1.1 200") and "text/css" in head_css.lower() and b"--cyan: #22d3ee" in body_css, head_css.splitlines()[:4])

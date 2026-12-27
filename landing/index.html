@@ -16,6 +16,11 @@
       <p class="subtitle">Zero-trust Identity Oriented Network</p>
       <p class="lede">A single-process C Nostr relay with SQLite durability, Web of Trust write gating, NIP-17 direct messages, trust-first acquisition, and Chord-DSHT storage.</p>
       <p>Connect with a Nostr client over WebSocket. A GET with <code>Accept: application/nostr+json</code> returns the NIP-11 document.</p>
+      <section id="compare">
+        <h2>Compared with strfry</h2>
+        <p>zion-relay e4df55c vs strfry e96f967. Built-in on zion and not on strfry: Web of Trust, NIP-50 search, NIP-86 management, native BearSSL TLS, NIP-17 gift-wrap write gating, Chord-DSHT sharding, and NIPs 05, 13, 29, 43, 62, 67, 91. zion has --export and --import in strfry JSONL format, plus --backup and --check-db.</p>
+        <p>Standalone medians of 3 completed runs, 16,200 events, zion db_sync=full and wot=off, strfry default durable LMDB with compression off: ingest 23,154 vs 11,264 events/s; live fan-out p99 5.7 vs 182.6 ms; idle PSS 50.3 vs 75.5 MiB. Not every metric is a zion win: standalone mixed reads were 910 vs 1,043 queries/s.</p>
+      </section>
     </main>
   </noscript>
   <div id="app"></div>
