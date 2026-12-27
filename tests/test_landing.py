@@ -19,7 +19,7 @@ check("GET /index.html is the same HTML", head_idx.startswith("HTTP/1.1 200") an
 
 head_js, body_js = r.http("/main.js")
 check("GET /main.js is JavaScript", head_js.startswith("HTTP/1.1 200") and "javascript" in head_js.lower() and len(body_js) > 1000, head_js.splitlines()[:4])
-check("bundle includes comparison highlights", b"23,154" in body_js and b"5.7 ms" in body_js and b"50.3 MiB" in body_js and b"Web of Trust" in body_js)
+check("bundle includes comparison highlights", b"23,154" in body_js and b"5.7 ms" in body_js and b"50.3 MiB" in body_js and b"Web of Trust" in body_js and b"about 32" in body_js and b"faster" in body_js and b"NIP-91 AND tag filters" in body_js)
 
 head_css, body_css = r.http("/landing.css")
 check("GET /landing.css is CSS", head_css.startswith("HTTP/1.1 200") and "text/css" in head_css.lower() and b"--cyan: #22d3ee" in body_css, head_css.splitlines()[:4])
